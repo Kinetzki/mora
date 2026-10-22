@@ -6,7 +6,7 @@ import (
 	"strings"
 	"unicode/utf8"
 
-	"vibe-team/internal/api"
+	"mora/internal/api"
 )
 
 // style colours text for a person at a terminal. When it is off (output
@@ -84,7 +84,7 @@ func printTable(w io.Writer, rows [][]cell) {
 	}
 }
 
-// eventLine is one activity line, as vibe watch and the host console show it:
+// eventLine is one activity line, as mora watch and the host console show it:
 // the time, then the message coloured by what happened.
 func eventLine(s style, e api.Event) string {
 	msg := e.Message

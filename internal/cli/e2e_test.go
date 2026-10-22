@@ -18,7 +18,7 @@ import (
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
-	"vibe-team/internal/api"
+	"mora/internal/api"
 )
 
 // syncBuffer is a bytes.Buffer safe for the host goroutine to write while
@@ -97,8 +97,8 @@ func cloneAs(t *testing.T, origin, name string) string {
 	return dir
 }
 
-// person is one developer: a clone and their own vibe home. agent, when set,
-// is the running coding agent their hooks and vibe mcp act for, so a copy of
+// person is one developer: a clone and their own mora home. agent, when set,
+// is the running coding agent their hooks and mora mcp act for, so a copy of
 // a person with another agent is a second window in the same clone.
 type person struct {
 	t     *testing.T
@@ -134,7 +134,7 @@ func (p *person) env(stdin string, stdout, stderr *syncBuffer) *Env {
 	}
 }
 
-// run executes one vibe command as this person and returns exit code, stdout and stderr.
+// run executes one mora command as this person and returns exit code, stdout and stderr.
 func (p *person) run(stdin string, args ...string) (int, string, string) {
 	p.t.Helper()
 	var out, errOut syncBuffer
@@ -146,14 +146,14 @@ func (p *person) mustRun(args ...string) string {
 	p.t.Helper()
 	code, out, errOut := p.run("", args...)
 	if code != ExitOK {
-		p.t.Fatalf("%s: vibe %v exited %d\nstdout: %s\nstderr: %s", p.name, args, code, out, errOut)
+		p.t.Fatalf("%s: mora %v exited %d\nstdout: %s\nstderr: %s", p.name, args, code, out, errOut)
 	}
 	return out
 }
 
 var inviteRE = regexp.MustCompile(`http://127\.0\.0\.1:\d+/j/[A-Za-z0-9_-]+`)
 
-// startHost runs vibe host for p in the background and returns the invite link.
+// startHost runs mora host for p in the background and returns the invite link.
 func startHost(t *testing.T, p *person) (link string, done <-chan int) {
 	t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
@@ -184,7 +184,7 @@ func startHost(t *testing.T, p *person) (link string, done <-chan int) {
 	return "", nil
 }
 
-// staleOf returns the stale-base warnings vibe agent check gives p for a file.
+// staleOf returns the stale-base warnings mora agent check gives p for a file.
 func staleOf(t *testing.T, p *person, file string) []string {
 	t.Helper()
 	_, out, _ := p.run("", "agent", "check", file, "--json")
@@ -206,7 +206,7 @@ func readFile(t *testing.T, dir, name string) string {
 	return string(data)
 }
 
-// connectMCPProxy runs vibe mcp for p over an in-memory pipe and connects to
+// connectMCPProxy runs mora mcp for p over an in-memory pipe and connects to
 // it the way an agent does.
 func connectMCPProxy(t *testing.T, p *person) *mcp.ClientSession {
 	t.Helper()
@@ -218,14 +218,14 @@ func connectMCPProxy(t *testing.T, p *person) *mcp.ClientSession {
 	cs, err := mcp.NewClient(&mcp.Implementation{Name: "test-agent", Version: "1"}, nil).Connect(ctx, agentSide, nil)
 	if err != nil {
 		cancel()
-		t.Fatalf("connecting to vibe mcp: %v", err)
+		t.Fatalf("connecting to mora mcp: %v", err)
 	}
 	t.Cleanup(func() {
 		cs.Close()
 		cancel()
 		<-done
 		if out.String() != "" {
-			t.Errorf("vibe mcp printed to stdout, which carries the protocol: %q", out.String())
+			t.Errorf("mora mcp printed to stdout, which carries the protocol: %q", out.String())
 		}
 	})
 	return cs
@@ -345,7 +345,7 @@ func TestEndToEnd(t *testing.T) {
 			t.Fatalf("records = %+v, want alice's committed change", recs)
 		}
 		if len(resp.StaleWarnings) != 1 || !strings.Contains(resp.StaleWarnings[0], "alice hasn't pushed it") {
-			t.Fatalf("stale warnings = %v; vibe fetched and the commit isn't on the remote, so it must say so plainly", resp.StaleWarnings)
+			t.Fatalf("stale warnings = %v; mora fetched and the commit isn't on the remote, so it must say so plainly", resp.StaleWarnings)
 		}
 		if out := bob.mustRun("log", "src/a.go"); !strings.Contains(out, "renamed Foo to Bar") {
 			t.Fatalf("log: %s", out)
@@ -355,10 +355,10 @@ func TestEndToEnd(t *testing.T) {
 		bobHead := gitCmd(t, bob.root, "rev-parse", "HEAD")
 		warnings := staleOf(t, bob, "src/a.go")
 		if len(warnings) != 1 || !strings.Contains(warnings[0], "git pull --rebase") {
-			t.Fatalf("after alice pushed: %v, want a pull hint (vibe fetches, never pulls)", warnings)
+			t.Fatalf("after alice pushed: %v, want a pull hint (mora fetches, never pulls)", warnings)
 		}
 		if gitCmd(t, bob.root, "rev-parse", "HEAD") != bobHead || strings.Contains(readFile(t, bob.root, "src/a.go"), "Bar") {
-			t.Fatal("vibe changed bob's branch or files; it may only fetch")
+			t.Fatal("mora changed bob's branch or files; it may only fetch")
 		}
 
 		gitCmd(t, bob.root, "pull", "-q", "--rebase")
@@ -408,12 +408,12 @@ func TestEndToEnd(t *testing.T) {
 			t.Fatalf("status after init: %+v", st)
 		}
 		mcpJSON := readFile(t, carol.root, ".mcp.json")
-		if !strings.Contains(mcpJSON, `"command": "vibe"`) || strings.Contains(mcpJSON, "127.0.0.1") {
-			t.Fatalf(".mcp.json = %s; want the vibe mcp command and no hub address", mcpJSON)
+		if !strings.Contains(mcpJSON, `"command": "mora"`) || strings.Contains(mcpJSON, "127.0.0.1") {
+			t.Fatalf(".mcp.json = %s; want the mora mcp command and no hub address", mcpJSON)
 		}
 	})
 
-	t.Run("vibe mcp forwards an agent's tool calls to the hub", func(t *testing.T) {
+	t.Run("mora mcp forwards an agent's tool calls to the hub", func(t *testing.T) {
 		cs := connectMCPProxy(t, carol)
 		tools, err := cs.ListTools(context.Background(), nil)
 		if err != nil {
@@ -441,7 +441,7 @@ func TestEndToEnd(t *testing.T) {
 
 		outsider := newPerson(t, origin, "dave") // never joined: the tools say so and fail open
 		res, err := connectMCPProxy(t, outsider).CallTool(context.Background(), &mcp.CallToolParams{Name: "check_workspace_intents"})
-		if err != nil || !res.IsError || !strings.Contains(textOf(res), "isn't in a vibe-team session") {
+		if err != nil || !res.IsError || !strings.Contains(textOf(res), "isn't in a mora session") {
 			t.Fatalf("outside a session: %v, %+v", err, res)
 		}
 	})
@@ -485,7 +485,7 @@ func TestEndToEnd(t *testing.T) {
 				t.Fatalf("host exited %d", code)
 			}
 		case <-time.After(10 * time.Second):
-			t.Fatal("host didn't stop after vibe end")
+			t.Fatal("host didn't stop after mora end")
 		}
 		if code, out, _ := carol.run(hookPayload(t, carol.root, "src/a.go"), "hook", "claude", "pre-edit"); code != ExitOK || strings.Contains(out, "deny") {
 			t.Fatalf("hook after the session ended: exit %d, %s", code, out)
@@ -509,7 +509,7 @@ func TestHookOutsideASessionIsSilentAndFast(t *testing.T) {
 }
 
 // One developer, one clone, two Claude Code windows: they share a token, so
-// only the agent id each window's hooks and vibe mcp send tells them apart.
+// only the agent id each window's hooks and mora mcp send tells them apart.
 func TestTwoAgentWindowsInOneClone(t *testing.T) {
 	if _, err := exec.LookPath("git"); err != nil {
 		t.Skip("git not installed")
@@ -526,7 +526,7 @@ func TestTwoAgentWindowsInOneClone(t *testing.T) {
 	var st api.StatusResponse
 	json.Unmarshal([]byte(alice.mustRun("status", "--json")), &st)
 	if len(st.Leases) != 1 || st.Leases[0].Branch != "main" {
-		t.Fatalf("leases = %+v; an MCP claim before any hook must still record the branch (vibe mcp sends it)", st.Leases)
+		t.Fatalf("leases = %+v; an MCP claim before any hook must still record the branch (mora mcp sends it)", st.Leases)
 	}
 	got := callText(t, cs2, "claim_scope", map[string]any{"paths": []string{"src/a.go", "README.md"}, "intent": "frontend"})
 	if strings.Contains(got, "Claimed") || !strings.Contains(got, "another agent working in this clone (claude 1)") {

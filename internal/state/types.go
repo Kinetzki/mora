@@ -4,7 +4,7 @@ import (
 	"errors"
 	"time"
 
-	"vibe-team/internal/pathkey"
+	"mora/internal/pathkey"
 )
 
 // GuestID identifies one developer in a session. Leases belong to guests.
@@ -15,7 +15,7 @@ type GuestID string
 type SessionID string
 
 // InstanceID identifies one running agent of a guest, such as one Claude Code
-// window, across its conversations. Hooks and vibe mcp send it, so a
+// window, across its conversations. Hooks and mora mcp send it, so a
 // developer's parallel agents in one clone don't edit the same file at once.
 // Calls from people, git hooks and shell diffs carry none: they act for the
 // developer. Format: "<program>:<pid>:<start time>".
@@ -28,7 +28,7 @@ const (
 	// SourceAgent leases come from MCP tools and agent hooks. They follow the
 	// agent sessions attached to them and end when those sessions are gone.
 	SourceAgent Source = iota
-	// SourceCLI leases come from a person running vibe claim. They last for
+	// SourceCLI leases come from a person running mora claim. They last for
 	// an explicit hold time and ignore agent sessions and commits.
 	SourceCLI
 )

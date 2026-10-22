@@ -5,7 +5,7 @@ import (
 	"slices"
 	"testing"
 
-	"vibe-team/internal/pathkey"
+	"mora/internal/pathkey"
 )
 
 func TestNoticeChannelsAreIndependent(t *testing.T) {

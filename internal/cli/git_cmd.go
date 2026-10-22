@@ -7,18 +7,18 @@ import (
 	"slices"
 	"strings"
 
-	"vibe-team/internal/api"
-	"vibe-team/internal/client"
-	"vibe-team/internal/gitx"
+	"mora/internal/api"
+	"mora/internal/client"
+	"mora/internal/gitx"
 )
 
 const maxPushCommits = 200
 
-// runGit serves `vibe git <hook>`, called from the git hooks vibe installs.
+// runGit serves `mora git <hook>`, called from the git hooks mora installs.
 // Like agent hooks it never blocks git: problems are printed and ignored.
 func runGit(ctx context.Context, env *Env, args []string) error {
 	if len(args) == 0 {
-		return usagef("usage: vibe git pre-commit|post-commit|pre-push")
+		return usagef("usage: mora git pre-commit|post-commit|pre-push")
 	}
 	repo, _, err := openRepo(env)
 	if err != nil {
@@ -32,7 +32,7 @@ func runGit(ctx context.Context, env *Env, args []string) error {
 	c.Agent = env.agentID() // when an agent runs git, the hub warns it about other agents' files it is committing
 	quiet := func(err error) error {
 		if err != nil && !client.IsUnreachable(err) && !client.IsSessionGone(err) {
-			warnf(env, "vibe: %v\n", err)
+			warnf(env, "mora: %v\n", err)
 		}
 		return nil
 	}
@@ -55,7 +55,7 @@ func runGit(ctx context.Context, env *Env, args []string) error {
 			return quiet(err)
 		}
 		if len(resp.Released) > 0 {
-			warnf(env, "vibe: released %s now that the work is committed\n", strings.Join(resp.Released, ", "))
+			warnf(env, "mora: released %s now that the work is committed\n", strings.Join(resp.Released, ", "))
 		}
 	case "pre-commit":
 		staged, err := repo.Staged()
@@ -87,7 +87,7 @@ func printGitWarnings(env *Env, action string, warnings []string) {
 	if len(warnings) == 0 {
 		return
 	}
-	warnf(env, "vibe: this %s touches files someone else holds: a teammate, or another agent working in this clone. Coordinate with them; vibe won't block git:\n", action)
+	warnf(env, "mora: this %s touches files someone else holds: a teammate, or another agent working in this clone. Coordinate with them; mora won't block git:\n", action)
 	for _, w := range warnings {
 		warnf(env, "  %s\n", w)
 	}
@@ -101,7 +101,7 @@ func pushedChanges(env *Env, repo *gitx.Repo) (shas, paths []string) {
 	sc := bufio.NewScanner(env.Stdin)
 	defer func() {
 		if err := sc.Err(); err != nil {
-			warnf(env, "vibe: couldn't read the refs being pushed (%v), so this check may miss some files\n", err)
+			warnf(env, "mora: couldn't read the refs being pushed (%v), so this check may miss some files\n", err)
 		}
 	}()
 	for sc.Scan() {

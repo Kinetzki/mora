@@ -7,7 +7,7 @@ import (
 	"testing"
 	"time"
 
-	"vibe-team/internal/pathkey"
+	"mora/internal/pathkey"
 )
 
 func TestClaimGrantsFreeFile(t *testing.T) {

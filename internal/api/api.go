@@ -1,4 +1,4 @@
-// Package api is the JSON contract between the hub and its clients (the vibe
+// Package api is the JSON contract between the hub and its clients (the mora
 // CLI, its agent hooks and git hooks). Changing a field is a protocol change:
 // bump Version and keep old clients working or reject them clearly.
 package api
@@ -10,16 +10,16 @@ import "time"
 const Version = "1"
 
 const (
-	VersionHeader = "Vibe-Protocol"
+	VersionHeader = "Mora-Protocol"
 	MaxBodyBytes  = 1 << 20
 	// AgentHeader names the running agent (one Claude Code window, say) that
-	// a hook or vibe mcp call comes from, as "<program>:<pid>:<start time>".
+	// a hook or mora mcp call comes from, as "<program>:<pid>:<start time>".
 	// One developer's agents then can't edit the same file at once. Calls
 	// for the developer (people, git hooks) leave it out.
-	AgentHeader = "Vibe-Agent"
-	// BranchHeader is the branch the clone is on, path-escaped. vibe mcp
+	AgentHeader = "Mora-Agent"
+	// BranchHeader is the branch the clone is on, path-escaped. mora mcp
 	// sends it, because MCP tool calls carry no branch of their own.
-	BranchHeader = "Vibe-Branch"
+	BranchHeader = "Mora-Branch"
 )
 
 // Error codes in ErrorBody. Each maps to one CLI exit code.
@@ -118,7 +118,7 @@ type Notices struct {
 	Gap    bool    `json:"gap,omitempty"`
 }
 
-// ClaimRequest serves vibe agent claim (Source "cli") and vibe agent check (DryRun).
+// ClaimRequest serves mora agent claim (Source "cli") and mora agent check (DryRun).
 type ClaimRequest struct {
 	Paths    []string `json:"paths"`
 	Intent   string   `json:"intent,omitempty"`
@@ -218,7 +218,7 @@ type FeedResponse struct {
 	Last   uint64  `json:"last"`
 }
 
-// HookRequest is what vibe hook sends for every agent hook event. Paths are
+// HookRequest is what mora hook sends for every agent hook event. Paths are
 // already repo-relative and slash-separated.
 type HookRequest struct {
 	Session  string            `json:"session"`

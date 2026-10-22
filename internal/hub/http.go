@@ -16,9 +16,9 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/auth"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
-	"vibe-team/internal/api"
-	"vibe-team/internal/pathkey"
-	"vibe-team/internal/state"
+	"mora/internal/api"
+	"mora/internal/pathkey"
+	"mora/internal/state"
 )
 
 // Handler returns the hub's HTTP API.
@@ -131,7 +131,7 @@ func (h *Hub) admin(fn handlerFunc) http.HandlerFunc {
 func (h *Hub) checkVersion(w http.ResponseWriter, r *http.Request) bool {
 	if v := r.Header.Get(api.VersionHeader); v != api.Version {
 		writeError(w, http.StatusUpgradeRequired, api.ErrorCodeUpgrade,
-			fmt.Sprintf("this hub speaks protocol %s but your vibe sent %q; install the same vibe version as the host", api.Version, v))
+			fmt.Sprintf("this hub speaks protocol %s but your mora sent %q; install the same mora version as the host", api.Version, v))
 		return false
 	}
 	return true

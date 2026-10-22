@@ -1,4 +1,4 @@
-module vibe-team
+module mora
 
 go 1.26.2
 

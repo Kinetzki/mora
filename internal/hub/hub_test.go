@@ -12,8 +12,8 @@ import (
 	"testing"
 	"time"
 
-	"vibe-team/internal/api"
-	"vibe-team/internal/state"
+	"mora/internal/api"
+	"mora/internal/state"
 )
 
 var t0 = time.Date(2026, 10, 22, 9, 0, 0, 0, time.UTC)
@@ -483,7 +483,7 @@ func TestInvitePage(t *testing.T) {
 	}
 	defer resp.Body.Close()
 	body, _ := io.ReadAll(resp.Body)
-	if !strings.Contains(string(body), "vibe join "+th.srv.URL+"/j/somecode") {
+	if !strings.Contains(string(body), "mora join "+th.srv.URL+"/j/somecode") {
 		t.Fatalf("page = %q", body)
 	}
 }

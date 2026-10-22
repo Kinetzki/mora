@@ -1,4 +1,4 @@
-// Package client talks to a vibe-team hub and keeps the local session file
+// Package client talks to a mora hub and keeps the local session file
 // that records which hub a clone has joined.
 package client
 
@@ -14,7 +14,7 @@ import (
 	"strings"
 	"time"
 
-	"vibe-team/internal/api"
+	"mora/internal/api"
 )
 
 // Error is a response the hub rejected, with its API error code.
@@ -27,7 +27,7 @@ type Error struct {
 func (e *Error) Error() string { return e.Message }
 
 // ErrUnreachable wraps every failure to reach the hub at all.
-var ErrUnreachable = errors.New("can't reach the vibe-team hub")
+var ErrUnreachable = errors.New("can't reach the mora hub")
 
 // IsUnreachable reports whether err means the hub couldn't be reached.
 func IsUnreachable(err error) bool { return errors.Is(err, ErrUnreachable) }

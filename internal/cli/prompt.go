@@ -13,7 +13,7 @@ import (
 	"golang.org/x/term"
 )
 
-// prompter asks the setup questions of vibe init. ttyPrompter draws
+// prompter asks the setup questions of mora init. ttyPrompter draws
 // arrow-key menus; linePrompter numbers the options, for pipes and tests.
 type prompter interface {
 	Intro(title string)

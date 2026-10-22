@@ -1,6 +1,6 @@
-// Package agentproc names the running coding agent a vibe process works for:
+// Package agentproc names the running coding agent a mora process works for:
 // its nearest ancestor process that isn't a shell. Each Claude Code window is
-// its own process; it starts vibe mcp directly and runs hooks through a
+// its own process; it starts mora mcp directly and runs hooks through a
 // shell, so both find the same agent, and the hub can tell one developer's
 // parallel agents apart.
 package agentproc

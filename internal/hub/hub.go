@@ -1,4 +1,4 @@
-// Package hub serves one vibe-team session: the HTTP API that the vibe CLI,
+// Package hub serves one mora session: the HTTP API that the mora CLI,
 // agent hooks and git hooks call, and the MCP endpoint agents use directly.
 // All session state lives in a state.State behind one mutex; the hub adds
 // authentication, invites, path handling and the text agents read.
@@ -18,8 +18,8 @@ import (
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
-	"vibe-team/internal/api"
-	"vibe-team/internal/state"
+	"mora/internal/api"
+	"mora/internal/state"
 )
 
 // Config describes one session.
@@ -129,7 +129,7 @@ func (h *Hub) newInvite(ttl time.Duration, uses int) (code string, expires time.
 	return code, expires
 }
 
-// InviteURL is the link a guest passes to vibe join.
+// InviteURL is the link a guest passes to mora join.
 func (h *Hub) InviteURL(code string) string {
 	return strings.TrimSuffix(h.cfg.PublicURL, "/") + "/j/" + code
 }

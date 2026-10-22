@@ -1,10 +1,10 @@
-# vibe-team session flow
+# mora session flow
 
 Approved design, 2026-10-22. Update this file whenever behaviour changes.
 
 ## Context
 
-Several developers each run AI coding agents (Claude Code, Codex CLI, Cursor) on their own clone of one repo. Agents can't see each other's edits until git merge time, so they collide. vibe-team is a Go coordination hub run by one developer (the host) that teammates join over the LAN. Agents declare intent, take file leases before editing (enforced by each agent's pre-edit hook), and publish what changed.
+Several developers each run AI coding agents (Claude Code, Codex CLI, Cursor) on their own clone of one repo. Agents can't see each other's edits until git merge time, so they collide. mora is a Go coordination hub run by one developer (the host) that teammates join over the LAN. Agents declare intent, take file leases before editing (enforced by each agent's pre-edit hook), and publish what changed.
 
 This document fixes the runtime flow, the lease state machine, the per-agent hook integration, and the races and edge cases. [CLAUDE.md](../CLAUDE.md) summarizes it and tracks what is built.
 
@@ -15,7 +15,7 @@ This document fixes the runtime flow, the lease state machine, the per-agent hoo
 - Teammate's commit missing from your clone: **warn, don't block**.
 - **LAN only** for the MVP (no tunnels).
 - Cross-branch editing: **host chooses per session**, `deny` (default) or `warn`. Same-branch editing is always deny.
-- **CLI for people**: setup, monitoring and management. Agents claim and release through MCP and hooks; the same operations stay available as the hidden `vibe agent …` for agents that only have a shell, with `--json` output and fixed exit codes.
+- **CLI for people**: setup, monitoring and management. Agents claim and release through MCP and hooks; the same operations stay available as the hidden `mora agent …` for agents that only have a shell, with `--json` output and fixed exit codes.
 
 **Defaults this plan picks** (change at approval if wrong)
 - Parked leases (uncommitted work, no live agent) still block others; the host can force-release.
@@ -27,7 +27,7 @@ This document fixes the runtime flow, the lease state machine, the per-agent hoo
 ## Invariants
 - **Lease owner = guest (per-developer token).** `session_id` (Cursor: `conversation_id`) is recorded per lease. MCP calls carry no session (MCP 2026-07-28 has none), so a session attaches when its hook first touches the path.
 - **Holder = one running agent of that guest.**
-  - Hooks and `vibe mcp` send a `Vibe-Agent` header naming the agent process: the nearest ancestor that isn't a shell. One Claude Code window is one process, the parent of its `vibe mcp` and, through Git Bash, of its hooks.
+  - Hooks and `mora mcp` send a `Mora-Agent` header naming the agent process: the nearest ancestor that isn't a shell. One Claude Code window is one process, the parent of its `mora mcp` and, through Git Bash, of its hooks.
   - A lease records which agent holds it. The guest's other live agents are denied it on every branch, because they share a clone.
   - Calls for the developer (people, git hooks, shell diffs, rehydrate) carry no agent. Those calls are never blocked by the developer's own agents, and the leases they take pass to the first agent that touches them.
 - **The hub is the only clock.** Deadlines use **wall-clock** time (Go's monotonic clock may not advance while a Windows or macOS host sleeps). Clients send durations, never timestamps.
@@ -37,34 +37,35 @@ This document fixes the runtime flow, the lease state machine, the per-agent hoo
   - Each lease also has a max age.
 - **The hub never receives prompts, diffs or file contents.** It sees paths, intents, summaries, shas, blob ids and diffstat counts only.
 - **Correctness comes from lease state.** Every claim and hook response carries it; notices are hints.
-- **Hook command strings never change between versions.** Codex re-trust is keyed on the hook hash. `vibe hook …` exits 0 in under 50 ms when the repo has no session, because committed hooks run for every cloner and in CI.
+- **Hook command strings never change between versions.** Codex re-trust is keyed on the hook hash. `mora hook …` exits 0 in under 50 ms when the repo has no session, because committed hooks run for every cloner and in CI.
 
 ## End-to-end flow
 
-### 1. Host starts (`vibe host`; binary name is a placeholder)
+### 1. Host starts (`mora host`)
 1. Resolve the repo root and the fingerprint (root commit sha plus normalized `origin` URL).
 2. Pick a LAN IP. Prefer RFC1918 and skip virtual adapters (WSL `vEthernet`, Hyper-V, Docker); an override flag exists. Bind **that IP + 127.0.0.1**, never `0.0.0.0`. Use a fixed default port with an override. Print a Windows-firewall note (Private profile).
 3. Create a session epoch id, an admin token and an invite (≥128-bit `crypto/rand`, expiry plus max uses, revocable).
 4. Print `http://<lan-ip>:<port>/j/<invite>` with a plain-HTTP warning: use only a trusted LAN or a VPN (Tailscale/WireGuard encrypt).
 5. Join the host as guest #0 over loopback. Admin endpoints accept **only loopback plus the admin token**.
 
-### 2. Guest joins (`vibe join <invite-url>`, inside their clone)
+### 2. Guest joins (`mora join <invite-url>`, inside their clone)
 1. `POST /v1/join {invite, display_name, repo_fingerprint, client_version}`. The hub rejects a bad or expired invite, a different repo, a duplicate name or an incompatible version. It returns `{guest_id, token, hub_url, epoch, config}`.
-2. Store the token and URL in **one** user-level file, `~/.vibe-team/sessions/<repo-fingerprint>.json`, with owner-only perms. Never put them in the repo.
+2. Store the token and URL in **one** user-level file, `~/.mora/sessions/<repo-fingerprint>.json`, with owner-only perms. Never put them in the repo.
 3. Wire the agents the user picks. Each step is idempotent and shows a diff first.
    - **MCP (no token in any repository file)**:
-     - Claude Code, chosen in `vibe init` or with `--claude-mcp`:
-       - `project` (default): `.mcp.json` gets `{"vibe": {"type": "stdio", "command": "vibe", "args": ["mcp"]}}`. That entry is the same for everyone and safe to commit. `vibe mcp` is a stdio proxy: it declares the same tools as the hub, reads the clone's session file on every call (found via `CLAUDE_PROJECT_DIR`, else cwd) and forwards the call over HTTP with the token. A re-join therefore needs no agent restart. vibe approves the server in the developer's untracked `.claude/settings.local.json` (`enabledMcpjsonServers`). Claude Code applies that approval only in a folder it trusts, so a never-opened clone shows the trust prompt once. An older local registration is removed, because local scope would shadow `.mcp.json`.
-       - `local`: `claude mcp add --transport http --scope local vibe <hub>/mcp --header "Authorization: Bearer …"`, redone on every join.
-     - Codex: `[mcp_servers.vibe]` in `~/.codex/config.toml` with `url` and `http_headers`.
+     - Claude Code, chosen in `mora init` or with `--claude-mcp`:
+       - `project` (default): `.mcp.json` gets `{"mora": {"type": "stdio", "command": "mora", "args": ["mcp"]}}`. That entry is the same for everyone and safe to commit. `mora mcp` is a stdio proxy: it declares the same tools as the hub, reads the clone's session file on every call (found via `CLAUDE_PROJECT_DIR`, else cwd) and forwards the call over HTTP with the token. A re-join therefore needs no agent restart. mora approves the server in the developer's untracked `.claude/settings.local.json` (`enabledMcpjsonServers`). Claude Code applies that approval only in a folder it trusts, so a never-opened clone shows the trust prompt once. An older local registration is removed, because local scope would shadow `.mcp.json`.
+       - `local`: `claude mcp add --transport http --scope local mora <hub>/mcp --header "Authorization: Bearer …"`, redone on every join.
+     - Codex: `[mcp_servers.mora]` in `~/.codex/config.toml` with `url` and `http_headers`.
      - Cursor: `~/.cursor/mcp.json` with `url` and `headers`.
-   - **Hooks** (secret-free `vibe hook <agent> <event>`):
+   - **Hooks** (secret-free `mora hook <agent> <event>`):
      - Claude Code: `.claude/settings.local.json` by default.
      - Codex: `.codex/hooks.json`; then tell the user to trust it via `/hooks`.
      - Cursor: `.cursor/hooks.json`.
      - Timeouts: hook timeout **5 s**, CLI internal timeout **2 s**. Both agents otherwise default to 600 s, and a stalled hub would freeze agents.
    - **Git hooks**: `pre-commit`, `post-commit`, `pre-push`, chained after existing hooks. With `core.hooksPath` (husky, lefthook), print chaining steps instead of writing.
    - **No instruction files in the repo.** Protocol text arrives via SessionStart context.
+   - **What vibe wrote is replaced.** mora was called vibe. Wiring recognises vibe's hook commands, its `vibe` MCP servers (by the command or URL vibe wrote), its Codex section markers and git hook marker, and moves a hook vibe set aside (`.pre-vibe`) to `.pre-mora`. A clone vibe wired never ends up running both.
 4. Run a self-test: a dry-run hook through each wired agent's adapter, plus an MCP `tools/list`. Then tell the user that running agent sessions must restart or reconnect MCP.
 
 ### 3. Agent session starts (SessionStart; lazily on any hook)
@@ -131,13 +132,13 @@ This document fixes the runtime flow, the lease state machine, the per-agent hoo
 - **`release_scope(paths, summary)`**:
   - Writes a change record `{guest, summary, branch, diffstat, at}`; the commit and blob follow from post-commit.
   - Emits `LOCK_RELEASED` and **sends targeted notices to waiters**.
-  - **Nudges the releasing agent** when teammates can't get the work yet: files released with uncommitted edits ("commit and push them now, or tell the user to"), and files committed during the lease that vibe hasn't seen pushed ("push it so teammates can pull it").
+  - **Nudges the releasing agent** when teammates can't get the work yet: files released with uncommitted edits ("commit and push them now, or tell the user to"), and files committed during the lease that mora hasn't seen pushed ("push it so teammates can pull it").
   - Releasing what you don't hold is a no-op.
   - If my lease already expired and someone else holds the path: leave their lease untouched, **still write the change record and notify the new holder**.
 - **pre-commit**: staged files held by another guest → warning (host config can switch to block).
 - **post-commit**: `POST /v1/git/commit {sha, branch, files:[{path, blob}]}`.
   - Attaches the commit and blob to my change records and leases.
-  - If the lease came from an agent that is no longer live, release it (the work is now fetchable). Live means a live session is attached to the lease, or the holding agent still has a live conversation. In a shared clone, one agent's commit can include a working sibling's files, and those stay with the sibling. Leases taken with `vibe agent claim` stay until released or until their `--for` time ends.
+  - If the lease came from an agent that is no longer live, release it (the work is now fetchable). Live means a live session is attached to the lease, or the holding agent still has a live conversation. In a shared clone, one agent's commit can include a working sibling's files, and those stay with the sibling. Leases taken with `mora agent claim` stay until released or until their `--for` time ends.
 - **pre-commit, run by an agent**: git hooks send the agent id. If the hub knows that agent, the check warns about staged files another agent in the clone holds, the files a `git add -A` would sweep up. A person's terminal is unknown to the hub and acts for the developer, so it gets no such warning.
 - **pre-push**: marks those records as pushed (best effort) and warns about outgoing files held by others.
 
@@ -147,9 +148,9 @@ This document fixes the runtime flow, the lease state machine, the per-agent hoo
   - not edited → **free**;
   - edited and uncommitted → **parked**. It stays held by the guest, with a parked TTL of about 4 h.
 - **SubagentStop never releases.**
-- Parked clears on the owner's commit, a revert reported by git status, a release, leave, kick, the host's `vibe unlock`, or the parked TTL. A change record "uncommitted in Alice's clone" is written when needed.
-- **`vibe leave` / host `vibe kick`**: release everything (records for edited files) and revoke the token.
-- **`vibe unlock <path>`** (host): unstick one lease.
+- Parked clears on the owner's commit, a revert reported by git status, a release, leave, kick, the host's `mora unlock`, or the parked TTL. A change record "uncommitted in Alice's clone" is written when needed.
+- **`mora leave` / host `mora kick`**: release everything (records for edited files) and revoke the token.
+- **`mora unlock <path>`** (host): unstick one lease.
 
 ### 9. Hub restart, shutdown, sleep
 - **Shutdown**: a best-effort session-ended event. Later calls get `410 {epoch_ended}`. The CLI caches an "ended" marker so hooks stop calling, then fails open with "session ended; re-join".
@@ -162,12 +163,12 @@ Every hook already reports `branch` and `head`, so the hub knows which branch ea
 
 **Exclusivity by branch.** Leases are stored per path, and each holder's branch is recorded. Branch identity is the upstream ref (`@{u}`) when one is set, otherwise the local branch name. Two developers tracking `origin/feat-a` therefore count as one branch even if their local names differ.
 - **Same branch**: always exclusive. A second developer is denied, because the clash would surface at their next pull.
-- **Other branch, `deny` mode** (default, set at `vibe host`): also denied, so the clash can't surface later at PR merge either.
+- **Other branch, `deny` mode** (default, set at `mora host`): also denied, so the clash can't surface later at PR merge either.
 - **Other branch, `warn` mode**: the second developer gets a **co-lease** for their branch, and both developers get `OVERLAP_WARNING` naming the other branch. There is at most one holder per branch per path.
 
 **The branch matters for the handoff after a release.** Change records carry `{commit, blob, branch, pushed}`. The claimer's CLI classifies each record against its own clone (`internal/cli/stale.go`).
 
-**Fetch, never pull.** When a teammate's commit for the file isn't in the clone, the pre-edit hook (and `vibe agent claim|check`) fetches that teammate's branch first: `git fetch <remote> refs/heads/<branch>:refs/remotes/<remote>/<branch>`.
+**Fetch, never pull.** When a teammate's commit for the file isn't in the clone, the pre-edit hook (and `mora agent claim|check`) fetches that teammate's branch first: `git fetch <remote> refs/heads/<branch>:refs/remotes/<remote>/<branch>`.
 - **Safe while an agent works:** a fetch only updates remote-tracking refs; it never touches files or local branches.
 - **Bounded:** the hook allows it 2 s, after the hub call and inside the agent's 5 s hook timeout, and tries at most once per missing commit every 30 s (the session file's `fetched`). A deny never waits for a fetch.
 - **Branch names come from a teammate**, so they are validated as plain branch names before git sees them.
@@ -203,43 +204,43 @@ Every hook already reports `branch` and `head`, so the hub knows which branch ea
 
 ## Command line
 
-People don't claim or release by hand: their agents do, through MCP tools and hooks. The people's commands cover setup, monitoring and management. The coordination operations stay reachable from the terminal under `vibe agent`, hidden from the main help, for agents that only have a shell and for scripts. MCP tools and these commands call **the same internal operations** over the same `/v1` JSON endpoints, so the two paths can't drift apart.
+People don't claim or release by hand: their agents do, through MCP tools and hooks. The people's commands cover setup, monitoring and management. The coordination operations stay reachable from the terminal under `mora agent`, hidden from the main help, for agents that only have a shell and for scripts. MCP tools and these commands call **the same internal operations** over the same `/v1` JSON endpoints, so the two paths can't drift apart.
 
 | Group | Command | Does |
 |---|---|---|
-| Setup | `vibe init` | Guided setup modelled on `npm create vite`: host or join, name, agents (arrow keys and space), cross-branch mode; then runs `host` or `join`. Falls back to numbered prompts when input isn't a terminal. |
-| | `vibe host [--listen IP] [--port N] [--cross-branch deny\|warn] [--integration main]` | Starts the hub as a detached background process and returns once it listens, with the invite printed and agents wired. The hub's output goes to `~/.vibe-team/hubs/<clone>.log`; `vibe watch` follows activity and `vibe end` ends the session. `--foreground` runs it in the terminal until Ctrl+C. |
-| | `vibe join <link> [--name N] [--agents claude,codex,cursor\|none]`, `vibe leave` | Join or leave |
-| | `vibe install <claude\|codex\|cursor\|git>`, `vibe uninstall …` | Wire or unwire one integration without re-joining |
-| | `vibe instructions` | Prints the protocol text for agents that only have a shell |
-| Monitoring | `vibe status [--mine] [--watch]` | Board: leases, holder, branch, age, intent, plans, recent changes |
-| | `vibe watch` | Live event feed in the terminal (polls `/v1/feed`) |
-| | `vibe log [path]` | Change records for one file or the whole session |
-| | `vibe doctor`, `vibe whoami`, `vibe version` | Checks every link in the chain (PATH, hub, version, hooks, git hooks); identity |
-| Management (host) | `vibe invite [--expires 2h] [--uses 5]`, `vibe invite --revoke ID` | New or revoked invite links |
-| | `vibe kick <name>`, `vibe unlock <paths>`, `vibe end` | Remove a guest, free files whoever holds them (a parked lease, a crashed agent), end the session |
-| Agents (hidden) | `vibe agent claim <paths> --intent "…" [--for 1h]` | All-or-nothing claim. `--for` holds it without agent activity (capped at max age); re-running renews |
-| | `vibe agent release <paths\|--all> [--summary "…"]` | Release with a summary |
-| | `vibe agent plan <paths> --summary "…"`, `vibe agent check <paths>` | Announce a plan; dry run with stale-base warnings |
-| Internal | `vibe hook <agent> <event>`, `vibe git <hook>`, `vibe mcp` | Called by agent hooks and git hooks; the stdio MCP server that `.mcp.json` starts |
+| Setup | `mora init` | Guided setup modelled on `npm create vite`: host or join, name, agents (arrow keys and space), cross-branch mode; then runs `host` or `join`. Falls back to numbered prompts when input isn't a terminal. |
+| | `mora host [--listen IP] [--port N] [--cross-branch deny\|warn] [--integration main]` | Starts the hub as a detached background process and returns once it listens, with the invite printed and agents wired. The hub's output goes to `~/.mora/hubs/<clone>.log`; `mora watch` follows activity and `mora end` ends the session. `--foreground` runs it in the terminal until Ctrl+C. |
+| | `mora join <link> [--name N] [--agents claude,codex,cursor\|none]`, `mora leave` | Join or leave |
+| | `mora install <claude\|codex\|cursor\|git>`, `mora uninstall …` | Wire or unwire one integration without re-joining |
+| | `mora instructions` | Prints the protocol text for agents that only have a shell |
+| Monitoring | `mora status [--mine] [--watch]` | Board: leases, holder, branch, age, intent, plans, recent changes |
+| | `mora watch` | Live event feed in the terminal (polls `/v1/feed`) |
+| | `mora log [path]` | Change records for one file or the whole session |
+| | `mora doctor`, `mora whoami`, `mora version` | Checks every link in the chain (PATH, hub, version, hooks, git hooks); identity |
+| Management (host) | `mora invite [--expires 2h] [--uses 5]`, `mora invite --revoke ID` | New or revoked invite links |
+| | `mora kick <name>`, `mora unlock <paths>`, `mora end` | Remove a guest, free files whoever holds them (a parked lease, a crashed agent), end the session |
+| Agents (hidden) | `mora agent claim <paths> --intent "…" [--for 1h]` | All-or-nothing claim. `--for` holds it without agent activity (capped at max age); re-running renews |
+| | `mora agent release <paths\|--all> [--summary "…"]` | Release with a summary |
+| | `mora agent plan <paths> --summary "…"`, `mora agent check <paths>` | Announce a plan; dry run with stale-base warnings |
+| Internal | `mora hook <agent> <event>`, `mora git <hook>`, `mora mcp` | Called by agent hooks and git hooks; the stdio MCP server that `.mcp.json` starts |
 
 **Conventions**
 - Runs from anywhere inside the clone; the session is found by repo fingerprint. Paths may be relative to the working directory or absolute, and go through the same normalizer as the hooks.
 - Human output by default: aligned tables, colour only on a TTY, `NO_COLOR` respected. `--json` gives a versioned, stable shape for scripts and agents.
 - Warnings go to stderr so stdout stays parseable.
-- **Exit codes are a contract**: 0 ok, 1 error, 2 usage, 3 denied (held by someone else), 4 hub unreachable, 5 not joined or session ended. Explicit commands report a hub outage as an error; only `vibe hook` fails open.
+- **Exit codes are a contract**: 0 ok, 1 error, 2 usage, 3 denied (held by someone else), 4 hub unreachable, 5 not joined or session ended. Explicit commands report a hub outage as an error; only `mora hook` fails open.
 - Std-lib `flag` with a small subcommand dispatcher. Add a CLI library only if shell completions are needed later.
 
-**Leases taken with `vibe agent claim`**
+**Leases taken with `mora agent claim`**
 - Owner is the guest, agent label `cli`, no agent session attached.
 - They last for `--for` (default: the active TTL). Re-running the claim renews them. Commits don't release them, and session-end grace doesn't apply.
 - Manual edits by people are caught by the snapshot diff at the next hook and by pre-commit.
 
 **Agents that only have a shell** (Aider, Gemini CLI, custom loops)
-- Paste the output of `vibe instructions` into the agent's instruction file; the agent then runs `vibe agent claim --json` and `vibe agent release` through its shell tool.
-- Advisory only, since there is no pre-edit hook; the git pre-commit check is the backstop. A later `vibe guard` file watcher can flag edits after the fact.
+- Paste the output of `mora instructions` into the agent's instruction file; the agent then runs `mora agent claim --json` and `mora agent release` through its shell tool.
+- Advisory only, since there is no pre-edit hook; the git pre-commit check is the backstop. A later `mora guard` file watcher can flag edits after the fact.
 
-**Distribution**: one static binary per OS (`vibe.exe` on Windows); `go install …/cmd/vibe@latest` for now, release archives later. Agent hooks call `vibe` from PATH, so `doctor` checks that first.
+**Distribution**: one static binary per OS (`mora.exe` on Windows); `go install …/cmd/mora@latest` for now, release archives later. Agent hooks call `mora` from PATH, so `doctor` checks that first.
 
 ## Lease state machine (pure `internal/state`, wall-clock deadlines, no goroutines, no I/O)
 
@@ -252,7 +253,7 @@ People don't claim or release by hand: their agents do, through MCP tools and ho
 | held, not edited | active TTL, max age, grace after last session ends, kick | free | `LEASE_EXPIRED` |
 | held, edited | same triggers | parked | change record "uncommitted"; `LEASE_PARKED` |
 | parked | owner commit or revert, release, leave, kick, host unlock, parked TTL | free | change record; event; waiter notices |
-| any | host `vibe unlock` | free | event |
+| any | host `mora unlock` | free | event |
 | all | hub restart | gone | rehydrate on rejoin |
 
 **Defaults** (host-configurable): active TTL 15 min of inactivity, max age 4 h, grace 2 min, parked TTL 4 h.
@@ -263,7 +264,7 @@ In `warn` mode a path can carry one co-lease per branch; each co-lease moves thr
 
 ## Hub API (JSON; `/v1`; bearer auth except join)
 - `POST /mcp`: 4 tools via `github.com/modelcontextprotocol/go-sdk`, with `Stateless: true` and `JSONResponse: true`.
-- `POST /v1/{claim|release|plan|check}`, `GET /v1/log`: `vibe agent`'s side of the same operations as the MCP tools; `release` with `force` is the host's `vibe unlock`.
+- `POST /v1/{claim|release|plan|check}`, `GET /v1/log`: `mora agent`'s side of the same operations as the MCP tools; `release` with `force` is the host's `mora unlock`.
 - `POST /v1/join`
 - `POST /v1/hook/{session-start|prompt|pre-edit|post-edit|shell-diff|stop|session-end}`
 - `POST /v1/git/{commit|pre-commit|pre-push}`
@@ -297,7 +298,7 @@ In `warn` mode a path can carry one co-lease per branch; each co-lease moves thr
 - **Committed hooks on a machine without the binary**: the agent shows a hook error. Document installing the binary.
 
 ## Go layout (one module, one binary)
-- `cmd/vibe/`: subcommand dispatch for everything in the command table.
+- `cmd/mora/`: subcommand dispatch for everything in the command table.
 - `internal/cli/`: human and `--json` rendering, exit codes, TTY and `NO_COLOR` handling.
 - `internal/state/`: leases, plans, change records, waiters, cursors, ring buffer; injected clock.
 - `internal/hub/`: `net/http`, auth, MCP tools, JSON endpoints, the mutex around `state`, the sweeper.
@@ -307,14 +308,14 @@ In `warn` mode a path can carry one co-lease per branch; each co-lease moves thr
 - `internal/lanaddr/`: interface selection.
 
 ## Phases
-0. **Spike (~1 day)**: a log-only `vibe hook` captures real payloads from all three agents as golden fixtures. Pin:
+0. **Spike (~1 day)**: a log-only `mora hook` captures real payloads from all three agents as golden fixtures. Pin:
    - Cursor's Write/Delete path field, and whether `preToolUse` fires for edits;
    - Codex's patch format and its behavior on non-2 exits;
    - whether `MultiEdit` exists;
    - the go-sdk version and which spec revisions it negotiates with each client.
 1. **Done.** `internal/state` plus table tests: every state-machine row and race (fake clock).
 2. **Done.** Hub + `host`/`join` + MCP tools and their CLI twins (`status`, `claim`, `release`, `plan`, `check`, `log`, `watch`, `whoami`); `gitx`, `client`, the Claude Code adapter.
-3. **Done.** Codex and Cursor adapters, git hooks, shell-diff, park and rehydrate, admin commands, `doctor`, and the guided `vibe init`.
+3. **Done.** Codex and Cursor adapters, git hooks, shell-diff, park and rehydrate, admin commands, `doctor`, and the guided `mora init`.
 
 Phase 0 is still open: the adapters read several candidate fields where vendor docs are vague, until real payloads are captured.
 
@@ -326,7 +327,7 @@ Decisions made while building:
 - `go test ./...` runs the state tables plus concurrency tests (many goroutines against one hub; assert one holder per path and no partial claims). `-race` isn't available on the Windows box (no cgo), so run it in WSL.
 - Adapter tests replay the Phase 0 golden payloads and compare the rendered output byte for byte.
 - CLI tests: golden files for human and `--json` output, plus an exit-code table per command (granted 0, denied 3, hub down 4, not joined 5).
-- **CLI-only end-to-end in CI**: two `vibe join --no-agents` guests against one `vibe host`, scripted through claim, deny, release with summary, `check` warnings, `log` and `kick`. This exercises the whole lease protocol without any agent installed.
+- **CLI-only end-to-end in CI**: two `mora join --no-agents` guests against one `mora host`, scripted through claim, deny, release with summary, `check` warnings, `log` and `kick`. This exercises the whole lease protocol without any agent installed.
 - An in-process `httptest` integration test runs with two simulated guests, driving MCP through the go-sdk client. It covers: join, claim, deny plus waiter notice, auto-claim, shell-diff conflict, post-edit lost-lease conflict, park on session end, release by commit, late release after re-grant, restart and rehydrate.
 - **Manual end-to-end**:
   1. Host on Windows; a guest on a second LAN machine or a WSL clone.

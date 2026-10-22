@@ -6,12 +6,12 @@ import (
 	"slices"
 	"time"
 
-	"vibe-team/internal/pathkey"
-	"vibe-team/internal/textsafe"
+	"mora/internal/pathkey"
+	"mora/internal/textsafe"
 )
 
-// ReleaseRequest ends leases. It serves release_scope, vibe agent release and
-// the host's vibe unlock (Force).
+// ReleaseRequest ends leases. It serves release_scope, mora agent release and
+// the host's mora unlock (Force).
 type ReleaseRequest struct {
 	Guest GuestID
 	// Instance is the running agent asking. It can't release leases another
@@ -206,7 +206,7 @@ type CommitRequest struct {
 // Commit attaches a commit to the guest's change records. A committed file is
 // no longer uncommitted work, so parked leases end, and so do agent leases
 // with no live session: the work is now something others can fetch. Leases a
-// person or shell-only agent took with vibe agent claim stay until released.
+// person or shell-only agent took with mora agent claim stay until released.
 func (s *State) Commit(now time.Time, req CommitRequest) ([]pathkey.Ref, error) {
 	s.advance(now)
 	g, err := s.guest(req.Guest)

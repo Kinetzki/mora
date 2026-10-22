@@ -5,12 +5,12 @@ import (
 	"net/http"
 	"strings"
 
-	"vibe-team/internal/api"
-	"vibe-team/internal/pathkey"
-	"vibe-team/internal/state"
+	"mora/internal/api"
+	"mora/internal/pathkey"
+	"mora/internal/state"
 )
 
-// handleHook serves every agent hook event. The vibe CLI has already turned
+// handleHook serves every agent hook event. The mora CLI has already turned
 // the agent's payload into repo-relative paths; this decides and explains.
 func (h *Hub) handleHook(_ http.ResponseWriter, r *http.Request, m *member) (any, error) {
 	var req api.HookRequest
@@ -122,7 +122,7 @@ func (h *Hub) reportEdits(m *member, req api.HookRequest, inst state.InstanceID)
 	}
 	text := warningsText(results)
 	if len(conflicts) > 0 {
-		text = joinText("vibe-team CONFLICT: you modified files that a teammate, or another agent working in this clone, holds. Revert your changes to them, or stop and tell the user so they can coordinate:\n"+
+		text = joinText("mora CONFLICT: you modified files that a teammate, or another agent working in this clone, holds. Revert your changes to them, or stop and tell the user so they can coordinate:\n"+
 			strings.Join(conflicts, "\n"), text)
 	}
 	return api.HookResponse{Context: text, Paths: results}, nil
@@ -186,7 +186,7 @@ func warningsText(results []api.PathResult) string {
 	if len(lines) == 0 {
 		return ""
 	}
-	return "vibe-team warnings:\n" + strings.Join(lines, "\n")
+	return "mora warnings:\n" + strings.Join(lines, "\n")
 }
 
 func joinText(parts ...string) string {

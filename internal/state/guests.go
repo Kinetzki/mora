@@ -7,7 +7,7 @@ import (
 	"strings"
 	"time"
 
-	"vibe-team/internal/textsafe"
+	"mora/internal/textsafe"
 )
 
 // AddGuest registers a developer who joined with a valid invite. The hub

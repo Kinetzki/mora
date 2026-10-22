@@ -9,15 +9,15 @@ import (
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
-	"vibe-team/internal/api"
-	"vibe-team/internal/state"
+	"mora/internal/api"
+	"mora/internal/state"
 )
 
 // The MCP tools keep the names from the original design. Their descriptions
 // are what agents read to decide when to call them.
 
 // ToolHandlers implement the MCP tools. The hub runs them against its state;
-// vibe mcp forwards each call to the hub.
+// mora mcp forwards each call to the hub.
 type ToolHandlers struct {
 	Claim   mcp.ToolHandlerFor[ClaimInput, any]
 	Release mcp.ToolHandlerFor[ReleaseInput, any]
@@ -26,9 +26,9 @@ type ToolHandlers struct {
 }
 
 // NewMCPServer declares the MCP tools with handlers h. The hub serves it over
-// HTTP and vibe mcp over stdio, so the two can't drift apart.
+// HTTP and mora mcp over stdio, so the two can't drift apart.
 func NewMCPServer(h ToolHandlers) *mcp.Server {
-	s := mcp.NewServer(&mcp.Implementation{Name: "vibe-team", Version: api.Version}, &mcp.ServerOptions{Instructions: protocolText})
+	s := mcp.NewServer(&mcp.Implementation{Name: "mora", Version: api.Version}, &mcp.ServerOptions{Instructions: protocolText})
 	mcp.AddTool(s, &mcp.Tool{
 		Name: "claim_scope",
 		Description: "Claim files before changing them, so teammates' agents don't edit the same files at the same time. " +
@@ -177,7 +177,7 @@ func (h *Hub) toolPlan(_ context.Context, req *mcp.CallToolRequest, in PlanInput
 	})
 }
 
-// mcpInstance is the running agent behind a tool call, which vibe mcp names
+// mcpInstance is the running agent behind a tool call, which mora mcp names
 // in a header; "" over a direct HTTP registration, which can't tell.
 func mcpInstance(req *mcp.CallToolRequest) state.InstanceID {
 	if req.Extra == nil || req.Extra.Header == nil {
@@ -192,7 +192,7 @@ func (h *Hub) working(m *member, req *mcp.CallToolRequest) error {
 	return h.st.AgentActive(h.cfg.Now(), m.id, mcpInstance(req), "")
 }
 
-// mcpBranch is the branch vibe mcp reports the clone is on; "" when unknown,
+// mcpBranch is the branch mora mcp reports the clone is on; "" when unknown,
 // and then the guest's last reported branch applies.
 func mcpBranch(req *mcp.CallToolRequest) string {
 	if req.Extra == nil || req.Extra.Header == nil {
@@ -216,7 +216,7 @@ func (h *Hub) tool(req *mcp.CallToolRequest, fn func(m *member) (string, error))
 	}
 	m := h.members[id]
 	if m == nil || h.ended {
-		return nil, nil, errors.New("not a member of this vibe-team session; ask the user to run vibe join")
+		return nil, nil, errors.New("not a member of this mora session; ask the user to run mora join")
 	}
 	text, err := fn(m)
 	if err != nil {

@@ -8,7 +8,7 @@ import (
 	"testing"
 	"time"
 
-	"vibe-team/internal/pathkey"
+	"mora/internal/pathkey"
 )
 
 // The simulation drives State with arbitrary operation sequences and checks
@@ -91,14 +91,14 @@ func runSimulation(t *testing.T, data []byte) {
 		op := r.pick(14)
 		var err error
 		switch op {
-		case 0: // claim_scope or vibe claim
+		case 0: // claim_scope or mora claim
 			_, err = s.Claim(now, ClaimRequest{Guest: g, Instance: r.instance(), Branch: r.branch(), Paths: r.paths(false), Intent: "task"})
-		case 1: // vibe agent claim --for
+		case 1: // mora agent claim --for
 			_, err = s.Claim(now, ClaimRequest{Guest: g, Branch: r.branch(), Paths: r.paths(false), Intent: "by hand",
 				Source: SourceCLI, Hold: time.Duration(r.pick(6)) * 30 * time.Minute})
 		case 2: // pre-edit hook
 			_, err = s.Claim(now, ClaimRequest{Guest: g, Session: r.session(), Instance: r.instance(), Agent: "claude-code", Branch: r.branch(), Paths: r.paths(false), Edit: true})
-		case 3: // vibe check
+		case 3: // mora check
 			_, err = s.Claim(now, ClaimRequest{Guest: g, Branch: r.branch(), Paths: r.paths(false), DryRun: true, Edit: r.flag()})
 		case 4: // post-edit or shell-diff
 			_, err = s.ReportEdits(now, EditReport{Guest: g, Session: r.session(), Instance: r.instance(), Branch: r.branch(), Paths: r.paths(false)})

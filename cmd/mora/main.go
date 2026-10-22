@@ -1,4 +1,4 @@
-// Command vibe coordinates AI coding agents across a team. See docs/flow.md.
+// Command mora coordinates AI coding agents across a team. See docs/flow.md.
 package main
 
 import (
@@ -7,13 +7,13 @@ import (
 	"os"
 	"os/signal"
 
-	"vibe-team/internal/cli"
+	"mora/internal/cli"
 )
 
 func main() {
 	env, err := cli.OSEnv()
 	if err != nil {
-		fmt.Fprintln(os.Stderr, "vibe:", err)
+		fmt.Fprintln(os.Stderr, "mora:", err)
 		os.Exit(cli.ExitError)
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)

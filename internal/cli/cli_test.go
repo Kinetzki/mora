@@ -16,7 +16,7 @@ import (
 	"testing/iotest"
 	"time"
 
-	"vibe-team/internal/client"
+	"mora/internal/client"
 )
 
 func TestParseFlagsInterspersed(t *testing.T) {
@@ -85,10 +85,10 @@ func TestUsageAndUnknownCommand(t *testing.T) {
 		}
 	}
 	if code, out, _ := p.run("", "agent"); code != ExitOK || !strings.Contains(out, "claim") || !strings.Contains(out, "release") {
-		t.Fatalf("vibe agent: exit %d\n%s", code, out)
+		t.Fatalf("mora agent: exit %d\n%s", code, out)
 	}
 	if code, _, errOut := p.run("", "agent", "frob"); code != ExitUsage || !strings.Contains(errOut, "unknown agent command") {
-		t.Fatalf("vibe agent frob: exit %d, %s", code, errOut)
+		t.Fatalf("mora agent frob: exit %d, %s", code, errOut)
 	}
 	if code, _, _ := p.run("", "claim", "a.go", "--intent", "x"); code != ExitUsage {
 		t.Fatalf("top-level claim: exit %d, want it gone (usage error)", code)
@@ -99,7 +99,7 @@ func TestUsageAndUnknownCommand(t *testing.T) {
 	if code, out, _ := p.run("", "version"); code != ExitOK || !strings.Contains(out, "protocol") {
 		t.Fatalf("version: %d %s", code, out)
 	}
-	if code, out, _ := p.run("", "instructions"); code != ExitOK || !strings.Contains(out, "vibe agent claim") {
+	if code, out, _ := p.run("", "instructions"); code != ExitOK || !strings.Contains(out, "mora agent claim") {
 		t.Fatalf("instructions: %d %s", code, out)
 	}
 	if code, _, _ := p.run("", "status"); code != ExitError {

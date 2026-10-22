@@ -16,8 +16,8 @@ import (
 	"strings"
 	"time"
 
-	"vibe-team/internal/pathkey"
-	"vibe-team/internal/textsafe"
+	"mora/internal/pathkey"
+	"mora/internal/textsafe"
 )
 
 const autoIntent = "(edited without declared intent)"

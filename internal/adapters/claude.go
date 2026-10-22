@@ -16,7 +16,7 @@ type Claude struct{}
 
 func (Claude) Name() string { return "claude" }
 
-// claudePayload is the part of a Claude Code (and Codex) hook payload vibe reads.
+// claudePayload is the part of a Claude Code (and Codex) hook payload mora reads.
 type claudePayload struct {
 	SessionID string         `json:"session_id"`
 	Cwd       string         `json:"cwd"`
@@ -37,7 +37,7 @@ func (Claude) Parse(e Event, payload []byte) (Input, error) {
 	return in, nil
 }
 
-// claudeEventNames maps vibe events to the hookEventName Claude Code expects.
+// claudeEventNames maps mora events to the hookEventName Claude Code expects.
 var claudeEventNames = map[Event]string{
 	SessionStart: "SessionStart",
 	Prompt:       "UserPromptSubmit",
@@ -73,12 +73,12 @@ func renderHookSpecific(e Event, out Output) ([]byte, int) {
 const (
 	claudeEditMatcher  = "Edit|Write|MultiEdit|NotebookEdit"
 	claudeShellMatcher = "Bash"
-	mcpServerName      = "vibe"
+	mcpServerName      = "mora"
 )
 
 // How Claude Code reaches the hub (Env.ClaudeMCP).
 const (
-	// MCPProject adds a server to the clone's .mcp.json that runs vibe mcp,
+	// MCPProject adds a server to the clone's .mcp.json that runs mora mcp,
 	// which finds the clone's session on each call. The entry is the same for
 	// everyone and holds no secrets, so it is safe to commit.
 	MCPProject = "project"
@@ -92,14 +92,19 @@ func (c Claude) Install(env Env) ([]Change, error) {
 	if mode != MCPProject && mode != MCPLocal {
 		return nil, fmt.Errorf("unknown Claude Code MCP mode %q; use %s or %s", mode, MCPProject, MCPLocal)
 	}
+	legacy, err := removeLegacyClaude(env) // also before the hooks: it looks for vibe's
+	if err != nil {
+		return nil, err
+	}
 	changes, err := writeHooks(claudeSettings(env), claudeStyleHooks(c.Name(), claudeEditMatcher, claudeShellMatcher, true), c.Name())
 	if err != nil {
 		return nil, err
 	}
+	changes = append(legacy, changes...)
 	if mode == MCPLocal {
 		// A local registration takes precedence over .mcp.json, which may be
 		// the team's, so that file stays; only this developer's approval goes.
-		unapproved, err := approveProjectMCP(claudeSettings(env), false)
+		unapproved, err := approveProjectMCP(claudeSettings(env), mcpServerName, false)
 		if err != nil {
 			return nil, err
 		}
@@ -110,19 +115,23 @@ func (c Claude) Install(env Env) ([]Change, error) {
 }
 
 func (c Claude) Uninstall(env Env) ([]Change, error) {
+	legacy, err := removeLegacyClaude(env)
+	if err != nil {
+		return nil, err
+	}
 	changes, err := writeHooks(claudeSettings(env), nil, c.Name())
 	if err != nil {
 		return nil, err
 	}
-	approval, err := approveProjectMCP(claudeSettings(env), false)
+	approval, err := approveProjectMCP(claudeSettings(env), mcpServerName, false)
 	if err != nil {
 		return nil, err
 	}
-	project, err := removeProjectMCP(projectMCPPath(env))
+	project, err := removeProjectMCP(projectMCPPath(env), mcpServerName)
 	if err != nil {
 		return nil, err
 	}
-	changes = append(changes, approval, project)
+	changes = append(append(legacy, changes...), approval, project)
 	if env.RunClaude != nil {
 		if _, err := env.RunClaude("mcp", "remove", "--scope", "local", mcpServerName); err == nil {
 			changes = append(changes, Change{Path: "claude mcp (local scope)", Action: "removed MCP server " + mcpServerName})
@@ -138,7 +147,7 @@ func claudeSettings(env Env) string {
 func projectMCPPath(env Env) string { return filepath.Join(env.RepoRoot, ".mcp.json") }
 
 // ClaudeMCPMode is env.ClaudeMCP, or for "" what the clone already uses. The
-// developer's own settings.local.json tells: project mode approves the vibe
+// developer's own settings.local.json tells: project mode approves the mora
 // server there, and hooks wired without that approval mean a local
 // registration. A clone wired for the first time gets project mode.
 func ClaudeMCPMode(env Env) string {
@@ -153,33 +162,63 @@ func ClaudeMCPMode(env Env) string {
 		Approved []string `json:"enabledMcpjsonServers"`
 	}
 	_ = json.Unmarshal(data, &settings) // a broken file fails the install itself, with a clear message
-	if !slices.Contains(settings.Approved, mcpServerName) && strings.Contains(string(data), commandPrefix("claude")) {
+	approved := slices.Contains(settings.Approved, mcpServerName) || slices.Contains(settings.Approved, legacyName)
+	wired := strings.Contains(string(data), commandPrefix("claude")) || strings.Contains(string(data), legacyCommandPrefix("claude"))
+	if !approved && wired {
 		return MCPLocal
 	}
 	return MCPProject
 }
 
-// isVibeMCP reports whether a .mcp.json server entry is the one vibe writes.
-func isVibeMCP(v any) bool {
+// isProjectMCP reports whether a .mcp.json server entry is the one mora
+// writes, or for name "vibe" the one it wrote before the rename: the server's
+// own name, run as "<name> mcp".
+func isProjectMCP(v any, name string) bool {
 	m, _ := v.(map[string]any)
 	args, _ := m["args"].([]any)
-	return m["command"] == "vibe" && len(args) == 1 && args[0] == "mcp"
+	return m["command"] == name && len(args) == 1 && args[0] == "mcp"
 }
 
-// installProjectMCP points Claude Code at vibe mcp through .mcp.json and
+// removeLegacyClaude takes out what vibe, mora's former name, set up in a
+// clone it wired: its .mcp.json server, that server's approval and its local
+// registration. writeHooks replaces vibe's hooks. A clone vibe never wired
+// is left alone, so a fresh install doesn't pay for this.
+func removeLegacyClaude(env Env) ([]Change, error) {
+	data, err := os.ReadFile(claudeSettings(env))
+	if err != nil || !strings.Contains(string(data), legacyCommandPrefix("claude")) {
+		return nil, nil // an unreadable file fails writeHooks, with a clear message
+	}
+	project, err := removeProjectMCP(projectMCPPath(env), legacyName)
+	if err != nil {
+		return nil, err
+	}
+	approval, err := approveProjectMCP(claudeSettings(env), legacyName, false)
+	if err != nil {
+		return nil, err
+	}
+	changes := []Change{project, approval}
+	if env.RunClaude != nil {
+		if _, err := env.RunClaude("mcp", "remove", "--scope", "local", legacyName); err == nil {
+			changes = append(changes, Change{Path: "claude mcp (local scope)", Action: "removed MCP server " + legacyName + ", mora's former name"})
+		}
+	}
+	return changes, nil
+}
+
+// installProjectMCP points Claude Code at mora mcp through .mcp.json and
 // approves that server in the clone's own settings, so no approval prompt
 // waits on it. A local registration takes precedence over .mcp.json, so an
 // older one is removed.
 func installProjectMCP(env Env) ([]Change, error) {
-	server := map[string]any{"type": "stdio", "command": "vibe", "args": []any{"mcp"}}
+	server := map[string]any{"type": "stdio", "command": "mora", "args": []any{"mcp"}}
 	added, err := setJSONKey(projectMCPPath(env), []string{"mcpServers", mcpServerName}, server)
 	if err != nil {
 		return nil, err
 	}
 	if added.Action == "updated" {
-		added.Action = "added MCP server " + mcpServerName + " (runs vibe mcp; no secrets, safe to commit)"
+		added.Action = "added MCP server " + mcpServerName + " (runs mora mcp; no secrets, safe to commit)"
 	}
-	approved, err := approveProjectMCP(claudeSettings(env), true)
+	approved, err := approveProjectMCP(claudeSettings(env), mcpServerName, true)
 	if err != nil {
 		return nil, err
 	}
@@ -192,17 +231,18 @@ func installProjectMCP(env Env) ([]Change, error) {
 	return changes, nil
 }
 
-// approveProjectMCP adds vibe to, or removes it from, enabledMcpjsonServers
-// in the clone's .claude/settings.local.json, which is this developer's alone.
-func approveProjectMCP(settings string, approve bool) (Change, error) {
+// approveProjectMCP adds the server name to, or removes it from,
+// enabledMcpjsonServers in the clone's .claude/settings.local.json, which is
+// this developer's alone.
+func approveProjectMCP(settings, name string, approve bool) (Change, error) {
 	root, existed, err := readJSONObject(settings)
 	if err != nil {
 		return Change{}, err
 	}
 	list, _ := root["enabledMcpjsonServers"].([]any)
-	list = slices.DeleteFunc(slices.Clone(list), func(v any) bool { return v == mcpServerName })
+	list = slices.DeleteFunc(slices.Clone(list), func(v any) bool { return v == name })
 	if approve {
-		list = append(list, mcpServerName)
+		list = append(list, name)
 	}
 	if len(list) == 0 {
 		delete(root, "enabledMcpjsonServers")
@@ -212,23 +252,24 @@ func approveProjectMCP(settings string, approve bool) (Change, error) {
 	change, err := writeJSONObject(settings, root, existed)
 	if err == nil && change.Action == "updated" {
 		change.Action = map[bool]string{true: "approved", false: "withdrew approval of"}[approve] +
-			" MCP server " + mcpServerName + " from .mcp.json"
+			" MCP server " + name + " from .mcp.json"
 	}
 	return change, err
 }
 
-// removeProjectMCP takes vibe's entry out of .mcp.json, and the file with it
-// when nothing else is left. Someone else's "vibe" server is left alone.
-func removeProjectMCP(path string) (Change, error) {
+// removeProjectMCP takes mora's (or vibe's) entry out of .mcp.json, and the
+// file with it when nothing else is left. Someone else's server of that
+// name is left alone.
+func removeProjectMCP(path, name string) (Change, error) {
 	root, existed, err := readJSONObject(path)
 	if err != nil {
 		return Change{}, err
 	}
 	servers, _ := root["mcpServers"].(map[string]any)
-	if !isVibeMCP(servers[mcpServerName]) {
+	if !isProjectMCP(servers[name], name) {
 		return Change{Path: path, Action: "nothing to remove"}, nil
 	}
-	delete(servers, mcpServerName)
+	delete(servers, name)
 	if len(servers) == 0 {
 		delete(root, "mcpServers")
 	}
@@ -262,7 +303,7 @@ func redact(args []string) []string {
 	out := make([]string, len(args))
 	for i, a := range args {
 		if strings.HasPrefix(a, "Authorization: Bearer ") {
-			a = `"Authorization: Bearer <token from vibe whoami --token>"`
+			a = `"Authorization: Bearer <token from mora whoami --token>"`
 		}
 		out[i] = a
 	}

@@ -6,8 +6,8 @@ import (
 	"strings"
 	"time"
 
-	"vibe-team/internal/api"
-	"vibe-team/internal/gitx"
+	"mora/internal/api"
+	"mora/internal/gitx"
 )
 
 // fetcher downloads a teammate's branch so their commit can be looked up. It
@@ -66,7 +66,7 @@ func staleWarnings(repo *gitx.Repo, results []api.PathResult, myBranch, integrat
 		case !has && conclusive:
 			warnings = append(warnings, fmt.Sprintf("%s in commit %s on %s, but %s hasn't pushed it, so you can't get it yet. Ask %s to push before you edit, or your changes will conflict.", who, short, r.Branch, r.Name, r.Name))
 		case !has:
-			warnings = append(warnings, fmt.Sprintf("%s in commit %s on %s, which your clone doesn't have and vibe couldn't fetch. Run git fetch, then merge or rebase; if it's still missing, %s hasn't pushed it yet.", who, short, r.Branch, r.Name))
+			warnings = append(warnings, fmt.Sprintf("%s in commit %s on %s, which your clone doesn't have and mora couldn't fetch. Run git fetch, then merge or rebase; if it's still missing, %s hasn't pushed it yet.", who, short, r.Branch, r.Name))
 		case r.Branch == myBranch:
 			warnings = append(warnings, fmt.Sprintf("%s in commit %s on your branch, which your HEAD doesn't include yet. Run git pull --rebase before editing.", who, short))
 		case integration != "" && repo.IsAncestor(r.Commit, integration):

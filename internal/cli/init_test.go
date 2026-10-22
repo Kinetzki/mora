@@ -6,7 +6,7 @@ import (
 	"strings"
 	"testing"
 
-	"vibe-team/internal/gitx"
+	"mora/internal/gitx"
 )
 
 // emptyRepo is a freshly initialized repository with no commits.

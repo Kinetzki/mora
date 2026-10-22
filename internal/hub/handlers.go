@@ -8,9 +8,9 @@ import (
 	"strings"
 	"time"
 
-	"vibe-team/internal/api"
-	"vibe-team/internal/pathkey"
-	"vibe-team/internal/state"
+	"mora/internal/api"
+	"mora/internal/pathkey"
+	"mora/internal/state"
 )
 
 const (
@@ -22,7 +22,7 @@ func sessionChannel(id string) string { return "session:" + id }
 
 func (h *Hub) handleInvitePage(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
-	fmt.Fprintf(w, "This is a vibe-team invite.\n\nIn your clone of the repository, run:\n\n  vibe join %s\n",
+	fmt.Fprintf(w, "This is a mora invite.\n\nIn your clone of the repository, run:\n\n  mora join %s\n",
 		strings.TrimSuffix(h.cfg.PublicURL, "/")+r.URL.Path)
 }
 
@@ -147,7 +147,7 @@ func shareNudge(res api.ReleaseResponse) string {
 		lines = append(lines, "Teammates can't get your changes to "+strings.Join(res.Uncommitted, ", ")+" until you commit and push them. Commit and push now, or tell the user to.")
 	}
 	if len(res.Unpushed) > 0 {
-		lines = append(lines, strings.Join(res.Unpushed, ", ")+" is committed, but vibe hasn't seen it pushed. Push it so teammates can pull it.")
+		lines = append(lines, strings.Join(res.Unpushed, ", ")+" is committed, but mora hasn't seen it pushed. Push it so teammates can pull it.")
 	}
 	return strings.Join(lines, "\n")
 }
@@ -220,7 +220,7 @@ func (h *Hub) handleSettle(_ http.ResponseWriter, r *http.Request, m *member) (a
 
 func (h *Hub) handleLeave(_ http.ResponseWriter, _ *http.Request, m *member) (any, error) {
 	if m.host {
-		return nil, fmt.Errorf("%w: the host ends the session with vibe end", errBadRequest)
+		return nil, fmt.Errorf("%w: the host ends the session with mora end", errBadRequest)
 	}
 	return nil, h.removeMember(m, "left the session")
 }

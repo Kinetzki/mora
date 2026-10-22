@@ -7,26 +7,26 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 Everything in the approved plan is built and tested:
 - the lease state machine;
 - the hub (HTTP API + MCP);
-- the `vibe` CLI, including the guided `vibe init`;
+- the `mora` CLI, including the guided `mora init`;
 - git integration;
 - Claude Code, Codex and Cursor adapters.
 
 What's still open:
 - **Phase 0**: capturing real hook payloads from each agent to pin fields their docs leave vague (marked "verify" in `internal/adapters`).
-- **Names**: the binary name `vibe` and module path `vibe-team` are placeholders.
 
 The full runtime design is [docs/flow.md](docs/flow.md); the user guide is [README.md](README.md). Update flow.md when behaviour changes.
 
 Decisions the user has made, so don't relitigate them:
+- **Name:** **mora**: the binary, module path, `~/.mora` and `MORA_HOME`. It was vibe / vibe-team, which clashes with Mistral's Vibe CLI (`vibe`, `~/.vibe`, `VIBE_HOME`). `internal/adapters` still recognises what vibe wrote (`legacyName`: hooks, MCP servers, the Codex section, git hooks and `.pre-vibe`), so a reinstall replaces it; keep that.
 - **Session model:** one developer **hosts**, teammates join by link, **LAN only**.
 - **Storage and language:** **in-memory** state with no Redis or other service, written in **Go**.
 - **Hub down:** hooks **fail open** with a warning; explicit CLI commands report the outage instead.
 - **Free files:** an edit to a free file is **auto-claimed**.
 - **Stale base:** a teammate's change missing from your clone gets a **warning, never a block**.
 - **Cross-branch edits:** the **host picks `deny` (default) or `warn`**; the same branch always denies.
-- **People's CLI is setup, monitoring and management** (init, host, join, status, watch, log, doctor, install; host: invite, kick, unlock, end). Agents claim and release through MCP and hooks. The same operations live under the hidden `vibe agent claim|release|plan|check`, for agents that only have a shell; exit codes are fixed and `--json` is available.
-- **`vibe init`:** an interactive setup modelled on `npm create vite`.
-- **Claude Code's MCP is a choice** (`vibe init`, `--claude-mcp`). `project` (default) puts a secret-free `vibe mcp` entry in `.mcp.json`. `local` runs `claude mcp add --scope local` with the URL and token.
+- **People's CLI is setup, monitoring and management** (init, host, join, status, watch, log, doctor, install; host: invite, kick, unlock, end). Agents claim and release through MCP and hooks. The same operations live under the hidden `mora agent claim|release|plan|check`, for agents that only have a shell; exit codes are fixed and `--json` is available.
+- **`mora init`:** an interactive setup modelled on `npm create vite`.
+- **Claude Code's MCP is a choice** (`mora init`, `--claude-mcp`). `project` (default) puts a secret-free `mora mcp` entry in `.mcp.json`. `local` runs `claude mcp add --scope local` with the URL and token.
 
 ## Commands
 
@@ -34,8 +34,8 @@ The primary dev machine is Windows with Go 1.26 and no C toolchain, so `-race` f
 
 ```
 go build ./...
-go install ./cmd/vibe                                       # puts vibe on PATH (agent/git hooks need it there)
-go install -ldflags "-X vibe-team/internal/cli.Version=dev-$(Get-Date -Format yyyy-MM-dd.HHmm)" ./cmd/vibe   # PowerShell: stamps the build so `vibe version` shows it
+go install ./cmd/mora                                       # puts mora on PATH (agent/git hooks need it there)
+go install -ldflags "-X mora/internal/cli.Version=dev-$(Get-Date -Format yyyy-MM-dd.HHmm)" ./cmd/mora   # PowerShell: stamps the build so `mora version` shows it
 go vet ./...
 go test ./...
 go test -run '^TestEndToEnd$' ./internal/cli                # one test
@@ -43,17 +43,17 @@ gofmt -l .                                                  # must print nothing
 go test -run '^$' -fuzz '^FuzzStateInvariants$' -fuzztime 60s ./internal/state   # one fuzz target at a time
 ```
 
-- **`TestEndToEnd`** (`internal/cli/e2e_test.go`) runs a real host in-process plus three clones, each with its own `VIBE_HOME`, through join, claims, hooks, commits, `init`, kick and end. Extend it when you add a user-facing flow.
+- **`TestEndToEnd`** (`internal/cli/e2e_test.go`) runs a real host in-process plus three clones, each with its own `MORA_HOME`, through join, claims, hooks, commits, `init`, kick and end. Extend it when you add a user-facing flow.
 - **`runSimulation`** (`internal/state/invariants_test.go`) drives random operation sequences and checks the state machine's guarantees after every step. When you add a state operation, add it to `runSimulation`; when you add a guarantee, add it to `invariantViolation`.
 
 ## Architecture
 
 ```
- cmd/vibe ──> internal/cli ──┬─> internal/hub ──> internal/state (pure, one mutex in hub)
+ cmd/mora ──> internal/cli ──┬─> internal/hub ──> internal/state (pure, one mutex in hub)
    (host runs the hub        ├─> internal/client (HTTP + per-clone session file)
     in-process)              ├─> internal/gitx (git commands, path canonicalization)
                              ├─> internal/adapters (per-agent hook parse/render + config install)
-                             ├─> internal/agentproc (which running agent a hook or vibe mcp works for)
+                             ├─> internal/agentproc (which running agent a hook or mora mcp works for)
                              └─> internal/lanaddr
  internal/api: the JSON contract between hub and clients
  internal/pathkey, internal/textsafe: boundary validation used by state and hub
@@ -61,12 +61,12 @@ go test -run '^$' -fuzz '^FuzzStateInvariants$' -fuzztime 60s ./internal/state  
 
 - **Two ways in, one set of operations.** MCP tools (`internal/hub/mcptools.go`) and the `/v1` JSON endpoints (`handlers.go`, `hooks.go`) call the same state operations.
   - **Identity** comes only from the bearer token. MCP runs stateless with JSON responses, and tool handlers read the guest from `req.Extra.TokenInfo.UserID`.
-  - **Which running agent** comes from the `Vibe-Agent` header, sent by hooks and `vibe mcp` and ignored when malformed.
+  - **Which running agent** comes from the `Mora-Agent` header, sent by hooks and `mora mcp` and ignored when malformed.
     - `internal/agentproc` computes it as the nearest ancestor process that isn't a shell: `<program>:<pid>:<start>`.
-    - `vibe mcp` also sends `Vibe-Branch`, since MCP calls carry no branch.
+    - `mora mcp` also sends `Mora-Branch`, since MCP calls carry no branch.
     - Shell diffs deliberately send no agent: a clone-wide diff can't tell whose edit it was.
   - **Locking:** handlers run with `h.mu` held. Request bodies are read before locking, and nothing under the lock does I/O.
-  - **`vibe mcp`** (`internal/cli/mcp_cmd.go`) is a stdio proxy.
+  - **`mora mcp`** (`internal/cli/mcp_cmd.go`) is a stdio proxy.
     - It builds its server with `hub.NewMCPServer`, the same declaration the hub serves, and forwards each call with the session's token.
     - It finds the clone via `CLAUDE_PROJECT_DIR`, else cwd, and re-reads the session file on every call.
     - Stdout is the protocol: nothing else may print there.
@@ -74,26 +74,26 @@ go test -run '^$' -fuzz '^FuzzStateInvariants$' -fuzztime 60s ./internal/state  
   - Clients send repo-relative paths. `gitx.Repo.Rel` canonicalizes symlinks, 8.3 short names, on-disk case and WSL paths.
   - The hub re-validates with `pathkey.Parse` and can relativize absolute paths agents send, using the guest's clone root recorded at join.
 - **Session files.**
-  - `~/.vibe-team/sessions/<hash of clone root>.json`, or `$VIBE_HOME` instead of `~/.vibe-team`.
+  - `~/.mora/sessions/<hash of clone root>.json`, or `$MORA_HOME` instead of `~/.mora`.
   - They hold the token, the circuit-breaker timestamp and the offline edit list.
-  - `client.Find` walks up directories with stat calls only, so `vibe hook` exits fast outside a session.
+  - `client.Find` walks up directories with stat calls only, so `mora hook` exits fast outside a session.
 - **Hooks (`internal/cli/hook_cmd.go`).**
   - They exit 0 on every failure (fail open), because agents treat other exit codes as allow anyway.
   - Allowed edits never emit `permissionDecision: "allow"`, because that would bypass the user's own permission prompts.
   - Shell edits are found by diffing `git status` snapshots taken before and after the shell tool.
   - **Fetch, never pull** (`internal/cli/stale.go`): when a teammate's commit for a file isn't in the clone, the hook fetches that one branch (validated name, 2 s, once per commit per 30 s) so the warning can say "pull" or "not pushed yet" for certain. Never add an automatic pull: it would change files under a running agent.
-  - Hook command strings (`vibe hook <agent> <event>`) must never change: Codex re-asks for trust when they do.
+  - Hook command strings (`mora hook <agent> <event>`) must never change: Codex re-asks for trust when they do. They changed once, from `vibe hook`, with the rename.
 - **Repo fingerprint = root commit(s) only.** Including the origin URL would refuse two local clones of one repo.
 - **The hub runs in the background** (`internal/cli/hub_background.go`).
-  - `vibe host` validates, then starts a detached copy of itself as `vibe host --foreground --ready-file <f>`. On Windows that's `CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW`, so child git and claude commands don't flash windows; elsewhere it's `Setsid`.
+  - `mora host` validates, then starts a detached copy of itself as `mora host --foreground --ready-file <f>`. On Windows that's `CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW`, so child git and claude commands don't flash windows; elsewhere it's `Setsid`.
   - The child runs in the clone's root (a Windows process's working directory can't be deleted) and writes `hostInfo` to the ready file once it listens. The parent then prints the banner and wires agents.
   - If the parent gives up (30 s, or Ctrl+C), it kills the child, so no hub comes up later unannounced.
   - Tests inject `Env.StartHub` or pass `--foreground`; never spawn the test binary.
-  - `vibe end` clears the session of a hub that died, but only when nothing listens on its port and the request wasn't cancelled. A slow hub must keep its session file, or nothing could stop it.
+  - `mora end` clears the session of a hub that died, but only when nothing listens on its port and the request wasn't cancelled. A slow hub must keep its session file, or nothing could stop it.
 - **Colour.** Use `env.out()` / `env.errs()` (`style.go`). They are off unless that stream is a terminal that takes escape codes and `NO_COLOR`/`TERM=dumb` are unset.
   - `terminalOutput` turns on escape codes in Windows consoles and reports whether that worked; a console that can't counts as plain, like a pipe.
   - Tables use `printTable`, which aligns by plain-text width; `text/tabwriter` counts escape codes and misaligns.
-  - `vibe init`'s menus follow `NO_COLOR` too, and never rely on colour alone: a pointer marks the cursor row, and a default shows after the caret.
+  - `mora init`'s menus follow `NO_COLOR` too, and never rely on colour alone: a pointer marks the cursor row, and a default shows after the caret.
 
 ### Rules `internal/state` enforces
 
@@ -101,7 +101,7 @@ go test -run '^$' -fuzz '^FuzzStateInvariants$' -fuzztime 60s ./internal/state  
    - Blocked paths come back `denied`, the rest `skipped`.
    - The denied caller becomes a waiter and gets `FILE_AVAILABLE`.
    - A hold-and-want cycle is reported once, and the newer lease yields.
-   - Dry runs (`vibe agent check`, pre-commit checks) ignore the lease limit.
+   - Dry runs (`mora agent check`, pre-commit checks) ignore the lease limit.
 2. **Ownership.** The owner is the guest. Agent sessions attach to leases.
    - `Lease.Instance` records which of the guest's running agents holds it (`InstanceID`; "" = the developer).
    - Another live agent of the same guest is blocked on every branch, because they share a clone.
@@ -134,13 +134,13 @@ go test -run '^$' -fuzz '^FuzzStateInvariants$' -fuzztime 60s ./internal/state  
   - Context: `additionalContext` on SessionStart, UserPromptSubmit, PreToolUse and PostToolUse.
   - Timeouts and exit codes other than 2 fail open.
 - **Claude Code project MCP.**
-  - `.mcp.json` servers need approval. vibe writes `enabledMcpjsonServers: ["vibe"]` to the untracked `.claude/settings.local.json`.
+  - `.mcp.json` servers need approval. mora writes `enabledMcpjsonServers: ["mora"]` to the untracked `.claude/settings.local.json`.
   - Claude Code applies that approval only in a folder it trusts; until then `claude mcp list` shows `⏸ Pending approval`. User-level `~/.claude/settings.json` approvals apply even in untrusted folders.
-  - Precedence by name is local > project > user, so project mode removes a local `vibe` registration.
+  - Precedence by name is local > project > user, so project mode removes a local `mora` registration.
   - Stdio servers get `CLAUDE_PROJECT_DIR`.
 - **Claude Code processes (verified on Windows, 2.1.306).**
   - Each window is its own `claude.exe`.
-  - `vibe mcp` is its direct child.
+  - `mora mcp` is its direct child.
   - Hooks run as `hook ← bash ← bash ← claude.exe` (Git Bash).
   - Claude Code passes no session id to stdio MCP servers, which outlive conversations. Hence the process-ancestor agent id.
 - **Codex hooks.** Same JSON shape as Claude Code; edits are `apply_patch`, with the patch in `tool_input.command`. Hooks must be trusted via `/hooks`, and `SessionEnd` gets only 1–3 s.
@@ -153,7 +153,7 @@ go test -run '^$' -fuzz '^FuzzStateInvariants$' -fuzztime 60s ./internal/state  
 
 - **Invisible characters in Go source.** When writing Go source through the Write tool, `\uXXXX` escapes for invisible characters were saved as the literal characters (a literal BOM breaks compilation). Use UTF-8 byte escapes like `"\xe2\x80\xae"`.
 - **Windows PowerShell 5.1.**
-  - It adds a UTF-8 BOM when piping to a native exe; `vibe hook` and `vibe mcp` strip it.
+  - It adds a UTF-8 BOM when piping to a native exe; `mora hook` and `mora mcp` strip it.
   - With `$ErrorActionPreference = 'Stop'`, it treats native stderr as a terminating error.
   - `Set-Content -Encoding utf8` writes a BOM; use `[IO.File]::WriteAllText` with `UTF8Encoding($false)` for source files.
 - **Composite literals in `if` headers.** A method call on one inside an `if` header needs parentheses: `if _, err := (Claude{}).Install(env); …`.

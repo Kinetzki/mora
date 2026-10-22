@@ -13,10 +13,10 @@ import (
 	"strings"
 	"time"
 
-	"vibe-team/internal/adapters"
-	"vibe-team/internal/api"
-	"vibe-team/internal/client"
-	"vibe-team/internal/gitx"
+	"mora/internal/adapters"
+	"mora/internal/api"
+	"mora/internal/client"
+	"mora/internal/gitx"
 )
 
 // agentEnv is where agent configs get written for this clone's session.
@@ -75,7 +75,7 @@ func bundledClaude(userHome string) string {
 
 // claudeMCPFlag declares --claude-mcp for the commands that wire agents.
 func claudeMCPFlag(fs *flag.FlagSet) *string {
-	return fs.String("claude-mcp", "", "how Claude Code reaches the session: project (a .mcp.json entry that runs vibe mcp; "+
+	return fs.String("claude-mcp", "", "how Claude Code reaches the session: project (a .mcp.json entry that runs mora mcp; "+
 		"works in the VS Code extension and the CLI) or local (claude mcp add). Default: what this clone uses already, else project")
 }
 
@@ -118,15 +118,15 @@ func installIntegrations(env *Env, sess *client.Session, repo *gitx.Repo, which,
 		installGitHooks(env, repo)
 	}
 	if which == "auto" && len(agents) == 0 {
-		printf(env, "No coding agents found on PATH. Wire one later with: vibe install claude|codex|cursor\n")
+		printf(env, "No coding agents found on PATH. Wire one later with: mora install claude|codex|cursor\n")
 	}
 }
 
 func installGitHooks(env *Env, repo *gitx.Repo) {
 	if hp := repo.HooksPath(); hp != "" {
-		printf(env, "  git: core.hooksPath is %s, so vibe didn't write hooks. Add these lines to that hook manager:\n", hp)
+		printf(env, "  git: core.hooksPath is %s, so mora didn't write hooks. Add these lines to that hook manager:\n", hp)
 		for _, name := range adapters.GitHooks {
-			printf(env, "    %s: vibe git %s\n", name, name)
+			printf(env, "    %s: mora git %s\n", name, name)
 		}
 		return
 	}

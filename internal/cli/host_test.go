@@ -14,7 +14,7 @@ import (
 	"time"
 )
 
-// inProcessHub stands in for the detached hub process: it runs `vibe host`
+// inProcessHub stands in for the detached hub process: it runs `mora host`
 // as p in a goroutine, in dir and writing to the log file as the real one does.
 func inProcessHub(ctx context.Context, p *person, stopped chan<- struct{}) func(string, []string, string) (*hubProcess, error) {
 	return func(dir string, args []string, logPath string) (*hubProcess, error) {
@@ -75,13 +75,13 @@ func TestHostRunsInTheBackground(t *testing.T) {
 	env.StartHub = inProcessHub(ctx, alice, stopped)
 
 	if code := Main(ctx, env, []string{"host", "--listen", "127.0.0.1", "--port", "0", "--agents", "none"}); code != ExitOK {
-		t.Fatalf("vibe host: exit %d\n%s\n%s", code, out.String(), errOut.String())
+		t.Fatalf("mora host: exit %d\n%s\n%s", code, out.String(), errOut.String())
 	}
-	if !inviteRE.MatchString(out.String()) || !strings.Contains(out.String(), "this terminal is free") || !strings.Contains(out.String(), "vibe end") {
-		t.Fatalf("vibe host returned without the invite and how to stop it:\n%s", out.String())
+	if !inviteRE.MatchString(out.String()) || !strings.Contains(out.String(), "this terminal is free") || !strings.Contains(out.String(), "mora end") {
+		t.Fatalf("mora host returned without the invite and how to stop it:\n%s", out.String())
 	}
 
-	// The terminal is free, and other vibe commands work while the hub runs.
+	// The terminal is free, and other mora commands work while the hub runs.
 	if s := alice.mustRun("status"); !strings.Contains(s, "alice (you)") {
 		t.Fatalf("status while hosting in the background:\n%s", s)
 	}
@@ -89,7 +89,7 @@ func TestHostRunsInTheBackground(t *testing.T) {
 	select {
 	case <-stopped:
 	case <-time.After(10 * time.Second):
-		t.Fatal("the background hub didn't stop after vibe end")
+		t.Fatal("the background hub didn't stop after mora end")
 	}
 	if code, _, _ := alice.run("", "status"); code != ExitNotJoined {
 		t.Fatalf("status after the hub ended: exit %d", code)
@@ -104,7 +104,7 @@ func TestBackgroundHostReportsAFailedStart(t *testing.T) {
 	var out, errOut syncBuffer
 	env := alice.env("", &out, &errOut)
 	env.StartHub = func(_ string, _ []string, logPath string) (*hubProcess, error) {
-		os.WriteFile(logPath, []byte("vibe host: can't listen on 127.0.0.1:7420\n"), 0o600)
+		os.WriteFile(logPath, []byte("mora host: can't listen on 127.0.0.1:7420\n"), 0o600)
 		exited := make(chan error, 1)
 		exited <- errors.New("exit status 1")
 		return &hubProcess{exited: exited, kill: func() {}}, nil
@@ -148,7 +148,7 @@ func TestEndClearsTheSessionOfAHubThatDied(t *testing.T) {
 		t.Fatalf("end with the hub gone: exit %d, %s %s", code, out, errOut)
 	}
 	if code, _, _ := alice.run("", "status"); code != ExitNotJoined {
-		t.Fatalf("the stale session survived vibe end: status exit %d", code)
+		t.Fatalf("the stale session survived mora end: status exit %d", code)
 	}
 }
 
@@ -180,6 +180,6 @@ func TestEndKeepsTheSessionOfAHubThatStillListens(t *testing.T) {
 		t.Fatalf("end with the hub still listening: exit %d, %s", code, out)
 	}
 	if _, err := os.Stat(file); err != nil {
-		t.Fatalf("vibe end removed the session of a hub that still listens: %v", err)
+		t.Fatalf("mora end removed the session of a hub that still listens: %v", err)
 	}
 }

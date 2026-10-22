@@ -195,17 +195,17 @@ func TestClaudeInstallKeepsForeignHooks(t *testing.T) {
 		t.Fatal("install dropped the user's permissions")
 	}
 	pre := root["hooks"].(map[string]any)["PreToolUse"].([]any)
-	if len(pre) != 3 { // the user's lint hook + vibe's pre-edit + pre-shell
+	if len(pre) != 3 { // the user's lint hook + mora's pre-edit + pre-shell
 		t.Fatalf("PreToolUse has %d groups, want 3: %v", len(pre), pre)
 	}
 	raw, _ := os.ReadFile(settings)
-	if !strings.Contains(string(raw), `"vibe hook claude pre-edit"`) || !strings.Contains(string(raw), "./lint.sh") {
+	if !strings.Contains(string(raw), `"mora hook claude pre-edit"`) || !strings.Contains(string(raw), "./lint.sh") {
 		t.Fatalf("settings = %s", raw)
 	}
 	if strings.Contains(string(raw), "tok123") {
 		t.Fatal("the token leaked into the repo's settings file")
 	}
-	if _, err := os.Stat(settings + ".vibe-bak"); err != nil {
+	if _, err := os.Stat(settings + ".mora-bak"); err != nil {
 		t.Fatal("no backup of the original settings")
 	}
 	addCall := calls[len(calls)-1]
@@ -220,7 +220,7 @@ func TestClaudeInstallKeepsForeignHooks(t *testing.T) {
 		t.Fatal(err)
 	}
 	raw, _ = os.ReadFile(settings)
-	if strings.Contains(string(raw), "vibe hook") || !strings.Contains(string(raw), "./lint.sh") {
+	if strings.Contains(string(raw), "mora hook") || !strings.Contains(string(raw), "./lint.sh") {
 		t.Fatalf("after uninstall = %s", raw)
 	}
 }
@@ -254,14 +254,14 @@ func TestClaudeInstallProjectMCP(t *testing.T) {
 		}
 	}
 	servers := readJSON(t, mcpPath)["mcpServers"].(map[string]any)
-	if servers["db"] == nil || !isVibeMCP(servers["vibe"]) {
-		t.Fatalf(".mcp.json servers = %v, want the team's db server and vibe's", servers)
+	if servers["db"] == nil || !isProjectMCP(servers["mora"], "mora") {
+		t.Fatalf(".mcp.json servers = %v, want the team's db server and mora's", servers)
 	}
 	if raw, _ := os.ReadFile(mcpPath); strings.Contains(string(raw), "tok123") || strings.Contains(string(raw), "7420") {
 		t.Fatalf(".mcp.json holds the hub address or token, so it can't be committed: %s", raw)
 	}
-	if got := readJSON(t, settings)["enabledMcpjsonServers"]; !reflect.DeepEqual(got, []any{"vibe"}) {
-		t.Fatalf("enabledMcpjsonServers = %v, want vibe approved once", got)
+	if got := readJSON(t, settings)["enabledMcpjsonServers"]; !reflect.DeepEqual(got, []any{"mora"}) {
+		t.Fatalf("enabledMcpjsonServers = %v, want mora approved once", got)
 	}
 	for _, c := range calls {
 		if slices.Contains(c, "add") {
@@ -282,7 +282,7 @@ func TestClaudeInstallProjectMCP(t *testing.T) {
 	if ClaudeMCPMode(env) != MCPLocal {
 		t.Fatal("a clone switched to local mode reverted to project mode")
 	}
-	if !isVibeMCP(readJSON(t, mcpPath)["mcpServers"].(map[string]any)["vibe"]) {
+	if !isProjectMCP(readJSON(t, mcpPath)["mcpServers"].(map[string]any)["mora"], "mora") {
 		t.Fatal("local mode removed the .mcp.json entry teammates may share")
 	}
 	if !slices.Contains(calls[len(calls)-1], "add") {
@@ -292,7 +292,7 @@ func TestClaudeInstallProjectMCP(t *testing.T) {
 	if _, err := (Claude{}).Uninstall(env); err != nil {
 		t.Fatal(err)
 	}
-	if servers := readJSON(t, mcpPath)["mcpServers"].(map[string]any); servers["vibe"] != nil || servers["db"] == nil {
+	if servers := readJSON(t, mcpPath)["mcpServers"].(map[string]any); servers["mora"] != nil || servers["db"] == nil {
 		t.Fatalf("after uninstall, .mcp.json servers = %v", servers)
 	}
 }
@@ -341,7 +341,7 @@ func TestCodexInstall(t *testing.T) {
 	}
 
 	text, _ := os.ReadFile(config)
-	if strings.Count(string(text), "[mcp_servers.vibe]") != 1 || !strings.Contains(string(text), `"Bearer tok456"`) || strings.Contains(string(text), "tok123") {
+	if strings.Count(string(text), "[mcp_servers.mora]") != 1 || !strings.Contains(string(text), `"Bearer tok456"`) || strings.Contains(string(text), "tok123") {
 		t.Fatalf("config.toml = %s", text)
 	}
 	if !strings.HasPrefix(string(text), original) {
@@ -356,19 +356,19 @@ func TestCodexInstall(t *testing.T) {
 		t.Fatal(err)
 	}
 	text, _ = os.ReadFile(config)
-	if strings.Contains(string(text), "vibe") || !strings.Contains(string(text), "[mcp_servers.other]") {
+	if strings.Contains(string(text), "mora") || !strings.Contains(string(text), "[mcp_servers.other]") {
 		t.Fatalf("after uninstall config.toml = %s", text)
 	}
 }
 
-func TestCodexRefusesAForeignVibeServer(t *testing.T) {
+func TestCodexRefusesAForeignMoraServer(t *testing.T) {
 	env := testEnv(t)
 	config := filepath.Join(env.UserHome, ".codex", "config.toml")
 	os.MkdirAll(filepath.Dir(config), 0o755)
-	os.WriteFile(config, []byte("[mcp_servers.vibe]\nurl = \"http://elsewhere\"\n"), 0o644)
+	os.WriteFile(config, []byte("[mcp_servers.mora]\nurl = \"http://elsewhere\"\n"), 0o644)
 
 	if _, err := (Codex{}).Install(env); err == nil {
-		t.Fatal("overwrote a [mcp_servers.vibe] table vibe didn't write")
+		t.Fatal("overwrote a [mcp_servers.mora] table mora didn't write")
 	}
 }
 
@@ -394,8 +394,8 @@ func TestCursorInstall(t *testing.T) {
 	}
 
 	servers := readJSON(t, mcpPath)["mcpServers"].(map[string]any)
-	vibe := servers["vibe"].(map[string]any)
-	if servers["github"] == nil || vibe["url"] != "http://192.168.1.20:7420/mcp" || vibe["headers"].(map[string]any)["Authorization"] != "Bearer tok123" {
+	mora := servers["mora"].(map[string]any)
+	if servers["github"] == nil || mora["url"] != "http://192.168.1.20:7420/mcp" || mora["headers"].(map[string]any)["Authorization"] != "Bearer tok123" {
 		t.Fatalf("mcp.json servers = %v", servers)
 	}
 	hooks := readJSON(t, filepath.Join(env.RepoRoot, ".cursor", "hooks.json"))
@@ -407,13 +407,13 @@ func TestCursorInstall(t *testing.T) {
 		t.Fatal(err)
 	}
 	servers = readJSON(t, mcpPath)["mcpServers"].(map[string]any)
-	if servers["vibe"] != nil || servers["github"] == nil {
+	if servers["mora"] != nil || servers["github"] == nil {
 		t.Fatalf("after uninstall servers = %v", servers)
 	}
 	if _, err := os.Stat(filepath.Join(env.RepoRoot, ".cursor", "hooks.json")); err == nil {
 		raw, _ := os.ReadFile(filepath.Join(env.RepoRoot, ".cursor", "hooks.json"))
-		if strings.Contains(string(raw), "vibe hook") {
-			t.Fatalf("hooks.json still has vibe entries: %s", raw)
+		if strings.Contains(string(raw), "mora hook") {
+			t.Fatalf("hooks.json still has mora entries: %s", raw)
 		}
 	}
 }
@@ -448,11 +448,11 @@ func TestGitHooks(t *testing.T) {
 
 	for _, name := range GitHooks {
 		data, err := os.ReadFile(filepath.Join(dir, name))
-		if err != nil || !strings.Contains(string(data), "vibe git "+name) {
+		if err != nil || !strings.Contains(string(data), "mora git "+name) {
 			t.Fatalf("%s = %q, %v", name, data, err)
 		}
 	}
-	if aside, _ := os.ReadFile(filepath.Join(dir, "pre-commit.pre-vibe")); string(aside) != original {
+	if aside, _ := os.ReadFile(filepath.Join(dir, "pre-commit.pre-mora")); string(aside) != original {
 		t.Fatal("the user's pre-commit hook was not kept")
 	}
 	if push, _ := os.ReadFile(filepath.Join(dir, "pre-push")); !strings.Contains(string(push), "input=$(cat)") {
@@ -473,7 +473,132 @@ func TestGitHooks(t *testing.T) {
 func TestHookCommandsNeverChange(t *testing.T) {
 	// Codex re-asks for trust when a hook's command changes, so these strings
 	// are a compatibility contract.
-	if got := hookCommand("codex", PreEdit); got != "vibe hook codex pre-edit" {
+	if got := hookCommand("codex", PreEdit); got != "mora hook codex pre-edit" {
 		t.Fatalf("hook command = %q", got)
+	}
+}
+
+// writeFiles creates each file (path relative to root) with its content.
+func writeFiles(t *testing.T, root string, files map[string]string) {
+	t.Helper()
+	for name, content := range files {
+		path := filepath.Join(root, name)
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte(content), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+// What vibe, mora's former name, wrote is replaced, not kept beside mora's.
+func TestClaudeInstallReplacesWhatVibeWrote(t *testing.T) {
+	env := testEnv(t)
+	writeFiles(t, env.RepoRoot, map[string]string{
+		".claude/settings.local.json": `{"enabledMcpjsonServers":["db","vibe"],"hooks":{"PreToolUse":[{"matcher":"Edit","hooks":[{"type":"command","command":"vibe hook claude pre-edit"}]}]}}`,
+		".mcp.json":                   `{"mcpServers":{"db":{"command":"db-server"},"vibe":{"type":"stdio","command":"vibe","args":["mcp"]}}}`,
+	})
+	var calls [][]string
+	env.RunClaude = func(args ...string) (string, error) { calls = append(calls, args); return "", nil }
+
+	if _, err := (Claude{}).Install(env); err != nil {
+		t.Fatal(err)
+	}
+	settings := filepath.Join(env.RepoRoot, ".claude", "settings.local.json")
+	if raw, _ := os.ReadFile(settings); strings.Contains(string(raw), "vibe") || !strings.Contains(string(raw), "mora hook claude pre-edit") {
+		t.Fatalf("settings = %s; want vibe's hooks and approval replaced by mora's", raw)
+	}
+	if got := readJSON(t, settings)["enabledMcpjsonServers"]; !reflect.DeepEqual(got, []any{"db", "mora"}) {
+		t.Fatalf("enabledMcpjsonServers = %v", got)
+	}
+	servers := readJSON(t, filepath.Join(env.RepoRoot, ".mcp.json"))["mcpServers"].(map[string]any)
+	if servers["vibe"] != nil || servers["db"] == nil || !isProjectMCP(servers["mora"], "mora") {
+		t.Fatalf(".mcp.json servers = %v", servers)
+	}
+	if !slices.ContainsFunc(calls, func(c []string) bool { return slices.Equal(c, []string{"mcp", "remove", "--scope", "local", "vibe"}) }) {
+		t.Fatalf("calls = %v; vibe's local registration must go too", calls)
+	}
+}
+
+func TestClaudeKeepsTheModeVibeChose(t *testing.T) {
+	env := testEnv(t)
+	writeFiles(t, env.RepoRoot, map[string]string{
+		".claude/settings.local.json": `{"hooks":{"Stop":[{"hooks":[{"type":"command","command":"vibe hook claude stop"}]}]}}`,
+	})
+	if ClaudeMCPMode(env) != MCPLocal {
+		t.Fatal("a clone vibe wired in local mode would switch to project mode")
+	}
+}
+
+func TestCodexInstallReplacesVibesSection(t *testing.T) {
+	env := testEnv(t)
+	writeFiles(t, env.UserHome, map[string]string{
+		".codex/config.toml": "model = \"gpt-5\"\n\n# >>> vibe-team (managed by vibe; remove with: vibe uninstall codex)\n" +
+			"[mcp_servers.vibe]\nurl = \"http://192.168.1.20:7420/mcp\"\n# <<< vibe-team\n",
+	})
+	writeFiles(t, env.RepoRoot, map[string]string{
+		".codex/hooks.json": `{"hooks":{"Stop":[{"hooks":[{"type":"command","command":"vibe hook codex stop"}]}]}}`,
+	})
+
+	if _, err := (Codex{}).Install(env); err != nil {
+		t.Fatal(err)
+	}
+	text, _ := os.ReadFile(filepath.Join(env.UserHome, ".codex", "config.toml"))
+	if strings.Contains(string(text), "vibe") || strings.Count(string(text), "[mcp_servers.mora]") != 1 || !strings.HasPrefix(string(text), "model = \"gpt-5\"\n") {
+		t.Fatalf("config.toml = %s", text)
+	}
+	if raw, _ := os.ReadFile(filepath.Join(env.RepoRoot, ".codex", "hooks.json")); strings.Contains(string(raw), "vibe hook") {
+		t.Fatalf("hooks.json kept vibe's hooks: %s", raw)
+	}
+}
+
+func TestCursorInstallReplacesVibesServer(t *testing.T) {
+	env := testEnv(t)
+	mcpPath := filepath.Join(env.UserHome, ".cursor", "mcp.json")
+	writeFiles(t, env.UserHome, map[string]string{
+		".cursor/mcp.json": `{"mcpServers":{"vibe":{"url":"http://192.168.1.20:7420/mcp","headers":{"Authorization":"Bearer old"}}}}`,
+	})
+	if _, err := (Cursor{}).Install(env); err != nil {
+		t.Fatal(err)
+	}
+	if servers := readJSON(t, mcpPath)["mcpServers"].(map[string]any); servers["vibe"] != nil || servers["mora"] == nil {
+		t.Fatalf("mcp.json servers = %v", servers)
+	}
+
+	// A server named vibe that vibe didn't write stays.
+	writeFiles(t, env.UserHome, map[string]string{".cursor/mcp.json": `{"mcpServers":{"vibe":{"command":"vibe-server"}}}`})
+	if _, err := (Cursor{}).Install(env); err != nil {
+		t.Fatal(err)
+	}
+	if readJSON(t, mcpPath)["mcpServers"].(map[string]any)["vibe"] == nil {
+		t.Fatal("removed someone else's vibe server")
+	}
+}
+
+func TestGitHooksReplaceVibes(t *testing.T) {
+	const mine = "#!/bin/sh\necho mine\n"
+	const vibes = "#!/bin/sh\n# vibe-team: managed hook (vibe uninstall git removes it)\nvibe git pre-commit \"$@\" || true\n"
+
+	dir := t.TempDir()
+	writeFiles(t, dir, map[string]string{"pre-commit": vibes, "pre-commit.pre-vibe": mine})
+	if _, err := InstallGitHooks(dir); err != nil {
+		t.Fatal(err)
+	}
+	if data, _ := os.ReadFile(filepath.Join(dir, "pre-commit")); strings.Contains(string(data), "vibe") || !strings.Contains(string(data), "mora git pre-commit") {
+		t.Fatalf("pre-commit = %q, want mora's hook in place of vibe's", data)
+	}
+	if aside, _ := os.ReadFile(filepath.Join(dir, "pre-commit.pre-mora")); string(aside) != mine {
+		t.Fatal("the hook vibe set aside no longer runs")
+	}
+
+	// Uninstalling where only vibe's hook is left restores the original too.
+	dir = t.TempDir()
+	writeFiles(t, dir, map[string]string{"pre-commit": vibes, "pre-commit.pre-vibe": mine})
+	if _, err := UninstallGitHooks(dir); err != nil {
+		t.Fatal(err)
+	}
+	if data, _ := os.ReadFile(filepath.Join(dir, "pre-commit")); string(data) != mine {
+		t.Fatalf("pre-commit after uninstall = %q, want the original back", data)
 	}
 }

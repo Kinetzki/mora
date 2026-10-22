@@ -65,7 +65,7 @@ func (Cursor) Render(e Event, out Output) ([]byte, int) {
 	return []byte("{}"), 0
 }
 
-// cursorEvents maps vibe events to Cursor hook names and tool matchers.
+// cursorEvents maps mora events to Cursor hook names and tool matchers.
 var cursorEvents = []struct {
 	event   Event
 	name    string
@@ -99,11 +99,15 @@ func (c Cursor) Install(env Env) ([]Change, error) {
 		"url":     strings.TrimSuffix(env.HubURL, "/") + "/mcp",
 		"headers": map[string]any{"Authorization": "Bearer " + env.Token},
 	}
-	change, err := setJSONKey(filepath.Join(env.UserHome, ".cursor", "mcp.json"), []string{"mcpServers", mcpServerName}, server)
+	change, err := setJSONKey(cursorMCPPath(env), []string{"mcpServers", mcpServerName}, server)
 	if err != nil {
 		return nil, err
 	}
-	return append(changes, change), nil
+	legacy, err := removeLegacyCursorMCP(cursorMCPPath(env))
+	if err != nil {
+		return nil, err
+	}
+	return append(append(changes, change), legacy...), nil
 }
 
 func (c Cursor) Uninstall(env Env) ([]Change, error) {
@@ -111,9 +115,39 @@ func (c Cursor) Uninstall(env Env) ([]Change, error) {
 	if err != nil {
 		return nil, err
 	}
-	change, err := setJSONKey(filepath.Join(env.UserHome, ".cursor", "mcp.json"), []string{"mcpServers", mcpServerName}, nil)
+	change, err := setJSONKey(cursorMCPPath(env), []string{"mcpServers", mcpServerName}, nil)
 	if err != nil {
 		return nil, err
 	}
-	return append(changes, change), nil
+	legacy, err := removeLegacyCursorMCP(cursorMCPPath(env))
+	if err != nil {
+		return nil, err
+	}
+	return append(append(changes, change), legacy...), nil
+}
+
+func cursorMCPPath(env Env) string { return filepath.Join(env.UserHome, ".cursor", "mcp.json") }
+
+// removeLegacyCursorMCP drops the server vibe, mora's former name, added to
+// Cursor's mcp.json, recognised by the hub URL and bearer header it wrote.
+// Anything else named vibe stays, and nothing is reported when none is there.
+func removeLegacyCursorMCP(path string) ([]Change, error) {
+	root, _, err := readJSONObject(path)
+	if err != nil {
+		return nil, err
+	}
+	servers, _ := root["mcpServers"].(map[string]any)
+	server, _ := servers[legacyName].(map[string]any)
+	url, _ := server["url"].(string)
+	headers, _ := server["headers"].(map[string]any)
+	auth, _ := headers["Authorization"].(string)
+	if !strings.HasSuffix(url, "/mcp") || !strings.HasPrefix(auth, "Bearer ") {
+		return nil, nil
+	}
+	change, err := setJSONKey(path, []string{"mcpServers", legacyName}, nil)
+	if err != nil {
+		return nil, err
+	}
+	change.Action = "removed MCP server " + legacyName + ", mora's former name"
+	return []Change{change}, nil
 }

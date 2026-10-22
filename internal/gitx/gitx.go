@@ -1,4 +1,4 @@
-// Package gitx runs the git commands vibe needs and turns OS paths into the
+// Package gitx runs the git commands mora needs and turns OS paths into the
 // repo-relative, slash-separated paths the hub keys leases by.
 package gitx
 
@@ -322,7 +322,7 @@ func nonEmpty(ss []string) []string {
 }
 
 // HooksPath returns core.hooksPath if the repository sets one (husky,
-// lefthook), in which case vibe must not write into .git/hooks.
+// lefthook), in which case mora must not write into .git/hooks.
 func (r *Repo) HooksPath() string {
 	out, err := r.Git("config", "--get", "core.hooksPath")
 	if err != nil {

@@ -5,7 +5,7 @@ import (
 	"strings"
 	"testing"
 
-	"vibe-team/internal/pathkey"
+	"mora/internal/pathkey"
 )
 
 // TestEveryMethodRejectsBadInput checks the validation at the top of each

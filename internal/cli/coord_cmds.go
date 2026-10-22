@@ -10,8 +10,8 @@ import (
 	"strings"
 	"time"
 
-	"vibe-team/internal/api"
-	"vibe-team/internal/client"
+	"mora/internal/api"
+	"mora/internal/client"
 )
 
 func printJSON(env *Env, v any) error {
@@ -236,7 +236,7 @@ func renderClaim(env *Env, resp api.ClaimResponse, dryRun bool) {
 		}
 	}
 	if !resp.Granted && !dryRun {
-		printf(env, "Nothing was claimed. You'll see it in vibe watch when the files free up.\n")
+		printf(env, "Nothing was claimed. You'll see it in mora watch when the files free up.\n")
 	}
 	for _, e := range resp.Notices.Events {
 		printf(env, "  %s %s\n", s.dim("·"), e.Message)
@@ -283,7 +283,7 @@ func runRelease(ctx context.Context, env *Env, args []string) error {
 			warnf(env, "%s %s: teammates can't get those changes until you do\n", e.yellow("commit and push"), strings.Join(resp.Uncommitted, ", "))
 		}
 		if len(resp.Unpushed) > 0 {
-			warnf(env, "%s %s: it's committed, but vibe hasn't seen it pushed\n", e.yellow("push"), strings.Join(resp.Unpushed, ", "))
+			warnf(env, "%s %s: it's committed, but mora hasn't seen it pushed\n", e.yellow("push"), strings.Join(resp.Unpushed, ", "))
 		}
 	case len(resp.Recorded) > 0:
 		printf(env, "Your leases had already ended; recorded the summary for %s.\n", strings.Join(resp.Recorded, ", "))

@@ -5,7 +5,7 @@ import (
 	"testing"
 	"time"
 
-	"vibe-team/internal/pathkey"
+	"mora/internal/pathkey"
 )
 
 var t0 = time.Date(2026, 10, 22, 9, 0, 0, 0, time.UTC)

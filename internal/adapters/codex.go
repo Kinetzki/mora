@@ -73,9 +73,31 @@ func patchPaths(patch string) []string {
 const (
 	codexEditMatcher  = "apply_patch|Edit|Write"
 	codexShellMatcher = "Bash"
-	tomlBegin         = "# >>> vibe-team (managed by vibe; remove with: vibe uninstall codex)"
-	tomlEnd           = "# <<< vibe-team"
+	tomlBegin         = "# >>> mora (managed by mora; remove with: mora uninstall codex)"
+	tomlEnd           = "# <<< mora"
 )
+
+// tomlSections are the markers of mora's section, then of the one vibe,
+// mora's former name, wrote; those must match what vibe wrote exactly.
+var tomlSections = [][2]string{
+	{tomlBegin, tomlEnd},
+	{"# >>> vibe-team (managed by vibe; remove with: vibe uninstall codex)", "# <<< vibe-team"},
+}
+
+// findSection locates mora's (or vibe's) marked section: text[start:end] is
+// all of it, markers included.
+func findSection(text string) (start, end int, found bool) {
+	for _, markers := range tomlSections {
+		begin := strings.Index(text, markers[0])
+		if begin < 0 {
+			continue
+		}
+		if n := strings.Index(text[begin:], markers[1]); n >= 0 {
+			return begin, begin + n + len(markers[1]), true
+		}
+	}
+	return 0, 0, false
+}
 
 func (c Codex) codexHome(env Env) string {
 	if env.CodexHome != "" {
@@ -95,7 +117,7 @@ func (c Codex) Install(env Env) ([]Change, error) {
 	if err != nil {
 		return nil, err
 	}
-	changes = append(changes, change, Change{Path: "codex", Action: "in Codex, run /hooks and trust the vibe hooks, or they won't run"})
+	changes = append(changes, change, Change{Path: "codex", Action: "in Codex, run /hooks and trust the mora hooks, or they won't run"})
 	return changes, nil
 }
 
@@ -111,7 +133,7 @@ func (c Codex) Uninstall(env Env) ([]Change, error) {
 	return append(changes, change), nil
 }
 
-// writeManagedBlock replaces vibe's marked section of a TOML file (or appends
+// writeManagedBlock replaces mora's marked section of a TOML file (or appends
 // it), leaving everything else untouched. An empty block removes the section.
 func writeManagedBlock(path, block string) (Change, error) {
 	data, err := os.ReadFile(path)
@@ -119,23 +141,23 @@ func writeManagedBlock(path, block string) (Change, error) {
 		return Change{}, err
 	}
 	text := string(data)
-	start, end := strings.Index(text, tomlBegin), strings.Index(text, tomlEnd)
+	start, end, found := findSection(text)
 	outside := text
-	if start >= 0 && end > start {
-		outside = text[:start] + text[end+len(tomlEnd):]
+	if found {
+		outside = text[:start] + text[end:]
 	}
 	if block != "" && strings.Contains(outside, "[mcp_servers."+mcpServerName+"]") {
-		return Change{}, fmt.Errorf("%s already defines [mcp_servers.%s] outside vibe's section; remove it and run vibe install codex again", path, mcpServerName)
+		return Change{}, fmt.Errorf("%s already defines [mcp_servers.%s] outside mora's section; remove it and run mora install codex again", path, mcpServerName)
 	}
 	var next string
 	switch {
-	case start >= 0 && end > start && block == "":
-		next = strings.TrimRight(text[:start], "\n") + "\n" + strings.TrimLeft(text[end+len(tomlEnd):], "\n")
+	case found && block == "":
+		next = strings.TrimRight(text[:start], "\n") + "\n" + strings.TrimLeft(text[end:], "\n")
 		if strings.TrimSpace(next) == "" {
 			next = ""
 		}
-	case start >= 0 && end > start:
-		next = text[:start] + tomlBegin + "\n" + block + tomlEnd + text[end+len(tomlEnd):]
+	case found:
+		next = text[:start] + tomlBegin + "\n" + block + tomlEnd + text[end:]
 	case block == "":
 		return Change{Path: path, Action: "nothing to remove"}, nil
 	default:

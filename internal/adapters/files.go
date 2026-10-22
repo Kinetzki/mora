@@ -12,8 +12,8 @@ import (
 	"strings"
 )
 
-// Config edits preserve everything vibe doesn't own. The first time vibe
-// changes an existing file it keeps a copy next to it as <file>.vibe-bak.
+// Config edits preserve everything mora doesn't own. The first time mora
+// changes an existing file it keeps a copy next to it as <file>.mora-bak.
 
 // readJSONObject reads a JSON object file; a missing file is an empty object.
 func readJSONObject(path string) (map[string]any, bool, error) {
@@ -34,7 +34,7 @@ func readJSONObject(path string) (map[string]any, bool, error) {
 	return obj, true, nil
 }
 
-// writeJSONObject writes obj, or removes the file when vibe created it and
+// writeJSONObject writes obj, or removes the file when mora created it and
 // nothing is left in it.
 func writeJSONObject(path string, obj map[string]any, existed bool) (Change, error) {
 	if len(obj) == 0 && !existed {
@@ -60,7 +60,7 @@ func writeFile(path string, data []byte, existed bool) error {
 		return err
 	}
 	if existed {
-		backup := path + ".vibe-bak"
+		backup := path + ".mora-bak"
 		if _, err := os.Stat(backup); errors.Is(err, os.ErrNotExist) {
 			if old, err := os.ReadFile(path); err == nil {
 				if err := os.WriteFile(backup, old, 0o600); err != nil {
@@ -72,10 +72,10 @@ func writeFile(path string, data []byte, existed bool) error {
 	return os.WriteFile(path, data, 0o600)
 }
 
-// writeHooks replaces vibe's entries in a Claude Code or Codex style hooks
+// writeHooks replaces mora's entries in a Claude Code or Codex style hooks
 // file ({"hooks": {"Event": [{"matcher": …, "hooks": [{"command": …}]}]}}).
-// Entries whose command starts with "vibe hook <agent> " are vibe's; nil ours
-// removes them.
+// Entries whose command starts with "mora hook <agent> " (or "vibe hook
+// <agent> ", from before the rename) are mora's; nil ours removes them.
 func writeHooks(path string, ours map[string][]any, agent string) ([]Change, error) {
 	root, existed, err := readJSONObject(path)
 	if err != nil {
@@ -177,7 +177,7 @@ func isOurs(h any, agent string) bool {
 		return false
 	}
 	cmd, _ := m["command"].(string)
-	return strings.HasPrefix(cmd, commandPrefix(agent))
+	return strings.HasPrefix(cmd, commandPrefix(agent)) || strings.HasPrefix(cmd, legacyCommandPrefix(agent))
 }
 
 // setJSONKey sets (or, for a nil value, deletes) a nested key in a JSON file.

@@ -6,7 +6,7 @@ import (
 	"testing"
 	"time"
 
-	"vibe-team/internal/pathkey"
+	"mora/internal/pathkey"
 )
 
 func TestReleaseRecordsAndNotifiesWaiters(t *testing.T) {

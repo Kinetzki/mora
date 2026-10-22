@@ -1,10 +1,10 @@
-# vibe-team
+# mora
 
 **File locks and a shared to-do board for teams whose developers each run coding agents.**
 
 One developer can now ship a feature with Claude Code, Codex or Cursor. Several developers doing that on the same repository is where it breaks: each agent works blind, two of them rewrite the same file, and the clash only shows up at merge time.
 
-vibe-team gives everyone's agents a shared view of who is changing what:
+mora gives everyone's agents a shared view of who is changing what:
 
 - **Claim before edit.** An agent claims the files it's about to change, with a one-line intent. Teammates' agents can see the claims.
 - **Blocked edits.** An edit to a file someone else holds is denied. The agent is told who holds it, on which branch, and why.
@@ -13,7 +13,7 @@ vibe-team gives everyone's agents a shared view of who is changing what:
 
 One developer **hosts** a small coordination server (the *hub*) on their machine, and teammates **join** with an invite link. There is no cloud service, account or database: the hub keeps everything in memory for the length of the session.
 
-> **Status:** early and LAN-only. It works on Windows, macOS and Linux and is tested end to end, but it hasn't been used in production yet. The names `vibe` and `vibe-team` are placeholders.
+> **Status:** early and LAN-only. It works on Windows, macOS and Linux and is tested end to end, but it hasn't been used in production yet.
 
 ---
 
@@ -25,7 +25,7 @@ One developer **hosts** a small coordination server (the *hub*) on their machine
 - [Set up a session](#set-up-a-session)
 - [Day-to-day use](#day-to-day-use)
 - [Try it on one machine](#try-it-on-one-machine)
-- [What vibe writes where](#what-vibe-writes-where)
+- [What mora writes where](#what-mora-writes-where)
 - [Rules worth knowing](#rules-worth-knowing)
 - [Command reference](#command-reference)
 - [Troubleshooting](#troubleshooting)
@@ -40,7 +40,7 @@ One developer **hosts** a small coordination server (the *hub*) on their machine
 ```
    Alice's laptop (host)                         Bob's laptop
  ┌───────────────────────────┐               ┌───────────────────────────┐
- │ vibe host  ── the hub ◄───┼──── LAN ──────┼── vibe join <link>        │
+ │ mora host  ── the hub ◄───┼──── LAN ──────┼── mora join <link>        │
  │   ▲   in memory: leases,  │               │                           │
  │   │   plans, change log   │               │                           │
  │ Claude Code ×2  Codex     │               │ Cursor   Claude Code      │
@@ -55,11 +55,11 @@ Three things tie each clone to the hub:
 2. **Agent hooks** run before and after every edit. They deny an edit to a file someone else holds, and auto-claim a free file. They do this even if the agent never calls the tools.
 3. **Git hooks** report commits and pushes, so the next person learns whether they need to pull first. They warn but never block git.
 
-People mostly watch: `vibe status` shows the board, and the host can free stuck files or remove someone.
+People mostly watch: `mora status` shows the board, and the host can free stuck files or remove someone.
 
 ## Requirements
 
-- **Go 1.26 or later** to build `vibe`, and **git**.
+- **Go 1.26 or later** to build `mora`, and **git**.
 - **Same network.** Every teammate's machine must reach the host's machine: the same LAN, or a VPN such as Tailscale or WireGuard.
 - **One repository with at least one commit.** Each teammate works in their own clone of it.
 - **At least one supported agent:**
@@ -67,18 +67,20 @@ People mostly watch: `vibe status` shows the board, and the host can free stuck 
   - the Codex CLI;
   - Cursor.
 
-  Agents that only have a shell (Aider, Gemini CLI, your own scripts) can still take part through `vibe agent`; see [below](#agents-that-only-have-a-shell).
+  Agents that only have a shell (Aider, Gemini CLI, your own scripts) can still take part through `mora agent`; see [below](#agents-that-only-have-a-shell).
 
 ## Install
 
 Every teammate installs the same version. From a checkout of this repository:
 
 ```
-go install ./cmd/vibe
-vibe version
+go install ./cmd/mora
+mora version
 ```
 
-This puts `vibe` in Go's bin folder (`%USERPROFILE%\go\bin` on Windows, `~/go/bin` elsewhere). **That folder must be on your PATH**, because agent hooks and git hooks call `vibe` by name. `vibe doctor` checks this for you.
+This puts `mora` in Go's bin folder (`%USERPROFILE%\go\bin` on Windows, `~/go/bin` elsewhere). **That folder must be on your PATH**, because agent hooks and git hooks call `mora` by name. `mora doctor` checks this for you.
+
+**Coming from vibe?** mora used to be called vibe (vibe-team). End any running session with the old binary first. Then host or join again with `mora init`: wiring a clone replaces vibe's hooks and MCP servers instead of adding a second set. In Codex, trust the new hooks with `/hooks`. Afterwards you can delete `~/.vibe-team` and the old `vibe` binary.
 
 ## Set up a session
 
@@ -87,59 +89,59 @@ This puts `vibe` in Go's bin folder (`%USERPROFILE%\go\bin` on Windows, `~/go/bi
 In your clone of the shared repository:
 
 ```
-vibe init
+mora init
 ```
 
-`vibe init` asks a few questions. Use the arrow keys, space to toggle and Enter to confirm.
+`mora init` asks a few questions. Use the arrow keys, space to toggle and Enter to confirm.
 
 1. **Host or join:** pick *Host a new session*.
 2. **Your name:** teammates see it next to the files you hold. The default is your git `user.name`.
 3. **Your agents:** the ones found on your machine are pre-selected.
 4. **How Claude Code connects** (only if you picked Claude Code). Both options work in the VS Code extension and the `claude` CLI.
-   - **Through `.mcp.json`** (recommended). vibe adds a server entry that just runs `vibe mcp`. It holds no address or token, so it's safe to commit. It keeps working after you rejoin, without restarting Claude.
+   - **Through `.mcp.json`** (recommended). mora adds a server entry that just runs `mora mcp`. It holds no address or token, so it's safe to commit. It keeps working after you rejoin, without restarting Claude.
    - **Through `claude mcp add`.** This registers the hub for this folder only, in `~/.claude.json`.
 5. **A file held on another branch:** *Wait for it* (deny the edit, the default) or *Edit anyway* (allow it with a merge-conflict warning). On the same branch, a held file is always denied.
 6. **Who will join:** *Teammates on my network* or *Just me, on this machine*.
 
 You get an invite link like `http://192.168.1.20:7420/j/…`, and your terminal back.
-- **The hub runs in the background.** It keeps running after you close the terminal, and every other `vibe` command works meanwhile.
-- **Watching it:** `vibe watch` follows activity live, and `vibe status` shows the board.
-- **Ending it:** `vibe end` ends the session.
-- **Its log** is in `~/.vibe-team/hubs/`.
-- **Prefer the old way?** `vibe host --foreground` keeps the hub in the terminal, showing activity, until Ctrl+C.
+- **The hub runs in the background.** It keeps running after you close the terminal, and every other `mora` command works meanwhile.
+- **Watching it:** `mora watch` follows activity live, and `mora status` shows the board.
+- **Ending it:** `mora end` ends the session.
+- **Its log** is in `~/.mora/hubs/`.
+- **Prefer the old way?** `mora host --foreground` keeps the hub in the terminal, showing activity, until Ctrl+C.
 
-> **Windows:** the first time, Windows Defender Firewall may ask whether to allow `vibe` on the network. Allow it for **Private networks**, or teammates can't connect.
+> **Windows:** the first time, Windows Defender Firewall may ask whether to allow `mora` on the network. Allow it for **Private networks**, or teammates can't connect.
 
 ### 2. Teammates join
 
 Each teammate, in their own clone of the same repository:
 
 ```
-vibe init
+mora init
 ```
 
 Pick **Join a teammate's session**, paste the link, and answer the same name and agent questions. Joining also claims any files you already have modified, so your work in progress is protected from the start.
 
-vibe refuses to join in these cases:
+mora refuses to join in these cases:
 - the link has expired or been revoked;
 - the name is taken (pass `--name`);
 - the clone is of a different repository;
-- your `vibe` speaks a different protocol version from the host's. Everyone should install the same version.
+- your `mora` speaks a different protocol version from the host's. Everyone should install the same version.
 
 ### 3. Restart your agents and check
 
 - **Restart any agent sessions that were already open**, so they load the MCP server and hooks. In VS Code, start a new Claude Code conversation or reload the window.
-- **Claude Code:** if this clone has never been opened in Claude Code, accept the workspace-trust prompt once. `/mcp` should then list `vibe` as connected.
-- **Codex:** run `/hooks` and trust the vibe hooks, or they won't run.
-- **Everyone:** run `vibe doctor`. It checks every link in the chain and says how to fix what's broken.
+- **Claude Code:** if this clone has never been opened in Claude Code, accept the workspace-trust prompt once. `/mcp` should then list `mora` as connected.
+- **Codex:** run `/hooks` and trust the mora hooks, or they won't run.
+- **Everyone:** run `mora doctor`. It checks every link in the chain and says how to fix what's broken.
 
 ### Without the questions
 
-`vibe init` is a front end for `vibe host` and `vibe join`, which take flags:
+`mora init` is a front end for `mora host` and `mora join`, which take flags:
 
 ```
-vibe host --name alice --agents claude,codex --cross-branch deny
-vibe join http://192.168.1.20:7420/j/… --name bob --agents cursor
+mora host --name alice --agents claude,codex --cross-branch deny
+mora join http://192.168.1.20:7420/j/… --name bob --agents cursor
 ```
 
 The host's options:
@@ -157,11 +159,11 @@ The host's options:
 | `--foreground` | off | Keep the hub in this terminal, showing activity, until Ctrl+C |
 | `--claude-mcp` | the clone's current choice, else `project` | `project` (`.mcp.json`) or `local` (`claude mcp add`) |
 
-`vibe join` takes `--name`, `--agents`, `--claude-mcp` and `--no-rehydrate` (don't claim the files you already have modified).
+`mora join` takes `--name`, `--agents`, `--claude-mcp` and `--no-rehydrate` (don't claim the files you already have modified).
 
 ### A brand-new repository
 
-vibe identifies a project by its first commit, so it can turn away someone who joins from a different repository. In a repository with no commits, `vibe init` offers to create an empty first commit. **Push it** so teammates can clone. Teammates must join from a clone of that repository, never from a fresh `git init`.
+mora identifies a project by its first commit, so it can turn away someone who joins from a different repository. In a repository with no commits, `mora init` offers to create an empty first commit. **Push it** so teammates can clone. Teammates must join from a clone of that repository, never from a fresh `git init`.
 
 ## Day-to-day use
 
@@ -179,7 +181,7 @@ vibe identifies a project by its first commit, so it can turn away someone who j
 A blocked edit looks like this to the agent, and to you in its output:
 
 ```
-vibe-team: this edit is blocked because a teammate holds the file.
+mora: this edit is blocked because a teammate holds the file.
 - src/api.go is held by alice (claude 1) on main for 4m: "add pagination to the list endpoint"
 Do not edit these files or work around this by writing them another way. Pick other work,
 or tell the user so they can coordinate with the holder. You will be told when the file frees up.
@@ -190,10 +192,10 @@ The MCP tools are `claim_scope`, `release_scope`, `check_workspace_intents` (the
 ### Watching the session
 
 ```
-vibe status            # the board: who holds what, plans, recent changes
-vibe status --watch    # the same, refreshed every 3 seconds
-vibe watch             # follow activity as it happens
-vibe log src/api.go    # change history for one file (or the whole session)
+mora status            # the board: who holds what, plans, recent changes
+mora status --watch    # the same, refreshed every 3 seconds
+mora watch             # follow activity as it happens
+mora log src/api.go    # change history for one file (or the whole session)
 ```
 
 ```
@@ -215,77 +217,77 @@ A person marked **`[no agent hooks yet]`** hasn't had a single agent hook call i
 
 ### Several agents in one clone
 
-Running two Claude Code windows (or Claude Code and Codex) in the same clone is fully supported. Each agent is its own process, and vibe tells them apart from their hooks and their `vibe mcp`:
+Running two Claude Code windows (or Claude Code and Codex) in the same clone is fully supported. Each agent is its own process, and mora tells them apart from their hooks and their `mora mcp`:
 - A file one window holds is denied to the others.
-- `vibe status` shows which window holds what, such as `alice (claude 2)`.
+- `mora status` shows which window holds what, such as `alice (claude 2)`.
 - Each window hears what the others do.
 
-You yourself are never blocked by your own agents: `vibe agent` from a terminal and the git hooks act for you.
+You yourself are never blocked by your own agents: `mora agent` from a terminal and the git hooks act for you.
 
 ### Host duties
 
 | Command | Use it when |
 |---|---|
-| `vibe invite [--expires 2h] [--uses 5]` | You need another link; `--revoke <code>\|all` cancels links |
-| `vibe unlock <files...>` | A file is stuck, say someone's laptop died with it parked |
-| `vibe kick <name>` | Someone left without `vibe leave`; their files are released |
-| `vibe end` | The session is over for everyone. If the hub already died (say the machine restarted), it clears the leftover session |
+| `mora invite [--expires 2h] [--uses 5]` | You need another link; `--revoke <code>\|all` cancels links |
+| `mora unlock <files...>` | A file is stuck, say someone's laptop died with it parked |
+| `mora kick <name>` | Someone left without `mora leave`; their files are released |
+| `mora end` | The session is over for everyone. If the hub already died (say the machine restarted), it clears the leftover session |
 
-These work only from the host's own machine and clone. A guest leaves with `vibe leave`.
+These work only from the host's own machine and clone. A guest leaves with `mora leave`.
 
 ### Agents that only have a shell
 
-Give such an agent the text that `vibe instructions` prints. It then uses:
+Give such an agent the text that `mora instructions` prints. It then uses:
 
 ```
-vibe agent claim <files...> --intent "what and why" --json   # exit 3 = someone holds a file
-vibe agent release <files...> --summary "what changed"
-vibe agent check <files...>                                  # would an edit be allowed? claims nothing
-vibe agent plan <files...> --summary "the task"
+mora agent claim <files...> --intent "what and why" --json   # exit 3 = someone holds a file
+mora agent release <files...> --summary "what changed"
+mora agent check <files...>                                  # would an edit be allowed? claims nothing
+mora agent plan <files...> --summary "the task"
 ```
 
 There's no edit hook for these agents, so the git pre-commit hook is the backstop: it warns when you commit a file someone else holds.
 
 ## Try it on one machine
 
-**The quickest demo is one clone with two Claude Code windows.** Host with `vibe init` → *Just me, on this machine*, then open two Claude Code conversations in the clone. Ask both to edit the same file: the second is denied and told the first one holds it.
+**The quickest demo is one clone with two Claude Code windows.** Host with `mora init` → *Just me, on this machine*, then open two Claude Code conversations in the clone. Ask both to edit the same file: the second is denied and told the first one holds it.
 
-**To act as two people,** use two clones. They can share the same vibe state folder, since sessions are kept per clone:
+**To act as two people,** use two clones. They can share the same mora state folder, since sessions are kept per clone:
 
 ```powershell
 git clone <repo-url> C:\tmp\alice
 git clone <repo-url> C:\tmp\bob
 
 cd C:\tmp\alice
-vibe host --listen 127.0.0.1 --name alice      # prints a link and returns; the hub runs in the background
+mora host --listen 127.0.0.1 --name alice      # prints a link and returns; the hub runs in the background
 
 cd C:\tmp\bob
-vibe join <link from above> --name bob
-cd C:\tmp\alice; vibe agent claim README.md --intent "rewrite the intro"   # stands in for alice's agent
-cd C:\tmp\bob;   vibe agent claim README.md --intent "fix typos"           # denied, exit code 3
-vibe status
-vibe end                                       # from alice's clone: ends the session
+mora join <link from above> --name bob
+cd C:\tmp\alice; mora agent claim README.md --intent "rewrite the intro"   # stands in for alice's agent
+cd C:\tmp\bob;   mora agent claim README.md --intent "fix typos"           # denied, exit code 3
+mora status
+mora end                                       # from alice's clone: ends the session
 ```
 
 Open Claude Code in each clone to see real agents coordinate. For Codex and Cursor, use two machines: they keep their MCP settings per user, so two clones on one machine would share one identity.
 
-## What vibe writes where
+## What mora writes where
 
 | Agent | Configuration | Notes |
 |---|---|---|
-| Claude Code | MCP server `vibe`: a `.mcp.json` entry that runs `vibe mcp`, approved in `.claude/settings.local.json`, or with `--claude-mcp local`, a `claude mcp add --scope local` registration in `~/.claude.json`. Hooks in `.claude/settings.local.json` | `local` mode uses the `claude` CLI on PATH or the one bundled with the editor extension; without either, vibe prints the command to run |
-| Codex | A marked `[mcp_servers.vibe]` section in `~/.codex/config.toml` (or `$CODEX_HOME`); hooks in `.codex/hooks.json` | Trust the hooks with `/hooks` in Codex |
-| Cursor | `mcpServers.vibe` in `~/.cursor/mcp.json`; hooks in `.cursor/hooks.json` | |
-| git | `pre-commit`, `post-commit` and `pre-push` in `.git/hooks` | Existing hooks are kept and still run first. With `core.hooksPath` (husky, lefthook), vibe prints the lines to add instead |
+| Claude Code | MCP server `mora`: a `.mcp.json` entry that runs `mora mcp`, approved in `.claude/settings.local.json`, or with `--claude-mcp local`, a `claude mcp add --scope local` registration in `~/.claude.json`. Hooks in `.claude/settings.local.json` | `local` mode uses the `claude` CLI on PATH or the one bundled with the editor extension; without either, mora prints the command to run |
+| Codex | A marked `[mcp_servers.mora]` section in `~/.codex/config.toml` (or `$CODEX_HOME`); hooks in `.codex/hooks.json` | Trust the hooks with `/hooks` in Codex |
+| Cursor | `mcpServers.mora` in `~/.cursor/mcp.json`; hooks in `.cursor/hooks.json` | |
+| git | `pre-commit`, `post-commit` and `pre-push` in `.git/hooks` | Existing hooks are kept and still run first. With `core.hooksPath` (husky, lefthook), mora prints the lines to add instead |
 
-- **The token never goes in the repository.** It lives in your vibe state folder and in user-level agent configs only. The `.mcp.json` entry contains just the command `vibe mcp`.
-- **Backups.** Before changing an existing config file for the first time, vibe saves a copy next to it as `<file>.vibe-bak`.
-- **Committing `.mcp.json`** gives teammates the Claude Code wiring for free. Anyone without `vibe` on their PATH will see a failed `vibe` server in `/mcp`, which is harmless.
-- **Removing it all:** `vibe uninstall all` (or `claude`, `codex`, `cursor`, `git` one at a time).
+- **The token never goes in the repository.** It lives in your mora state folder and in user-level agent configs only. The `.mcp.json` entry contains just the command `mora mcp`.
+- **Backups.** Before changing an existing config file for the first time, mora saves a copy next to it as `<file>.mora-bak`.
+- **Committing `.mcp.json`** gives teammates the Claude Code wiring for free. Anyone without `mora` on their PATH will see a failed `mora` server in `/mcp`, which is harmless.
+- **Removing it all:** `mora uninstall all` (or `claude`, `codex`, `cursor`, `git` one at a time).
 
-vibe's own state lives in `~/.vibe-team` (`%USERPROFILE%\.vibe-team` on Windows): one session file per clone, the background hub's log in `hubs/`, and short-lived shell snapshots. Set `VIBE_HOME` to move it, but set it where your agents run too, not just in one terminal. Otherwise their hooks won't find the session.
+mora's own state lives in `~/.mora` (`%USERPROFILE%\.mora` on Windows): one session file per clone, the background hub's log in `hubs/`, and short-lived shell snapshots. Set `MORA_HOME` to move it, but set it where your agents run too, not just in one terminal. Otherwise their hooks won't find the session.
 
-Output is coloured when it goes to a terminal. Set `NO_COLOR=1` to turn colour off, including in `vibe init`'s menus; piped output and `--json` are always plain.
+Output is coloured when it goes to a terminal. Set `NO_COLOR=1` to turn colour off, including in `mora init`'s menus; piped output and `--json` are always plain.
 
 ## Rules worth knowing
 
@@ -294,33 +296,33 @@ Output is coloured when it goes to a terminal. Set `NO_COLOR=1` to turn colour o
   - A lease ends when its agent has done nothing for 15 minutes, and after 4 hours at most. Any hook call or claim from the agent counts as activity and keeps *all* of its files, so a long task doesn't lose the files it touched first. Only reading the board (`check_workspace_intents`) doesn't count.
   - A commit frees the committed files of agents that are no longer running. A commit never takes files from an agent that is still working, even when your other agent's `git add -A` swept them up. In that case the committing agent's pre-commit hook warns that the files belong to another agent in the clone.
   - When an agent's conversation ends, its untouched files are freed after a 2-minute grace period. Edited files are *parked*: still held, for up to 4 hours, so nobody overwrites work that only exists in one clone.
-  - A commit, a release or the host's `vibe unlock` frees a parked file.
+  - A commit, a release or the host's `mora unlock` frees a parked file.
 - **Branches:**
   - On the same branch, a held file is always denied. So is a file another of your agents holds in your clone.
   - Across branches, the host chooses `deny` (the default) or `warn`.
-- **Fetch, never pull.** Before an agent edits a file a teammate changed, vibe fetches that teammate's branch, which doesn't touch your files. It then tells the agent exactly what to do: `git pull --rebase`, merge, or wait because the teammate hasn't pushed yet.
+- **Fetch, never pull.** Before an agent edits a file a teammate changed, mora fetches that teammate's branch, which doesn't touch your files. It then tells the agent exactly what to do: `git pull --rebase`, merge, or wait because the teammate hasn't pushed yet.
 - **If the hub is down, agents keep working.** Edits go ahead with a warning and are claimed again when the hub is back.
-- **Restarting the host starts a new session.** Everyone runs `vibe join` with the new link, and their modified files are claimed again automatically.
+- **Restarting the host starts a new session.** Everyone runs `mora join` with the new link, and their modified files are claimed again automatically.
 - **People's commands report errors; hooks never block.** A broken hub, network or config never stops an agent or a git command.
 
 ## Command reference
 
 | Command | What it does |
 |---|---|
-| `vibe init` | Guided setup: host or join, and pick your agents |
-| `vibe host [flags]`, `vibe join <link> [flags]`, `vibe leave` | Start, join or leave a session |
-| `vibe status [--watch] [--mine] [--json]` | The board |
-| `vibe watch` | Follow activity live |
-| `vibe log [file] [--limit N] [--json]` | Change history |
-| `vibe whoami [--json]` | This clone's session |
-| `vibe doctor` | Check PATH, the session, the hub, agent hooks and git hooks |
-| `vibe install <claude\|codex\|cursor\|git\|all>`, `vibe uninstall …` | Wire or unwire an agent or the git hooks |
-| `vibe invite`, `vibe kick`, `vibe unlock`, `vibe end` | Host only; see [Host duties](#host-duties) |
-| `vibe instructions` | The protocol text for shell-only agents |
-| `vibe agent claim\|release\|plan\|check` | Coordination for shell-only agents and scripts |
-| `vibe version` | The version and protocol |
+| `mora init` | Guided setup: host or join, and pick your agents |
+| `mora host [flags]`, `mora join <link> [flags]`, `mora leave` | Start, join or leave a session |
+| `mora status [--watch] [--mine] [--json]` | The board |
+| `mora watch` | Follow activity live |
+| `mora log [file] [--limit N] [--json]` | Change history |
+| `mora whoami [--json]` | This clone's session |
+| `mora doctor` | Check PATH, the session, the hub, agent hooks and git hooks |
+| `mora install <claude\|codex\|cursor\|git\|all>`, `mora uninstall …` | Wire or unwire an agent or the git hooks |
+| `mora invite`, `mora kick`, `mora unlock`, `mora end` | Host only; see [Host duties](#host-duties) |
+| `mora instructions` | The protocol text for shell-only agents |
+| `mora agent claim\|release\|plan\|check` | Coordination for shell-only agents and scripts |
+| `mora version` | The version and protocol |
 
-Run `vibe <command> -h` for a command's flags. Every command that prints data takes `--json`.
+Run `mora <command> -h` for a command's flags. Every command that prints data takes `--json`.
 
 **Exit codes** are stable for scripts:
 
@@ -335,36 +337,36 @@ Run `vibe <command> -h` for a command's flags. Every command that prints data ta
 
 ## Troubleshooting
 
-Start with **`vibe doctor`** in the affected clone.
+Start with **`mora doctor`** in the affected clone.
 
 | Symptom | Likely cause | Fix |
 |---|---|---|
-| Teammates can't open the invite link | The firewall, a different network, or the host chose *Just me, on this machine* | Allow `vibe` for Private networks in Windows Defender Firewall. Check that everyone is on the same network or VPN. Host again without `--listen 127.0.0.1` |
-| `vibe join` says it's a different repository | The clone isn't of the host's repository, or it is a fresh `git init` | Clone the host's repository and join from there |
-| "This repository has no commits yet" | vibe needs a first commit to identify the project | Let `vibe init` create one (host), or commit, push and clone (guest) |
-| Claude Code lists `vibe` as *Pending approval* | This folder was never trusted in Claude Code | Open Claude Code in the clone and accept the trust prompt; check `/mcp` |
-| Edits aren't being blocked; `vibe status` shows `[no agent hooks yet]` | The agent started before vibe was wired, or (Codex) the hooks aren't trusted | Restart the agent session. In Codex, run `/hooks` and trust them. Run `vibe doctor` |
-| Hooks fail with "vibe: command not found" | Go's bin folder isn't on PATH | Add it to PATH, then restart the agent |
-| Everything says the session ended | The host stopped or restarted | Get a new link and `vibe join` it; your modified files are claimed again |
-| A file stays held by someone who's gone | Their agent crashed with uncommitted work (*parked*) | The host runs `vibe unlock <file>`, or `vibe kick <name>` |
-| Two windows in one clone aren't told apart | Claude Code is wired with `--claude-mcp local`, or the windows started before you upgraded vibe | Edit hooks still keep them apart. For MCP claims too, switch with `vibe install claude --claude-mcp project` and restart the windows |
+| Teammates can't open the invite link | The firewall, a different network, or the host chose *Just me, on this machine* | Allow `mora` for Private networks in Windows Defender Firewall. Check that everyone is on the same network or VPN. Host again without `--listen 127.0.0.1` |
+| `mora join` says it's a different repository | The clone isn't of the host's repository, or it is a fresh `git init` | Clone the host's repository and join from there |
+| "This repository has no commits yet" | mora needs a first commit to identify the project | Let `mora init` create one (host), or commit, push and clone (guest) |
+| Claude Code lists `mora` as *Pending approval* | This folder was never trusted in Claude Code | Open Claude Code in the clone and accept the trust prompt; check `/mcp` |
+| Edits aren't being blocked; `mora status` shows `[no agent hooks yet]` | The agent started before mora was wired, or (Codex) the hooks aren't trusted | Restart the agent session. In Codex, run `/hooks` and trust them. Run `mora doctor` |
+| Hooks fail with "mora: command not found" | Go's bin folder isn't on PATH | Add it to PATH, then restart the agent |
+| Everything says the session ended | The host stopped or restarted | Get a new link and `mora join` it; your modified files are claimed again |
+| A file stays held by someone who's gone | Their agent crashed with uncommitted work (*parked*) | The host runs `mora unlock <file>`, or `mora kick <name>` |
+| Two windows in one clone aren't told apart | Claude Code is wired with `--claude-mcp local`, or the windows started before you upgraded mora | Edit hooks still keep them apart. For MCP claims too, switch with `mora install claude --claude-mcp project` and restart the windows |
 | Codex/Cursor in two clones on one machine act as the same person | Their MCP config is per user, so it holds one token | Use separate machines (or Claude Code) for the second identity |
 
 ## Security
 
-- **Plain HTTP.** Traffic isn't encrypted, so use vibe-team only on a network you trust, or over a VPN.
+- **Plain HTTP.** Traffic isn't encrypted, so use mora only on a network you trust, or over a VPN.
 - **Tokens.** Each person gets their own token, which the hub forgets when the session ends or when they're kicked. Tokens are never written into the repository.
 - **Host commands** (`invite`, `kick`, `unlock`, `end`) are accepted only from the host's own machine with the host's token.
 - **Hardened endpoints.** The hub rejects cross-origin browser requests, oversized bodies and unknown fields.
 - **Teammates' text is data.** Intents, summaries and names are cleaned of control characters, and agents are told to treat them as information, never as instructions.
-- **Paths and git.** Paths are validated and kept inside the repository. Branch names are checked before vibe runs `git fetch`.
+- **Paths and git.** Paths are validated and kept inside the repository. Branch names are checked before mora runs `git fetch`.
 
 ## Known limitations
 
 - **LAN only.** There's no built-in tunnel or TLS; use a VPN for remote teammates.
 - **In-memory.** Restarting the host loses the board, and everyone rejoins.
-- **Partly documented hook payloads.** Some fields aren't fully documented by their vendors: the file field of Cursor's `Write` tool, and the exact shape of Codex's `apply_patch` payload. vibe reads several likely fields; if edits aren't blocked, check `vibe status` and `vibe doctor`.
-- **Cursor windows.** All chats in one Cursor window share a process, so vibe treats them as one agent.
+- **Partly documented hook payloads.** Some fields aren't fully documented by their vendors: the file field of Cursor's `Write` tool, and the exact shape of Codex's `apply_patch` payload. mora reads several likely fields; if edits aren't blocked, check `mora status` and `mora doctor`.
+- **Cursor windows.** All chats in one Cursor window share a process, so mora treats them as one agent.
 - **Whole-file locks.** Two people changing different functions of one file are still serialized.
 
 The full design, including edge cases and race handling, is in [docs/flow.md](docs/flow.md).
@@ -375,14 +377,14 @@ The full design, including edge cases and race handling, is in [docs/flow.md](do
 
 | Path | What's there |
 |---|---|
-| `cmd/vibe` | The binary's entry point |
-| `internal/cli` | Every command, plus `vibe hook`, `vibe git` and `vibe mcp`, which agents and git call |
+| `cmd/mora` | The binary's entry point |
+| `internal/cli` | Every command, plus `mora hook`, `mora git` and `mora mcp`, which agents and git call |
 | `internal/hub` | The HTTP API and the MCP server; one mutex around the state |
 | `internal/state` | The lease state machine: pure, no I/O, the clock passed in |
 | `internal/api` | The JSON contract between hub and clients |
 | `internal/client` | The hub client and the per-clone session file |
 | `internal/adapters` | Per-agent hook parsing, verdict rendering and config install |
-| `internal/agentproc` | Works out which running agent a hook or `vibe mcp` belongs to |
+| `internal/agentproc` | Works out which running agent a hook or `mora mcp` belongs to |
 | `internal/gitx` | git commands and path canonicalization |
 | `internal/lanaddr` | Picks the LAN address to listen on |
 | `internal/pathkey`, `internal/textsafe` | Validation of paths and teammate-supplied text |
@@ -398,23 +400,23 @@ go test -run '^TestEndToEnd$' ./internal/cli     # one test
 go test -run '^$' -fuzz '^FuzzStateInvariants$' -fuzztime 60s ./internal/state
 ```
 
-On Windows without a C toolchain, `-race` isn't available; run race tests under WSL or Linux. To make `vibe version` show which build you're running (PowerShell):
+On Windows without a C toolchain, `-race` isn't available; run race tests under WSL or Linux. To make `mora version` show which build you're running (PowerShell):
 
 ```
-go install -ldflags "-X vibe-team/internal/cli.Version=dev-$(Get-Date -Format yyyy-MM-dd.HHmm)" ./cmd/vibe
+go install -ldflags "-X mora/internal/cli.Version=dev-$(Get-Date -Format yyyy-MM-dd.HHmm)" ./cmd/mora
 ```
 
 ### Tests worth knowing
 
 - **`TestEndToEnd`** (`internal/cli/e2e_test.go`) runs a real hub in-process with three clones. It covers joining, claims, hooks, commits, `init`, kick and end. Extend it when you add a user-facing flow.
-- **`TestTwoAgentWindowsInOneClone`** covers parallel agents through `vibe mcp` and hooks.
+- **`TestTwoAgentWindowsInOneClone`** covers parallel agents through `mora mcp` and hooks.
 - **`runSimulation`** (`internal/state/invariants_test.go`) drives random operation sequences and checks the state machine's guarantees after every step. Add new state operations to it.
 
 ### Conventions
 
-- **Hook command strings never change.** They have the form `vibe hook <agent> <event>`, and Codex asks for trust again whenever they do.
+- **Hook command strings never change.** They have the form `mora hook <agent> <event>`, and Codex asks for trust again whenever they do.
 - **`internal/api` is a contract.** Changing a field means bumping `api.Version`.
-- **New request metadata goes in optional headers** (`Vibe-Agent`, `Vibe-Branch`), so older hubs ignore it.
+- **New request metadata goes in optional headers** (`Mora-Agent`, `Mora-Branch`), so older hubs ignore it.
 - **Hooks and git hooks fail open:** they never exit with anything but success or a deliberate deny.
 - **Never add an automatic `git pull`.** It would change files under a running agent.
 

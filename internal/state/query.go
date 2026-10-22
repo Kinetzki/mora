@@ -8,7 +8,7 @@ import (
 	"strings"
 	"time"
 
-	"vibe-team/internal/pathkey"
+	"mora/internal/pathkey"
 )
 
 // PlanOverlap is a file in a new plan that someone else holds or plans to touch.
@@ -83,7 +83,7 @@ type LeaseInfo struct {
 }
 
 // Board is the whole session at a glance: what check_workspace_intents and
-// vibe status show.
+// mora status show.
 type Board struct {
 	Leases  []LeaseInfo // ordered by path, then holder name
 	Plans   []Plan      // ordered by guest name

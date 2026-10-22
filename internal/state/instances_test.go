@@ -58,7 +58,7 @@ func TestTheDeveloperIsNotBlockedByTheirOwnAgents(t *testing.T) {
 	f := newFixture(t)
 	f.agentClaim(window1, "backend", "server.ts")
 
-	// vibe agent claim from a terminal, a git hook or a shell diff carry no
+	// mora agent claim from a terminal, a git hook or a shell diff carry no
 	// instance: they act for the developer, who owns every lease.
 	if res := f.take("alice", "main", "server.ts"); !res.Granted || res.Paths[0].Outcome != OutcomeRenewed {
 		t.Fatalf("developer's own claim: %v", outcomes(res.Paths))

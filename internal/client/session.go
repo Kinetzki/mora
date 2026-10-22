@@ -15,12 +15,12 @@ import (
 
 // HomeEnv overrides the state directory. Setting it per terminal lets two
 // clones on one machine act as two guests.
-const HomeEnv = "VIBE_HOME"
+const HomeEnv = "MORA_HOME"
 
 // ErrNoSession means the clone hasn't joined a session.
-var ErrNoSession = errors.New("this clone hasn't joined a vibe-team session; run vibe host or vibe join")
+var ErrNoSession = errors.New("this clone hasn't joined a mora session; run mora host or mora join")
 
-// Home returns the directory vibe keeps its state in: $VIBE_HOME, else ~/.vibe-team.
+// Home returns the directory mora keeps its state in: $MORA_HOME, else ~/.mora.
 func Home() (string, error) {
 	if h := os.Getenv(HomeEnv); h != "" {
 		return h, nil
@@ -29,7 +29,7 @@ func Home() (string, error) {
 	if err != nil {
 		return "", err
 	}
-	return filepath.Join(home, ".vibe-team"), nil
+	return filepath.Join(home, ".mora"), nil
 }
 
 // Session is one clone's membership in a hub. It holds the guest token, so

@@ -12,7 +12,7 @@ import (
 	"testing"
 	"time"
 
-	"vibe-team/internal/api"
+	"mora/internal/api"
 )
 
 func TestParseInvite(t *testing.T) {
@@ -155,8 +155,8 @@ func TestShouldFetch(t *testing.T) {
 }
 
 func TestHomeOverride(t *testing.T) {
-	t.Setenv(HomeEnv, `/tmp/vibe-alt`)
-	if h, err := Home(); err != nil || h != `/tmp/vibe-alt` {
+	t.Setenv(HomeEnv, `/tmp/mora-alt`)
+	if h, err := Home(); err != nil || h != `/tmp/mora-alt` {
 		t.Fatalf("Home = %q, %v", h, err)
 	}
 }

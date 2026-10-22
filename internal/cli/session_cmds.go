@@ -14,20 +14,20 @@ import (
 	"strconv"
 	"time"
 
-	"vibe-team/internal/api"
-	"vibe-team/internal/client"
-	"vibe-team/internal/gitx"
-	"vibe-team/internal/hub"
-	"vibe-team/internal/lanaddr"
-	"vibe-team/internal/state"
+	"mora/internal/api"
+	"mora/internal/client"
+	"mora/internal/gitx"
+	"mora/internal/hub"
+	"mora/internal/lanaddr"
+	"mora/internal/state"
 )
 
 const defaultPort = 7420
 
-// vibe identifies a project by its first commit, so a repository needs one
+// mora identifies a project by its first commit, so a repository needs one
 // before it can host or join a session.
 var (
-	errNoCommitsHost = errors.New("this repository has no commits yet. vibe identifies a project by its first commit, " +
+	errNoCommitsHost = errors.New("this repository has no commits yet. mora identifies a project by its first commit, " +
 		"and teammates clone from it. Make one and push it (git commit --allow-empty -m \"Initial commit\", then git push), then run this again")
 	errNoCommitsJoin = errors.New("this clone has no commits, so it can't be the host's repository. " +
 		"Clone the host's repository (git clone <url>), then join from inside that clone")
@@ -137,7 +137,7 @@ func runHost(ctx context.Context, env *Env, args []string) error {
 		InviteURL: h.InviteURL(code), InviteExpires: expires,
 	}
 	if *readyFile != "" {
-		// A background hub: the vibe host that started it shows the banner
+		// A background hub: the mora host that started it shows the banner
 		// and wires agents, in the user's terminal.
 		if err := writeReady(*readyFile, info); err != nil {
 			srv.Close()
@@ -188,7 +188,7 @@ wait:
 }
 
 // hostInfo is what a starting hub tells whoever shows its banner: the same
-// process, or the vibe host that started it in the background.
+// process, or the mora host that started it in the background.
 type hostInfo struct {
 	SessionID     string    `json:"sessionId"`
 	Name          string    `json:"name"`
@@ -204,7 +204,7 @@ type hostInfo struct {
 
 func printHostBanner(env *Env, info hostInfo) {
 	s := env.out()
-	printf(env, "%s\n", s.green("vibe-team session "+info.SessionID+" is running."))
+	printf(env, "%s\n", s.green("mora session "+info.SessionID+" is running."))
 	printf(env, "  Host:          %s (%s)\n", s.bold(info.Name), info.Root)
 	printf(env, "  Listening on:  %s", info.PublicURL)
 	if info.LAN {
@@ -212,14 +212,14 @@ func printHostBanner(env *Env, info hostInfo) {
 	}
 	printf(env, "\n  Cross-branch:  %s    Integration branch: %s\n\n", info.CrossBranch, info.Integration)
 	printf(env, "Share this invite link with teammates (works until %s):\n  %s\n", info.InviteExpires.Local().Format("Jan 2 15:04"), s.bold(s.cyan(info.InviteURL)))
-	printf(env, "Each teammate runs this inside their clone of the repo:\n  %s\n\n", s.cyan("vibe join "+info.InviteURL))
+	printf(env, "Each teammate runs this inside their clone of the repo:\n  %s\n\n", s.cyan("mora join "+info.InviteURL))
 	printf(env, "%s\n", s.yellow("This is plain HTTP: use it only on a network you trust, or over a VPN."))
 	if runtime.GOOS == "windows" && info.LAN {
-		printf(env, "%s\n", s.yellow("If teammates can't connect, allow vibe through Windows Defender Firewall for Private networks."))
+		printf(env, "%s\n", s.yellow("If teammates can't connect, allow mora through Windows Defender Firewall for Private networks."))
 	}
 }
 
-// writeReady reports a background hub's details to the vibe host that
+// writeReady reports a background hub's details to the mora host that
 // started it. The rename makes the file appear complete or not at all.
 func writeReady(path string, info hostInfo) error {
 	data, err := json.Marshal(info)
@@ -283,9 +283,9 @@ func refuseIfJoined(ctx context.Context, env *Env, repo *gitx.Repo) error {
 		return nil
 	}
 	if sess.Host {
-		return fmt.Errorf("this clone is already hosting session %s; end it first with vibe end", st.SessionID)
+		return fmt.Errorf("this clone is already hosting session %s; end it first with mora end", st.SessionID)
 	}
-	return fmt.Errorf("this clone already joined session %s hosted by %s; run vibe leave first", st.SessionID, st.HostName)
+	return fmt.Errorf("this clone already joined session %s hosted by %s; run mora leave first", st.SessionID, st.HostName)
 }
 
 func runJoin(ctx context.Context, env *Env, args []string) error {
@@ -302,7 +302,7 @@ func runJoin(ctx context.Context, env *Env, args []string) error {
 		return err
 	}
 	if len(pos) != 1 {
-		return usagef("usage: vibe join <invite-link>")
+		return usagef("usage: mora join <invite-link>")
 	}
 	base, code, err := client.ParseInvite(pos[0])
 	if err != nil {
@@ -405,7 +405,7 @@ func runLeave(ctx context.Context, env *Env, args []string) error {
 		return err
 	}
 	if sess.Host {
-		return fmt.Errorf("you are hosting; end the session with vibe end")
+		return fmt.Errorf("you are hosting; end the session with mora end")
 	}
 	err = sess.Client(requestTimeout).Do(ctx, http.MethodPost, "/v1/leave", nil, nil)
 	if err != nil && !client.IsUnreachable(err) && !client.IsSessionGone(err) {
@@ -427,7 +427,7 @@ func runKick(ctx context.Context, env *Env, args []string) error {
 		return err
 	}
 	if len(pos) != 1 {
-		return usagef("usage: vibe kick <name>")
+		return usagef("usage: mora kick <name>")
 	}
 	sess, _, _, err := joined(env)
 	if err != nil {
@@ -506,7 +506,7 @@ func runInvite(ctx context.Context, env *Env, args []string) error {
 	if err := c.Do(ctx, http.MethodPost, "/v1/admin/invite", api.InviteRequest{ExpiresSecs: int64(expires.Seconds()), Uses: *uses}, &resp); err != nil {
 		return err
 	}
-	printf(env, "%s\n(works until %s; revoke with: vibe invite --revoke %s)\n", resp.URL, resp.ExpiresAt.Local().Format("Jan 2 15:04"), resp.Code[:6])
+	printf(env, "%s\n(works until %s; revoke with: mora invite --revoke %s)\n", resp.URL, resp.ExpiresAt.Local().Format("Jan 2 15:04"), resp.Code[:6])
 	return nil
 }
 

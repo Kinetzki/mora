@@ -1,5 +1,5 @@
-// Package adapters connects vibe to each coding agent: it parses the JSON an
-// agent's hook sends, renders vibe's verdict in the shape that agent expects,
+// Package adapters connects mora to each coding agent: it parses the JSON an
+// agent's hook sends, renders mora's verdict in the shape that agent expects,
 // and installs or removes the agent's MCP and hook configuration.
 //
 // Field names marked "verify" in the agent files come from documentation that
@@ -13,7 +13,7 @@ import (
 	"strings"
 )
 
-// Event is a vibe hook event. Each agent's hook config maps its own events
+// Event is a mora hook event. Each agent's hook config maps its own events
 // and tool matchers onto these.
 type Event string
 
@@ -39,7 +39,7 @@ func ParseEvent(s string) (Event, error) {
 	return "", fmt.Errorf("unknown hook event %q", s)
 }
 
-// Input is what vibe needs from a hook payload.
+// Input is what mora needs from a hook payload.
 type Input struct {
 	Session   string   // agent conversation id
 	Cwd       string   // where the agent runs; relative paths resolve against it
@@ -47,7 +47,7 @@ type Input struct {
 	Paths     []string // files the tool call touches, as the agent wrote them
 }
 
-// Output is vibe's verdict for the agent.
+// Output is mora's verdict for the agent.
 type Output struct {
 	Deny    bool
 	Reason  string // why the edit is blocked, for the agent and the user
@@ -58,7 +58,7 @@ type Output struct {
 type Adapter interface {
 	Name() string
 	Parse(e Event, payload []byte) (Input, error)
-	// Render returns what the hook prints on stdout and its exit code. vibe
+	// Render returns what the hook prints on stdout and its exit code. mora
 	// hooks only ever exit 0 or 2, because agents treat other codes as "allow".
 	Render(e Event, out Output) (stdout []byte, exitCode int)
 	Install(env Env) ([]Change, error)
@@ -103,10 +103,17 @@ func Get(name string) (Adapter, error) {
 
 // hookCommand is the command an agent runs for an event. It must never
 // change between versions: Codex re-asks for trust when a hook's command does.
-func hookCommand(agent string, e Event) string { return "vibe hook " + agent + " " + string(e) }
+func hookCommand(agent string, e Event) string { return "mora hook " + agent + " " + string(e) }
 
-// commandPrefix identifies hook entries vibe manages, for clean reinstalls.
-func commandPrefix(agent string) string { return "vibe hook " + agent + " " }
+// commandPrefix identifies hook entries mora manages, for clean reinstalls.
+func commandPrefix(agent string) string { return "mora hook " + agent + " " }
+
+// legacyName is what mora was called before. Its hooks, MCP servers and
+// markers are recognised, so wiring a clone that vibe wired replaces what
+// vibe wrote instead of running both.
+const legacyName = "vibe"
+
+func legacyCommandPrefix(agent string) string { return legacyName + " hook " + agent + " " }
 
 // pathKeys are the tool_input fields that may name the file a tool touches.
 var pathKeys = []string{"file_path", "notebook_path", "path", "target_file", "filePath", "targetFile", "target_notebook"}

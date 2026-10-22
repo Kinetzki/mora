@@ -7,14 +7,14 @@ import (
 	"strings"
 	"time"
 
-	"vibe-team/internal/api"
+	"mora/internal/api"
 )
 
 // Text in this file is read by coding agents. Teammates' words (intents,
 // summaries, names) are already cleaned by the state package; here they are
 // quoted and attributed so an agent treats them as data, not instructions.
 
-const protocolText = `You are working in a shared repository coordinated by vibe-team. Teammates' agents are editing other clones of this repo at the same time.
+const protocolText = `You are working in a shared repository coordinated by mora. Teammates' agents are editing other clones of this repo at the same time.
 - Before changing files, call the claim_scope tool with every file the task will create, edit, delete or rename, plus a one-line intent. Claims are all-or-nothing.
 - If a file is denied, do not edit it and do not keep retrying. Work on something else, or tell the user who holds it so they can coordinate. You will be told when it frees up.
 - When you are done with files, call release_scope with a one-line summary of what changed. Mention changed function signatures, APIs or config.
@@ -73,7 +73,7 @@ func denyReason(paths []api.PathResult) string {
 			who = "another agent working in this clone (or a teammate)"
 		}
 	}
-	b.WriteString("vibe-team: this edit is blocked because " + who + " holds the file.\n")
+	b.WriteString("mora: this edit is blocked because " + who + " holds the file.\n")
 	for _, p := range paths {
 		if p.Outcome != "denied" {
 			continue
@@ -95,7 +95,7 @@ func noticesText(n api.Notices) string {
 		return ""
 	}
 	var b strings.Builder
-	b.WriteString("vibe-team updates from teammates and your other agents:\n")
+	b.WriteString("mora updates from teammates and your other agents:\n")
 	for _, e := range n.Events {
 		fmt.Fprintf(&b, "- %s %s\n", e.At.Format("15:04"), e.Message)
 	}

@@ -14,16 +14,16 @@ import (
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
-	"vibe-team/internal/api"
-	"vibe-team/internal/client"
-	"vibe-team/internal/gitx"
-	"vibe-team/internal/hub"
+	"mora/internal/api"
+	"mora/internal/client"
+	"mora/internal/gitx"
+	"mora/internal/hub"
 )
 
 // mcpCallTimeout bounds one forwarded tool call: connect, initialize, call.
 const mcpCallTimeout = 10 * time.Second
 
-// runMCP serves vibe's MCP tools on stdin and stdout and forwards each call to
+// runMCP serves mora's MCP tools on stdin and stdout and forwards each call to
 // this clone's hub. A project .mcp.json can then name one command for every
 // developer: it holds no address or token, and because the session file is
 // read on every call, rejoining a restarted host needs no agent restart.
@@ -92,7 +92,7 @@ func mcpClone(env *Env) (string, error) {
 	}
 	repo, err := gitx.Open(dir)
 	if err != nil {
-		return "", fmt.Errorf("%s isn't inside a git clone, so vibe-team can't coordinate it: %w", dir, err)
+		return "", fmt.Errorf("%s isn't inside a git clone, so mora can't coordinate it: %w", dir, err)
 	}
 	return repo.Root, nil
 }
@@ -122,11 +122,11 @@ func (f *mcpForwarder) call(ctx context.Context, name string, args json.RawMessa
 	sess, err := client.Find(f.env.Home, f.root)
 	switch {
 	case errors.Is(err, client.ErrNoSession):
-		return nil, errors.New("this clone isn't in a vibe-team session, so edits aren't coordinated. Carry on, and tell the user they can run vibe init to host or join one")
+		return nil, errors.New("this clone isn't in a mora session, so edits aren't coordinated. Carry on, and tell the user they can run mora init to host or join one")
 	case err != nil:
-		return nil, fmt.Errorf("can't read this clone's vibe-team session: %w", err)
+		return nil, fmt.Errorf("can't read this clone's mora session: %w", err)
 	case sess.Ended:
-		return nil, errors.New("the vibe-team session this clone joined has ended, so edits aren't coordinated. Carry on, and tell the user to join the new session with vibe join <link>")
+		return nil, errors.New("the mora session this clone joined has ended, so edits aren't coordinated. Carry on, and tell the user to join the new session with mora join <link>")
 	}
 
 	ctx, cancel := context.WithTimeout(ctx, mcpCallTimeout)
@@ -137,9 +137,9 @@ func (f *mcpForwarder) call(ctx context.Context, name string, args json.RawMessa
 		MaxRetries:           -1,
 		DisableStandaloneSSE: true, // one call per connection; the hub sends nothing unprompted
 	}
-	cs, err := mcp.NewClient(&mcp.Implementation{Name: "vibe-mcp", Version: Version}, nil).Connect(ctx, transport, nil)
+	cs, err := mcp.NewClient(&mcp.Implementation{Name: "mora-mcp", Version: Version}, nil).Connect(ctx, transport, nil)
 	if err != nil {
-		return nil, fmt.Errorf("can't reach the vibe-team hub at %s (%v), so this wasn't coordinated. Carry on, and tell the user: vibe doctor shows what's wrong", sess.HubURL, err)
+		return nil, fmt.Errorf("can't reach the mora hub at %s (%v), so this wasn't coordinated. Carry on, and tell the user: mora doctor shows what's wrong", sess.HubURL, err)
 	}
 	defer cs.Close()
 	var arguments any // a nil RawMessage would go out as "arguments": null
@@ -148,7 +148,7 @@ func (f *mcpForwarder) call(ctx context.Context, name string, args json.RawMessa
 	}
 	res, err := cs.CallTool(ctx, &mcp.CallToolParams{Name: name, Arguments: arguments})
 	if err != nil {
-		return nil, fmt.Errorf("the vibe-team hub at %s didn't answer (%v), so this wasn't coordinated. Carry on, and tell the user", sess.HubURL, err)
+		return nil, fmt.Errorf("the mora hub at %s didn't answer (%v), so this wasn't coordinated. Carry on, and tell the user", sess.HubURL, err)
 	}
 	return res, nil
 }

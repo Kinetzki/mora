@@ -3,9 +3,9 @@ package hub
 import (
 	"time"
 
-	"vibe-team/internal/api"
-	"vibe-team/internal/pathkey"
-	"vibe-team/internal/state"
+	"mora/internal/api"
+	"mora/internal/pathkey"
+	"mora/internal/state"
 )
 
 // The functions here turn state values into the api wire types. They run

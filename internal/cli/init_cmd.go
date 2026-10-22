@@ -7,12 +7,12 @@ import (
 	"slices"
 	"strings"
 
-	"vibe-team/internal/adapters"
-	"vibe-team/internal/client"
-	"vibe-team/internal/gitx"
+	"mora/internal/adapters"
+	"mora/internal/client"
+	"mora/internal/gitx"
 )
 
-// initAgents are the agents vibe init offers, in display order.
+// initAgents are the agents mora init offers, in display order.
 var initAgents = []struct{ name, label string }{
 	{"claude", "Claude Code"},
 	{"codex", "Codex"},
@@ -20,7 +20,7 @@ var initAgents = []struct{ name, label string }{
 }
 
 // runInit is the guided setup: host or join, name, agents, then the same
-// code paths as vibe host and vibe join.
+// code paths as mora host and mora join.
 func runInit(ctx context.Context, env *Env, args []string) error {
 	if _, err := parseFlags(newFlags(env, "init", ""), args); err != nil {
 		return err
@@ -30,7 +30,7 @@ func runInit(ctx context.Context, env *Env, args []string) error {
 		return err
 	}
 	p := env.Prompt
-	p.Intro("vibe-team")
+	p.Intro("mora")
 
 	mode, err := p.Select("What do you want to do?", []option{
 		{Label: "Host a new session", Hint: "you get an invite link to share"},
@@ -146,14 +146,14 @@ func askClaudeMCP(env *Env, p prompter) (string, error) {
 }
 
 // firstCommit handles a repository with no commits yet, before any other
-// question. A host may let vibe create an empty first commit, since that is
+// question. A host may let mora create an empty first commit, since that is
 // what identifies the project. A guest needs the host's history, so they are
 // told to clone it: a commit made here would be unrelated history.
 func firstCommit(env *Env, repo *gitx.Repo, p prompter, hosting bool) error {
 	if !hosting {
 		return errNoCommitsJoin
 	}
-	choice, err := p.Select("This repository has no commits yet, and vibe identifies a project by its first commit.", []option{
+	choice, err := p.Select("This repository has no commits yet, and mora identifies a project by its first commit.", []option{
 		{Label: "Create an empty first commit", Hint: "git commit --allow-empty -m \"Initial commit\""},
 		{Label: "Stop, I'll commit myself"},
 	}, 0)
@@ -164,7 +164,7 @@ func firstCommit(env *Env, repo *gitx.Repo, p prompter, hosting bool) error {
 		return errNoCommitsHost
 	}
 	if _, err := repo.Git("commit", "--allow-empty", "-q", "-m", "Initial commit"); err != nil {
-		return fmt.Errorf("couldn't create the first commit (%v). Set git user.name and user.email, or commit yourself, then run vibe init again", err)
+		return fmt.Errorf("couldn't create the first commit (%v). Set git user.name and user.email, or commit yourself, then run mora init again", err)
 	}
 	printf(env, "Created an empty first commit. Push it (git push) so teammates can clone the repository.\n")
 	return nil

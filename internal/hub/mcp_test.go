@@ -9,7 +9,7 @@ import (
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
-	"vibe-team/internal/api"
+	"mora/internal/api"
 )
 
 // bearerTransport adds the guest's token the way agents' MCP configs do.

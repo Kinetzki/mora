@@ -8,15 +8,15 @@ import (
 	"strings"
 	"time"
 
-	"vibe-team/internal/pathkey"
+	"mora/internal/pathkey"
 )
 
 // ClaimRequest asks for leases on a set of paths. It serves claim_scope,
-// vibe claim, vibe check (DryRun) and the pre-edit hook (Edit).
+// mora claim, mora check (DryRun) and the pre-edit hook (Edit).
 type ClaimRequest struct {
 	Guest    GuestID
 	Session  SessionID  // the agent session behind a hook call; empty for MCP and CLI
-	Instance InstanceID // the running agent behind a hook or vibe mcp call; empty for the developer
+	Instance InstanceID // the running agent behind a hook or mora mcp call; empty for the developer
 	Agent    string     // display label such as "claude-code" or "cli"
 	Branch   string     // empty means the guest's last reported branch
 	Paths    []pathkey.Ref

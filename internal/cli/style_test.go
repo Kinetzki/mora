@@ -6,7 +6,7 @@ import (
 	"strings"
 	"testing"
 
-	"vibe-team/internal/api"
+	"mora/internal/api"
 )
 
 var ansiRE = regexp.MustCompile("\x1b\\[[0-9;]*m")

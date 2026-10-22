@@ -15,43 +15,43 @@ import (
 	"strings"
 	"time"
 
-	"vibe-team/internal/adapters"
-	"vibe-team/internal/api"
-	"vibe-team/internal/client"
-	"vibe-team/internal/gitx"
+	"mora/internal/adapters"
+	"mora/internal/api"
+	"mora/internal/client"
+	"mora/internal/gitx"
 )
 
 const (
-	hookTimeout       = 2 * time.Second // below the 5 s timeout vibe writes into agent hook configs
+	hookTimeout       = 2 * time.Second // below the 5 s timeout mora writes into agent hook configs
 	hookFetchTimeout  = 2 * time.Second // after the hub call, still inside those 5 s
 	sessionEndTimeout = time.Second     // Codex gives SessionEnd hooks 1-3 s
 	maxHookPaths      = 200
 )
 
-// runHook serves `vibe hook <agent> <event>`, called by coding agents. It
+// runHook serves `mora hook <agent> <event>`, called by coding agents. It
 // must never break the agent: every failure allows the edit (fail open) and,
 // where the agent can show it, says why. It exits 0 within milliseconds when
 // the clone isn't in a session, because committed hook configs run everywhere.
 func runHook(ctx context.Context, env *Env, args []string) int {
 	if len(args) != 2 {
-		warnf(env, "usage: vibe hook <claude|codex|cursor> <event>\n")
+		warnf(env, "usage: mora hook <claude|codex|cursor> <event>\n")
 		return ExitOK
 	}
 	adapter, err := adapters.Get(args[0])
 	if err != nil {
-		warnf(env, "vibe hook: %v\n", err)
+		warnf(env, "mora hook: %v\n", err)
 		return ExitOK
 	}
 	event, err := adapters.ParseEvent(args[1])
 	if err != nil {
-		warnf(env, "vibe hook: %v\n", err)
+		warnf(env, "mora hook: %v\n", err)
 		return ExitOK
 	}
 	payload, _ := io.ReadAll(io.LimitReader(env.Stdin, 4<<20))
 	payload = bytes.TrimPrefix(payload, []byte("\xef\xbb\xbf")) // Windows PowerShell 5.1 pipes add a BOM
 	in, err := adapter.Parse(event, payload)
 	if err != nil {
-		warnf(env, "vibe hook: %v\n", err)
+		warnf(env, "mora hook: %v\n", err)
 		return ExitOK
 	}
 	if in.Cwd == "" {
@@ -118,7 +118,7 @@ func (r *hookRun) handle(event adapters.Event) adapters.Output {
 		capped := capPaths(dirty)
 		_, err := r.call("stop", api.HookRequest{Dirty: capped, Diffstat: r.repo.Numstat(capped), Complete: len(capped) == len(dirty)}, hookTimeout)
 		if err != nil && !client.IsUnreachable(err) && !client.IsSessionGone(err) {
-			warnf(r.env, "vibe: %v\n", err)
+			warnf(r.env, "mora: %v\n", err)
 		}
 		return adapters.Output{}
 	case adapters.SessionEnd:
@@ -148,7 +148,7 @@ func (r *hookRun) preEdit() adapters.Output {
 	settle(r.ctx, r.sess, settled)
 	text := resp.Context
 	if len(warnings) > 0 {
-		text = joinLines(text, "vibe-team: before editing, note:\n- "+strings.Join(warnings, "\n- "))
+		text = joinLines(text, "mora: before editing, note:\n- "+strings.Join(warnings, "\n- "))
 	}
 	return adapters.Output{Context: text}
 }
@@ -224,7 +224,7 @@ func (r *hookRun) rememberOffline(paths []string) {
 
 func (r *hookRun) save() {
 	if err := r.sess.Save(); err != nil {
-		warnf(r.env, "vibe: couldn't update %s: %v\n", r.sess.Path(), err)
+		warnf(r.env, "mora: couldn't update %s: %v\n", r.sess.Path(), err)
 	}
 }
 
@@ -235,11 +235,11 @@ func (r *hookRun) failure(err error) string {
 	case err == nil:
 		return ""
 	case client.IsUnreachable(err):
-		return "vibe-team: the coordination hub is unreachable, so this edit is not coordinated with teammates. It will be claimed when the hub is back."
+		return "mora: the coordination hub is unreachable, so this edit is not coordinated with teammates. It will be claimed when the hub is back."
 	case client.IsSessionGone(err):
-		return "vibe-team: this clone's session has ended, so edits are no longer coordinated. Ask the user to run vibe join with a new invite link."
+		return "mora: this clone's session has ended, so edits are no longer coordinated. Ask the user to run mora join with a new invite link."
 	default:
-		return "vibe-team: the hub couldn't check this edit (" + err.Error() + "), so it is not coordinated."
+		return "mora: the hub couldn't check this edit (" + err.Error() + "), so it is not coordinated."
 	}
 }
 

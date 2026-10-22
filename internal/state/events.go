@@ -5,7 +5,7 @@ import (
 	"slices"
 	"time"
 
-	"vibe-team/internal/pathkey"
+	"mora/internal/pathkey"
 )
 
 // EventType names what happened. The first four come from the original design.
@@ -190,7 +190,7 @@ func (s *State) Notices(now time.Time, q NoticeQuery) (NoticeBatch, error) {
 }
 
 // Feed returns every event visible to the guest after seq, including their
-// own, for activity views like vibe watch. gap reports lost events.
+// own, for activity views like mora watch. gap reports lost events.
 func (s *State) Feed(now time.Time, guest GuestID, after uint64, limit int) (events []Event, gap bool, err error) {
 	s.advance(now)
 	g, err := s.guest(guest)

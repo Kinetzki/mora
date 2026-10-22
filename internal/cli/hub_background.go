@@ -12,16 +12,16 @@ import (
 	"strings"
 	"time"
 
-	"vibe-team/internal/client"
-	"vibe-team/internal/gitx"
+	"mora/internal/client"
+	"mora/internal/gitx"
 )
 
-// hubStartTimeout bounds how long vibe host waits for a background hub to
+// hubStartTimeout bounds how long mora host waits for a background hub to
 // listen. A first run can be slow while antivirus scans the binary.
 const hubStartTimeout = 30 * time.Second
 
-// hostInBackground runs the hub as a detached `vibe host --foreground` and
-// returns once it is listening, so the terminal stays free for other vibe
+// hostInBackground runs the hub as a detached `mora host --foreground` and
+// returns once it is listening, so the terminal stays free for other mora
 // commands. The banner and agent wiring happen here, in the user's terminal;
 // the hub's own output goes to a log file.
 func hostInBackground(ctx context.Context, env *Env, repo *gitx.Repo, args []string, agents, claudeMCP string) error {
@@ -37,7 +37,7 @@ func hostInBackground(ctx context.Context, env *Env, repo *gitx.Repo, args []str
 	if start == nil {
 		start = startDetachedHub
 	}
-	// The hub runs in the clone's root, not wherever vibe host was typed: on
+	// The hub runs in the clone's root, not wherever mora host was typed: on
 	// Windows a running process's working directory can't be deleted.
 	hub, err := start(repo.Root, append(slices.Clone(args), "--foreground", "--ready-file", readyPath), logPath)
 	if err != nil {
@@ -60,20 +60,20 @@ func hostInBackground(ctx context.Context, env *Env, repo *gitx.Repo, args []str
 	printHostBanner(env, info)
 	installIntegrations(env, sess, repo, agents, claudeMCP, true)
 	printf(env, "\n%s\n", s.green("The hub runs in the background, so this terminal is free."))
-	printf(env, "  Follow activity:  %s\n", s.cyan("vibe watch"))
-	printf(env, "  See the board:    %s\n", s.cyan("vibe status"))
-	printf(env, "  End the session:  %s\n", s.cyan("vibe end"))
+	printf(env, "  Follow activity:  %s\n", s.cyan("mora watch"))
+	printf(env, "  See the board:    %s\n", s.cyan("mora status"))
+	printf(env, "  End the session:  %s\n", s.cyan("mora end"))
 	printf(env, "  Hub log:          %s\n", s.dim(logPath))
 	return nil
 }
 
-// hubProcess is a background hub that vibe host started.
+// hubProcess is a background hub that mora host started.
 type hubProcess struct {
 	exited <-chan error // receives its exit
 	kill   func()
 }
 
-// abandon kills a hub that vibe host gave up on while it was starting, and
+// abandon kills a hub that mora host gave up on while it was starting, and
 // waits briefly for it to go, so it can't come up later with no agents wired.
 func (h *hubProcess) abandon() {
 	h.kill()
@@ -104,16 +104,16 @@ func waitForHub(ctx context.Context, readyPath string, hub *hubProcess) (hostInf
 			return hostInfo{}, fmt.Errorf("the hub stopped while starting (%v)", err)
 		case <-deadline:
 			hub.abandon()
-			return hostInfo{}, fmt.Errorf("the hub didn't start within %s, so vibe stopped it", hubStartTimeout)
+			return hostInfo{}, fmt.Errorf("the hub didn't start within %s, so mora stopped it", hubStartTimeout)
 		case <-ctx.Done():
 			hub.abandon()
-			return hostInfo{}, errors.New("canceled; vibe stopped the hub it was starting")
+			return hostInfo{}, errors.New("canceled; mora stopped the hub it was starting")
 		case <-tick.C:
 		}
 	}
 }
 
-// startDetachedHub runs this binary as `vibe host <args>` in dir and in its
+// startDetachedHub runs this binary as `mora host <args>` in dir and in its
 // own process group, outliving this terminal, with its output in logPath.
 func startDetachedHub(dir string, args []string, logPath string) (*hubProcess, error) {
 	exe, err := os.Executable()

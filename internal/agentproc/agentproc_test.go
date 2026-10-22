@@ -20,11 +20,11 @@ func TestFind(t *testing.T) {
 		procs []proc
 		want  string
 	}{
-		{"vibe mcp started by the agent", []proc{claude, {pid: 300, ppid: 100, name: "vibe.exe", start: 30}}, "claude:100:10"},
+		{"mora mcp started by the agent", []proc{claude, {pid: 300, ppid: 100, name: "mora.exe", start: 30}}, "claude:100:10"},
 		{"hook run through shells", []proc{claude,
 			{pid: 200, ppid: 100, name: "bash.exe", start: 20},
 			{pid: 250, ppid: 200, name: "cmd.exe", start: 25},
-			{pid: 300, ppid: 250, name: "vibe.exe", start: 30}}, "claude:100:10"},
+			{pid: 300, ppid: 250, name: "mora.exe", start: 30}}, "claude:100:10"},
 		{"git hook run by the agent's shell", []proc{claude,
 			{pid: 200, ppid: 100, name: "bash.exe", start: 20},
 			{pid: 210, ppid: 200, name: "bash.exe", start: 21},
@@ -32,15 +32,15 @@ func TestFind(t *testing.T) {
 			{pid: 230, ppid: 220, name: "git.exe", start: 23},
 			{pid: 240, ppid: 230, name: "sh.exe", start: 24},
 			{pid: 250, ppid: 240, name: "sh.exe", start: 25},
-			{pid: 300, ppid: 250, name: "vibe.exe", start: 30}}, "claude:100:10"},
+			{pid: 300, ppid: 250, name: "mora.exe", start: 30}}, "claude:100:10"},
 		{"linux comm names", []proc{{pid: 100, ppid: 1, name: "node", start: 10},
 			{pid: 200, ppid: 100, name: "sh", start: 20},
-			{pid: 300, ppid: 200, name: "vibe", start: 30}}, "node:100:10"},
-		{"parent gone", []proc{{pid: 300, ppid: 999, name: "vibe", start: 30}}, ""},
+			{pid: 300, ppid: 200, name: "mora", start: 30}}, "node:100:10"},
+		{"parent gone", []proc{{pid: 300, ppid: 999, name: "mora", start: 30}}, ""},
 		{"pid reused by a younger process", []proc{{pid: 100, ppid: 1, name: "notepad.exe", start: 99},
-			{pid: 300, ppid: 100, name: "vibe.exe", start: 30}}, ""},
+			{pid: 300, ppid: 100, name: "mora.exe", start: 30}}, ""},
 		{"only shells above", []proc{{pid: 100, ppid: 100, name: "bash", start: 1},
-			{pid: 300, ppid: 100, name: "vibe", start: 30}}, ""},
+			{pid: 300, ppid: 100, name: "mora", start: 30}}, ""},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
