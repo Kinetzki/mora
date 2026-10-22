@@ -1,0 +1,222 @@
+package state
+
+import (
+	"slices"
+	"strings"
+	"testing"
+	"time"
+)
+
+// One developer often runs several agents in one clone, such as two Claude
+// Code windows. They share the guest's token, so each lease also records
+// which running agent (instance) holds it.
+
+const (
+	window1 InstanceID = "claude:4100:1"
+	window2 InstanceID = "claude:4200:2"
+)
+
+// agentClaim is a claim_scope call from one of alice's running agents.
+func (f *fixture) agentClaim(inst InstanceID, intent string, paths ...string) ClaimResult {
+	f.t.Helper()
+	return f.claim(ClaimRequest{Guest: "alice", Instance: inst, Agent: "mcp", Branch: "main", Intent: intent, Paths: refs(paths...)})
+}
+
+func TestAnAgentIsBlockedByTheSameDevelopersOtherAgent(t *testing.T) {
+	f := newFixture(t)
+	if res := f.agentClaim(window1, "backend", "package.json", "server.ts"); !res.Granted {
+		t.Fatalf("first window: %+v", res)
+	}
+
+	res := f.agentClaim(window2, "frontend", "package.json", "app.tsx")
+	if res.Granted || !slices.Equal(outcomes(res.Paths), []Outcome{OutcomeDenied, OutcomeSkipped}) {
+		t.Fatalf("second window got %v, want package.json denied and nothing claimed", outcomes(res.Paths))
+	}
+	hd := res.Paths[0].Holders[0]
+	if !hd.Self || hd.Name != "alice" || hd.Agent != "claude 1" || hd.Intent != "backend" {
+		t.Fatalf("holder = %+v, want alice's own claude 1 with its intent", hd)
+	}
+	if got := f.lease("alice", "package.json").Intent; got != "backend" {
+		t.Fatalf("intent = %q: the denied window overwrote the holder's intent", got)
+	}
+
+	// The pre-edit hook enforces the same thing.
+	edit, err := f.s.Claim(f.now, ClaimRequest{Guest: "alice", Session: "conv-2", Instance: window2, Agent: "claude", Paths: refs("server.ts"), Edit: true})
+	if err != nil || edit.Granted {
+		t.Fatalf("second window editing the first's file: %+v, %v", edit, err)
+	}
+	// Its own files are its own.
+	if res := f.agentClaim(window2, "frontend", "app.tsx"); !res.Granted {
+		t.Fatalf("second window's own file: %+v", res)
+	}
+	if got := f.s.Board(f.now, 0).Leases; got[0].Instance != "claude 2" || got[1].Instance != "claude 1" {
+		t.Fatalf("board labels = %q, %q; want app.tsx by claude 2 and package.json by claude 1", got[0].Instance, got[1].Instance)
+	}
+}
+
+func TestTheDeveloperIsNotBlockedByTheirOwnAgents(t *testing.T) {
+	f := newFixture(t)
+	f.agentClaim(window1, "backend", "server.ts")
+
+	// vibe agent claim from a terminal, a git hook or a shell diff carry no
+	// instance: they act for the developer, who owns every lease.
+	if res := f.take("alice", "main", "server.ts"); !res.Granted || res.Paths[0].Outcome != OutcomeRenewed {
+		t.Fatalf("developer's own claim: %v", outcomes(res.Paths))
+	}
+	if got := outcomes(f.edit("alice", "", "main", "server.ts")); !slices.Equal(got, []Outcome{OutcomeRenewed}) {
+		t.Fatalf("shell diff touching an agent's file = %v, want renewed (a clone-wide diff can't tell whose edit it was)", got)
+	}
+	if l := f.lease("alice", "server.ts"); l.Instance != window1 {
+		t.Fatalf("holder = %q; the developer's call must not take the file from the agent", l.Instance)
+	}
+
+	// A lease the developer took (rehydrate after joining) passes to the first
+	// agent that works on it, and then blocks the others.
+	f.take("alice", "main", "util.ts")
+	if res := f.agentClaim(window2, "refactor", "util.ts"); !res.Granted {
+		t.Fatalf("adopting a developer lease: %v", outcomes(res.Paths))
+	}
+	if res := f.agentClaim(window1, "backend", "util.ts"); res.Granted {
+		t.Fatal("first window took a file the second window adopted")
+	}
+}
+
+func TestAgentsReleaseOnlyTheirOwnFiles(t *testing.T) {
+	f := newFixture(t)
+	f.agentClaim(window1, "backend", "server.ts")
+	f.agentClaim(window2, "frontend", "app.tsx")
+
+	res, err := f.s.Release(f.now, ReleaseRequest{Guest: "alice", Instance: window2, All: true, Summary: "done"})
+	if err != nil || len(res.Released) != 1 || res.Released[0].Display() != "app.tsx" {
+		t.Fatalf("release all from window 2 = %+v, %v; want only app.tsx", res, err)
+	}
+	res, _ = f.s.Release(f.now, ReleaseRequest{Guest: "alice", Instance: window2, Paths: refs("server.ts"), Summary: "not mine"})
+	if len(res.Released)+len(res.Recorded) != 0 || f.lease("alice", "server.ts") == nil {
+		t.Fatalf("window 2 released window 1's file: %+v", res)
+	}
+	if got := f.release("alice", "", "server.ts"); len(got.Released) != 1 {
+		t.Fatalf("the developer releasing: %+v", got)
+	}
+}
+
+func TestAWaitingAgentHearsWhenItsOtherAgentReleases(t *testing.T) {
+	f := newFixture(t)
+	f.open("alice", "session:conv-2")
+	f.agentClaim(window1, "backend", "package.json")
+	f.agentClaim(window2, "frontend", "package.json") // denied: waits
+	f.agentClaim(window1, "backend", "package.json")  // a renewal by the holder doesn't end the wait
+
+	f.s.Release(f.now, ReleaseRequest{Guest: "alice", Instance: window1, Paths: refs("package.json"), Summary: "added drizzle"})
+	got := types(f.notices("alice", "session:conv-2"))
+	if !slices.Contains(got, EventFileAvailable) {
+		t.Fatalf("notices = %v, want FILE_AVAILABLE for the waiting window", got)
+	}
+	if res := f.agentClaim(window2, "frontend", "package.json"); !res.Granted {
+		t.Fatalf("second window after the release: %v", outcomes(res.Paths))
+	}
+}
+
+func TestAnAgentsFilesFreeUpWhenItsLastConversationEnds(t *testing.T) {
+	f := newFixture(t)
+	if err := f.s.StartSession(f.now, "alice", "conv-1", window1, "claude", "main"); err != nil {
+		t.Fatal(err)
+	}
+	f.agentClaim(window1, "backend", "server.ts") // claimed through MCP, never edited: no session attached
+
+	f.s.EndSession(f.now, "alice", "conv-1")
+	f.tick(f.s.Config().Grace + time.Second)
+	if l := f.lease("alice", "server.ts"); l != nil {
+		t.Fatalf("lease outlived its agent: %+v", l)
+	}
+}
+
+func TestParkedWorkPassesToTheDevelopersNextAgent(t *testing.T) {
+	f := newFixture(t)
+	if _, err := f.s.Claim(f.now, ClaimRequest{Guest: "alice", Session: "conv-1", Instance: window1, Agent: "claude", Paths: refs("server.ts"), Edit: true}); err != nil {
+		t.Fatal(err)
+	}
+	f.s.EndSession(f.now, "alice", "conv-1")
+	f.tick(f.s.Config().Grace + time.Second)
+	if l := f.lease("alice", "server.ts"); l == nil || !l.Parked {
+		t.Fatalf("edited lease after its agent ended = %+v, want parked", l)
+	}
+	// The uncommitted work is in this clone, so the developer's next window
+	// may carry it on; teammates stay blocked.
+	if res := f.agentClaim(window2, "carry on", "server.ts"); !res.Granted {
+		t.Fatalf("next window: %v", outcomes(res.Paths))
+	}
+	if res := f.take("bob", "main", "server.ts"); res.Granted {
+		t.Fatal("a teammate got the file while alice's work is uncommitted")
+	}
+}
+
+func TestStalematesNeedTheSameTwoAgents(t *testing.T) {
+	f := newFixture(t)
+	bobAgent := InstanceID("claude:900:9")
+	bobClaim := func(intent string, paths ...string) ClaimResult {
+		return f.claim(ClaimRequest{Guest: "bob", Instance: bobAgent, Branch: "main", Intent: intent, Paths: refs(paths...)})
+	}
+	bobClaim("bob", "b.go")
+	f.agentClaim(window2, "frontend", "b.go") // alice's window 2 now waits on bob's file
+	f.agentClaim(window1, "backend", "a.go")  // while her window 1 holds a.go
+
+	// bob wanting a.go is no cycle: the agent waiting on b.go doesn't hold a.go.
+	res := bobClaim("bob", "a.go")
+	if len(res.Paths[0].Warnings) != 0 {
+		t.Fatalf("false stalemate: %q", res.Paths[0].Warnings)
+	}
+	// But when window 2 holds a file bob's agent wants, it is one.
+	f.agentClaim(window2, "frontend", "c.go")
+	res = bobClaim("bob", "c.go")
+	// Labels follow first contact: window 2 called in first, so it is claude 1.
+	if w := res.Paths[0].Warnings; len(w) != 1 || !strings.Contains(w[0], "alice (claude 1) holds c.go and wants b.go") {
+		t.Fatalf("stalemate warnings = %q", w)
+	}
+}
+
+func TestAnAgentHearsWhatItsOtherAgentsDo(t *testing.T) {
+	f := newFixture(t)
+	read := func(inst InstanceID) []string {
+		b, err := f.s.Notices(f.now, NoticeQuery{Guest: "alice", Instance: inst, Channel: "mcp:" + string(inst)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		var out []string
+		for _, e := range b.Events {
+			out = append(out, e.Message)
+		}
+		return out
+	}
+	read(window1)
+	read(window2)
+	f.agentClaim(window1, "backend", "a.go")
+	f.take("alice", "main", "z.go") // the developer, from the terminal
+
+	if got := read(window2); len(got) != 1 || !strings.HasPrefix(got[0], "alice (claude 1) took a.go") {
+		t.Fatalf("window 2 heard %q; want window 1's claim and nothing the developer did", got)
+	}
+	if got := read(window1); len(got) != 0 {
+		t.Fatalf("window 1 heard its own action: %q", got)
+	}
+}
+
+func TestAgentLabelsAndEventsNameTheWindow(t *testing.T) {
+	f := newFixture(t)
+	f.agentClaim(window1, "backend", "a.go")
+	f.agentClaim(window2, "frontend", "b.go")
+	f.claim(ClaimRequest{Guest: "bob", Instance: "codex:77:3", Intent: "x", Paths: refs("c.go")})
+
+	board := f.s.Board(f.now, 0).Leases
+	if got := []string{board[0].Instance, board[1].Instance, board[2].Instance}; !slices.Equal(got, []string{"claude 1", "claude 2", "codex 1"}) {
+		t.Fatalf("labels = %v; each developer's agents are numbered per program", got)
+	}
+	var took []string
+	for e := range f.s.feed.after(0) {
+		if e.Type == EventLockAcquired {
+			took = append(took, e.Message)
+		}
+	}
+	if len(took) != 3 || !strings.HasPrefix(took[1], "alice (claude 2) took b.go") {
+		t.Fatalf("events = %q", took)
+	}
+}

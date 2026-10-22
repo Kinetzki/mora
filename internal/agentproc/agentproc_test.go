@@ -1,0 +1,68 @@
+package agentproc
+
+import (
+	"strings"
+	"testing"
+)
+
+func table(ps ...proc) func(int) (proc, bool) {
+	m := map[int]proc{}
+	for _, p := range ps {
+		m[p.pid] = p
+	}
+	return func(pid int) (proc, bool) { p, ok := m[pid]; return p, ok }
+}
+
+func TestFind(t *testing.T) {
+	claude := proc{pid: 100, ppid: 1, name: `C:\ext\resources\native-binary\claude.exe`, start: 10}
+	tests := []struct {
+		name  string
+		procs []proc
+		want  string
+	}{
+		{"vibe mcp started by the agent", []proc{claude, {pid: 300, ppid: 100, name: "vibe.exe", start: 30}}, "claude:100:10"},
+		{"hook run through shells", []proc{claude,
+			{pid: 200, ppid: 100, name: "bash.exe", start: 20},
+			{pid: 250, ppid: 200, name: "cmd.exe", start: 25},
+			{pid: 300, ppid: 250, name: "vibe.exe", start: 30}}, "claude:100:10"},
+		{"linux comm names", []proc{{pid: 100, ppid: 1, name: "node", start: 10},
+			{pid: 200, ppid: 100, name: "sh", start: 20},
+			{pid: 300, ppid: 200, name: "vibe", start: 30}}, "node:100:10"},
+		{"parent gone", []proc{{pid: 300, ppid: 999, name: "vibe", start: 30}}, ""},
+		{"pid reused by a younger process", []proc{{pid: 100, ppid: 1, name: "notepad.exe", start: 99},
+			{pid: 300, ppid: 100, name: "vibe.exe", start: 30}}, ""},
+		{"only shells above", []proc{{pid: 100, ppid: 100, name: "bash", start: 1},
+			{pid: 300, ppid: 100, name: "vibe", start: 30}}, ""},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := find(table(tt.procs...), 300); got != tt.want {
+				t.Fatalf("find = %q, want %q", got, tt.want)
+			}
+		})
+	}
+}
+
+func TestProgram(t *testing.T) {
+	for in, want := range map[string]string{
+		`C:\x\claude.exe`:        "claude",
+		"Cursor Helper (Plugin)": "cursor-helper--plugin-",
+		"":                       "agent",
+		strings.Repeat("a", 40):  strings.Repeat("a", 24),
+	} {
+		if got := program(in); got != want {
+			t.Errorf("program(%q) = %q, want %q", in, got, want)
+		}
+	}
+}
+
+func TestIDOnThisMachine(t *testing.T) {
+	// The test binary's parent is go test (or an IDE), never a shell alone.
+	id := ID()
+	if id == "" {
+		t.Skip("no process information on this platform")
+	}
+	if strings.Count(id, ":") != 2 || id != ID() {
+		t.Fatalf("ID = %q; want a stable program:pid:start", id)
+	}
+}

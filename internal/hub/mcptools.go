@@ -1,0 +1,219 @@
+package hub
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"net/url"
+	"strings"
+
+	"github.com/modelcontextprotocol/go-sdk/mcp"
+
+	"vibe-team/internal/api"
+	"vibe-team/internal/state"
+)
+
+// The MCP tools keep the names from the original design. Their descriptions
+// are what agents read to decide when to call them.
+
+// ToolHandlers implement the MCP tools. The hub runs them against its state;
+// vibe mcp forwards each call to the hub.
+type ToolHandlers struct {
+	Claim   mcp.ToolHandlerFor[ClaimInput, any]
+	Release mcp.ToolHandlerFor[ReleaseInput, any]
+	Check   mcp.ToolHandlerFor[CheckInput, any]
+	Plan    mcp.ToolHandlerFor[PlanInput, any]
+}
+
+// NewMCPServer declares the MCP tools with handlers h. The hub serves it over
+// HTTP and vibe mcp over stdio, so the two can't drift apart.
+func NewMCPServer(h ToolHandlers) *mcp.Server {
+	s := mcp.NewServer(&mcp.Implementation{Name: "vibe-team", Version: api.Version}, &mcp.ServerOptions{Instructions: protocolText})
+	mcp.AddTool(s, &mcp.Tool{
+		Name: "claim_scope",
+		Description: "Claim files before changing them, so teammates' agents don't edit the same files at the same time. " +
+			"List every file the task will create, edit, delete or rename, with a one-line intent. " +
+			"All-or-nothing: if a teammate holds any of the files, nothing is claimed and you are told who holds what. " +
+			"Claiming files you already hold renews them.",
+	}, h.Claim)
+	mcp.AddTool(s, &mcp.Tool{
+		Name: "release_scope",
+		Description: "Release files you are done with, with a one-line summary of what changed " +
+			"(mention changed function signatures, APIs or config). Teammates waiting for the files are notified and see the summary.",
+	}, h.Release)
+	mcp.AddTool(s, &mcp.Tool{
+		Name:        "check_workspace_intents",
+		Description: "Show which files teammates hold right now and why, their announced plans, and recent changes. Call it before planning work on shared code.",
+	}, h.Check)
+	mcp.AddTool(s, &mcp.Tool{
+		Name:        "broadcast_plan",
+		Description: "Announce the files you expect to touch for an upcoming task without claiming them. Teammates see the plan, and you learn about overlaps with their claims and plans.",
+	}, h.Plan)
+	return s
+}
+
+func (h *Hub) newMCPServer() *mcp.Server {
+	return NewMCPServer(ToolHandlers{Claim: h.toolClaim, Release: h.toolRelease, Check: h.toolCheck, Plan: h.toolPlan})
+}
+
+type ClaimInput struct {
+	Paths  []string `json:"paths" jsonschema:"every file the task will create, edit, delete or rename, relative to the repository root"`
+	Intent string   `json:"intent" jsonschema:"one line on what you are about to change and why"`
+}
+
+type ReleaseInput struct {
+	Paths   []string `json:"paths,omitempty" jsonschema:"files to release, relative to the repository root"`
+	All     bool     `json:"all,omitempty" jsonschema:"release every file you hold"`
+	Summary string   `json:"summary" jsonschema:"one line on what changed, including changed signatures or APIs"`
+}
+
+type CheckInput struct{}
+
+type PlanInput struct {
+	Paths   []string `json:"paths" jsonschema:"files you expect to touch, relative to the repository root"`
+	Summary string   `json:"summary" jsonschema:"one line on the planned task"`
+}
+
+func (h *Hub) toolClaim(_ context.Context, req *mcp.CallToolRequest, in ClaimInput) (*mcp.CallToolResult, any, error) {
+	return h.tool(req, func(m *member) (string, error) {
+		paths, err := m.parsePaths(in.Paths)
+		if err != nil {
+			return "", err
+		}
+		res, err := h.st.Claim(h.cfg.Now(), state.ClaimRequest{Guest: m.id, Instance: mcpInstance(req), Agent: "mcp", Branch: mcpBranch(req), Paths: paths, Intent: in.Intent})
+		if err != nil {
+			return "", err
+		}
+		results := toPathResults(res.Paths)
+		if !res.Granted {
+			var skipped []string
+			for _, pr := range results {
+				if pr.Outcome == "skipped" {
+					skipped = append(skipped, pr.Path)
+				}
+			}
+			text := strings.Replace(denyReason(results), "this edit is blocked", "nothing was claimed", 1)
+			if len(skipped) > 0 {
+				text += "\nNot claimed because another file was blocked: " + strings.Join(skipped, ", ")
+			}
+			return text, nil
+		}
+		var claimed, changed []string
+		for _, pr := range results {
+			claimed = append(claimed, pr.Path)
+			for _, line := range recordLines(pr.Path, pr.Records) {
+				changed = append(changed, "- "+line)
+			}
+		}
+		text := "Claimed: " + strings.Join(claimed, ", ") + ". Go ahead."
+		if len(changed) > 0 {
+			text += "\n\nTeammates changed these files recently. If your clone doesn't have those changes yet, pull or merge before editing:\n" +
+				strings.Join(changed, "\n")
+		}
+		return joinText(text, warningsText(results)), nil
+	})
+}
+
+func (h *Hub) toolRelease(_ context.Context, req *mcp.CallToolRequest, in ReleaseInput) (*mcp.CallToolResult, any, error) {
+	return h.tool(req, func(m *member) (string, error) {
+		res, err := h.release(m, api.ReleaseRequest{Paths: in.Paths, All: in.All, Summary: in.Summary}, mcpInstance(req))
+		if err != nil {
+			return "", err
+		}
+		switch {
+		case len(res.Released) > 0:
+			return joinText("Released: "+strings.Join(res.Released, ", ")+".", shareNudge(res)), nil
+		case len(res.Recorded) > 0:
+			return "Your leases had already ended; the summary was recorded for: " + strings.Join(res.Recorded, ", ") + ".", nil
+		default:
+			return "You held none of those files; nothing to release.", nil
+		}
+	})
+}
+
+func (h *Hub) toolCheck(_ context.Context, req *mcp.CallToolRequest, _ CheckInput) (*mcp.CallToolResult, any, error) {
+	return h.tool(req, func(m *member) (string, error) {
+		st := h.status(m, 10)
+		text := strings.TrimSpace(strings.TrimPrefix(briefing(st, nil, h.st.InstanceLabel(m.id, mcpInstance(req))), protocolText))
+		var recent []string
+		for _, r := range st.Records {
+			recent = append(recent, recordLines(r.Path, []api.Record{r})...)
+		}
+		if len(recent) > 0 {
+			text += "\n\nRecent changes:\n- " + strings.Join(recent, "\n- ")
+		}
+		return text, nil
+	})
+}
+
+func (h *Hub) toolPlan(_ context.Context, req *mcp.CallToolRequest, in PlanInput) (*mcp.CallToolResult, any, error) {
+	return h.tool(req, func(m *member) (string, error) {
+		overlaps, err := h.plan(m, api.PlanRequest{Paths: in.Paths, Summary: in.Summary})
+		if err != nil {
+			return "", err
+		}
+		if len(overlaps) == 0 {
+			return "Plan announced. No teammate holds or plans any of those files.", nil
+		}
+		var lines []string
+		for _, o := range overlaps {
+			for _, hd := range o.Holders {
+				lines = append(lines, "- "+holderLine(o.Path, hd))
+			}
+			for _, name := range o.Planners {
+				lines = append(lines, fmt.Sprintf("- %s is also in %s's plan", o.Path, name))
+			}
+		}
+		return "Plan announced. Overlaps with teammates:\n" + strings.Join(lines, "\n"), nil
+	})
+}
+
+// mcpInstance is the running agent behind a tool call, which vibe mcp names
+// in a header; "" over a direct HTTP registration, which can't tell.
+func mcpInstance(req *mcp.CallToolRequest) state.InstanceID {
+	if req.Extra == nil || req.Extra.Header == nil {
+		return ""
+	}
+	return instanceOf(req.Extra.Header)
+}
+
+// mcpBranch is the branch vibe mcp reports the clone is on; "" when unknown,
+// and then the guest's last reported branch applies.
+func mcpBranch(req *mcp.CallToolRequest) string {
+	if req.Extra == nil || req.Extra.Header == nil {
+		return ""
+	}
+	branch, err := url.PathUnescape(req.Extra.Header.Get(api.BranchHeader))
+	if err != nil {
+		return ""
+	}
+	return branch // state cleans it like any branch a client reports
+}
+
+// tool runs fn for the calling member under h.mu and appends their unread
+// notices. Errors become tool errors the agent can read.
+func (h *Hub) tool(req *mcp.CallToolRequest, fn func(m *member) (string, error)) (*mcp.CallToolResult, any, error) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	var id state.GuestID
+	if req.Extra != nil && req.Extra.TokenInfo != nil {
+		id = state.GuestID(req.Extra.TokenInfo.UserID)
+	}
+	m := h.members[id]
+	if m == nil || h.ended {
+		return nil, nil, errors.New("not a member of this vibe-team session; ask the user to run vibe join")
+	}
+	text, err := fn(m)
+	if err != nil {
+		return nil, nil, err
+	}
+	// Each running agent reads its own channel: on a shared one, two windows
+	// would each get a random half of the updates.
+	inst := mcpInstance(req)
+	channel := channelMCP
+	if inst != "" {
+		channel += ":" + string(inst)
+	}
+	text = joinText(text, noticesText(h.notices(m, channel, inst, nil, false, 10)))
+	return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: text}}}, nil, nil
+}

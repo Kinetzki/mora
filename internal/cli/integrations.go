@@ -1,0 +1,205 @@
+package cli
+
+import (
+	"context"
+	"flag"
+	"net/http"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"slices"
+	"strconv"
+	"strings"
+	"time"
+
+	"vibe-team/internal/adapters"
+	"vibe-team/internal/api"
+	"vibe-team/internal/client"
+	"vibe-team/internal/gitx"
+)
+
+// agentEnv is where agent configs get written for this clone's session.
+// claudeMCP is adapters.MCPProject, adapters.MCPLocal, or "" for the clone's
+// current choice.
+func agentEnv(env *Env, sess *client.Session, claudeMCP string) adapters.Env {
+	ae := adapters.Env{
+		RepoRoot:  sess.RepoRoot,
+		UserHome:  env.UserHome,
+		CodexHome: env.Getenv("CODEX_HOME"),
+		HubURL:    sess.HubURL,
+		Token:     sess.Token,
+		ClaudeMCP: claudeMCP,
+	}
+	if path := claudeCLI(env); path != "" {
+		ae.RunClaude = func(args ...string) (string, error) {
+			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			defer cancel()
+			cmd := exec.CommandContext(ctx, path, args...)
+			cmd.Dir = sess.RepoRoot
+			out, err := cmd.CombinedOutput()
+			return string(out), err
+		}
+	}
+	return ae
+}
+
+// claudeCLI finds the claude command: on PATH, else the copy the Claude Code
+// extension bundles for VS Code or Cursor (newest first). "" when there is none.
+func claudeCLI(env *Env) string {
+	if path, err := env.LookPath("claude"); err == nil {
+		return path
+	}
+	return bundledClaude(env.UserHome)
+}
+
+func bundledClaude(userHome string) string {
+	name := "claude"
+	if runtime.GOOS == "windows" {
+		name = "claude.exe"
+	}
+	var found []string
+	for _, editor := range []string{".vscode", ".vscode-insiders", ".cursor"} {
+		pattern := filepath.Join(userHome, editor, "extensions", "anthropic.claude-code-*", "resources", "native-binary", name)
+		matches, _ := filepath.Glob(pattern)
+		found = append(found, matches...)
+	}
+	newest, newestTime := "", time.Time{}
+	for _, f := range found {
+		if info, err := os.Stat(f); err == nil && info.ModTime().After(newestTime) {
+			newest, newestTime = f, info.ModTime()
+		}
+	}
+	return newest
+}
+
+// claudeMCPFlag declares --claude-mcp for the commands that wire agents.
+func claudeMCPFlag(fs *flag.FlagSet) *string {
+	return fs.String("claude-mcp", "", "how Claude Code reaches the session: project (a .mcp.json entry that runs vibe mcp; "+
+		"works in the VS Code extension and the CLI) or local (claude mcp add). Default: what this clone uses already, else project")
+}
+
+func checkClaudeMCP(mode string) error {
+	switch mode {
+	case "", adapters.MCPProject, adapters.MCPLocal:
+		return nil
+	}
+	return usagef("--claude-mcp must be %s or %s", adapters.MCPProject, adapters.MCPLocal)
+}
+
+// installIntegrations wires the chosen agents and, with gitHooks, the git
+// hooks. which is "auto" (agents found on this machine), "none", or a list.
+func installIntegrations(env *Env, sess *client.Session, repo *gitx.Repo, which, claudeMCP string, gitHooks bool) {
+	var agents []string
+	switch which {
+	case "", "auto":
+		agents = detectAgents(env)
+	case "none":
+	default:
+		agents = splitList(which)
+	}
+	if len(agents) > 0 {
+		printf(env, "\nWiring agents: %s\n", strings.Join(agents, ", "))
+	}
+	for _, name := range agents {
+		a, err := adapters.Get(name)
+		if err != nil {
+			warnf(env, "  %v\n", err)
+			continue
+		}
+		changes, err := a.Install(agentEnv(env, sess, claudeMCP))
+		if err != nil {
+			warnf(env, "  %s: %v\n", name, err)
+			continue
+		}
+		for _, c := range changes {
+			printf(env, "  %s: %s\n", name, c)
+		}
+	}
+	if gitHooks {
+		installGitHooks(env, repo)
+	}
+	if which == "auto" && len(agents) == 0 {
+		printf(env, "No coding agents found on PATH. Wire one later with: vibe install claude|codex|cursor\n")
+	}
+}
+
+func installGitHooks(env *Env, repo *gitx.Repo) {
+	if hp := repo.HooksPath(); hp != "" {
+		printf(env, "  git: core.hooksPath is %s, so vibe didn't write hooks. Add these lines to that hook manager:\n", hp)
+		for _, name := range adapters.GitHooks {
+			printf(env, "    %s: vibe git %s\n", name, name)
+		}
+		return
+	}
+	gitDir, err := repo.GitDir()
+	if err != nil {
+		warnf(env, "  git: %v\n", err)
+		return
+	}
+	changes, err := adapters.InstallGitHooks(filepath.Join(gitDir, "hooks"))
+	if err != nil {
+		warnf(env, "  git: %v\n", err)
+	}
+	var names []string
+	for _, c := range changes {
+		if c.Action == "installed" {
+			names = append(names, filepath.Base(c.Path))
+		} else {
+			printf(env, "  git: %s: %s\n", c.Action, shortPath(repo.Root, c.Path))
+		}
+	}
+	if len(names) > 0 {
+		printf(env, "  git: installed %s hooks (they warn, never block)\n", strings.Join(names, ", "))
+	}
+}
+
+// shortPath shows p relative to root when it is inside it.
+func shortPath(root, p string) string {
+	if rel, err := filepath.Rel(root, p); err == nil && !strings.HasPrefix(rel, "..") {
+		return rel
+	}
+	return p
+}
+
+// followFeed prints session events as they happen until ctx ends. With
+// backlog it first shows the last few events.
+func followFeed(ctx context.Context, env *Env, c *client.Client, backlog bool) error {
+	var after uint64
+	first := true
+	for {
+		var feed api.FeedResponse
+		err := c.Do(ctx, http.MethodGet, "/v1/feed?limit=500&after="+strconv.FormatUint(after, 10), nil, &feed)
+		switch {
+		case ctx.Err() != nil:
+			return nil
+		case client.IsSessionGone(err):
+			return err
+		case err != nil:
+			warnf(env, "%s  (hub unreachable; retrying)\n", time.Now().Format("15:04"))
+		default:
+			events := feed.Events
+			if first && backlog {
+				events = events[max(0, len(events)-10):]
+			} else if first {
+				events = nil
+			}
+			for _, e := range events {
+				printf(env, "%s  %s\n", e.At.Local().Format("15:04"), e.Message)
+			}
+			if feed.Gap && !first {
+				printf(env, "(some events were dropped)\n")
+			}
+			after, first = feed.Last, false
+		}
+		select {
+		case <-ctx.Done():
+			return nil
+		case <-time.After(2 * time.Second):
+		}
+	}
+}
+
+func knownAgent(name string) bool {
+	return slices.ContainsFunc(adapters.All(), func(a adapters.Adapter) bool { return a.Name() == name })
+}

@@ -1,0 +1,348 @@
+// Package cli implements the vibe command. Main is the whole program; the
+// Env it receives carries everything that touches the outside world, so tests
+// run several guests in one process.
+package cli
+
+import (
+	"context"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"sort"
+	"strings"
+	"time"
+
+	"vibe-team/internal/agentproc"
+	"vibe-team/internal/client"
+	"vibe-team/internal/gitx"
+)
+
+// Version is set at build time with -ldflags "-X vibe-team/internal/cli.Version=v1.2.3".
+var Version = "dev"
+
+// Exit codes are a contract for scripts and shell-only agents.
+const (
+	ExitOK          = 0
+	ExitError       = 1
+	ExitUsage       = 2
+	ExitDenied      = 3 // someone else holds a file you named
+	ExitUnreachable = 4 // the hub can't be reached
+	ExitNotJoined   = 5 // no session, or it ended
+)
+
+// Env is the outside world as the CLI sees it.
+type Env struct {
+	Stdin    io.Reader
+	Stdout   io.Writer
+	Stderr   io.Writer
+	Getwd    func() (string, error)
+	Getenv   func(string) string
+	LookPath func(string) (string, error)
+	Now      func() time.Time
+	Home     string // vibe's state directory
+	UserHome string // the user's home, for agent configs
+	IsTTY    bool   // stdout is a terminal: colour and screen refresh are allowed
+	Prompt   prompter
+	// AgentID names the running coding agent this process works for (see
+	// agentproc); nil or "" when unknown. Hooks and vibe mcp send it.
+	AgentID func() string
+}
+
+func (env *Env) agentID() string {
+	if env.AgentID == nil {
+		return ""
+	}
+	return env.AgentID()
+}
+
+// OSEnv returns the real environment.
+func OSEnv() (*Env, error) {
+	home, err := client.Home()
+	if err != nil {
+		return nil, err
+	}
+	userHome, _ := os.UserHomeDir()
+	isTTY := false
+	if fi, err := os.Stdout.Stat(); err == nil {
+		isTTY = fi.Mode()&os.ModeCharDevice != 0
+	}
+	if isTTY {
+		enableTerminalOutput()
+	}
+	return &Env{
+		Prompt:   newPrompter(os.Stdin, os.Stdout, isTTY),
+		Stdin:    os.Stdin,
+		Stdout:   os.Stdout,
+		Stderr:   os.Stderr,
+		Getwd:    os.Getwd,
+		Getenv:   os.Getenv,
+		LookPath: exec.LookPath,
+		Now:      func() time.Time { return time.Now() },
+		Home:     home,
+		UserHome: userHome,
+		IsTTY:    isTTY,
+		AgentID:  agentproc.ID,
+	}, nil
+}
+
+type command struct {
+	name    string
+	summary string
+	hidden  bool
+	run     func(ctx context.Context, env *Env, args []string) error
+}
+
+func commands() []command {
+	return []command{
+		{name: "init", summary: "guided setup: host or join, and pick your coding agents", run: runInit},
+		{name: "host", summary: "start a session in this clone and print the invite link", run: runHost},
+		{name: "join", summary: "join a session with an invite link", run: runJoin},
+		{name: "leave", summary: "leave the session", run: runLeave},
+		{name: "status", summary: "show who holds which files, plans and recent changes", run: runStatus},
+		{name: "watch", summary: "follow the session's activity live", run: runWatch},
+		{name: "log", summary: "show recorded changes for a file or the session", run: runLog},
+		{name: "whoami", summary: "show this clone's session", run: runWhoami},
+		{name: "doctor", summary: "check that everything is wired up", run: runDoctor},
+		{name: "install", summary: "wire an agent (claude, codex, cursor) or git hooks to the session", run: runInstall},
+		{name: "uninstall", summary: "remove vibe's agent or git hook wiring", run: runUninstall},
+		{name: "invite", summary: "host: create or revoke invite links", run: runInvite},
+		{name: "kick", summary: "host: remove someone from the session", run: runKick},
+		{name: "unlock", summary: "host: free a file whoever holds it", run: runUnlock},
+		{name: "end", summary: "host: end the session for everyone", run: runEnd},
+		{name: "instructions", summary: "print the protocol for agents that only have a shell", run: runInstructions},
+		{name: "version", summary: "print the version", run: runVersion},
+		// Agents coordinate through MCP and hooks; vibe agent is the same
+		// protocol for agents that only have a shell, and for scripts.
+		{name: "agent", hidden: true, run: runAgent},
+		{name: "hook", hidden: true, run: nil}, // handled in Main: it must never fail the agent
+		{name: "git", hidden: true, run: runGit},
+		{name: "mcp", hidden: true, run: runMCP}, // the stdio MCP server a project .mcp.json starts
+
+	}
+}
+
+// agentCommands are the coordination operations agents normally reach
+// through MCP tools and hooks.
+func agentCommands() []command {
+	return []command{
+		{name: "claim", summary: "claim files before changing them", run: runClaim},
+		{name: "release", summary: "release files, with a summary of what changed", run: runRelease},
+		{name: "plan", summary: "announce files you expect to touch, without claiming them", run: runPlan},
+		{name: "check", summary: "say whether editing files would be allowed, without claiming", run: runCheck},
+	}
+}
+
+func runAgent(ctx context.Context, env *Env, args []string) error {
+	if len(args) > 0 {
+		for _, c := range agentCommands() {
+			if c.name == args[0] {
+				return c.run(ctx, env, args[1:])
+			}
+		}
+	}
+	unknown := len(args) > 0 && args[0] != "help" && args[0] != "-h" && args[0] != "--help"
+	w := env.Stdout
+	if unknown {
+		w = env.Stderr
+	}
+	fmt.Fprintln(w, "Usage: vibe agent <command> [arguments]")
+	fmt.Fprintln(w, "\nFor coding agents without MCP or hooks (and scripts). Agents wired with vibe install do this on their own.\n\nCommands:")
+	for _, c := range agentCommands() {
+		fmt.Fprintf(w, "  %-9s %s\n", c.name, c.summary)
+	}
+	fmt.Fprintln(w, "\nvibe instructions prints the protocol to give such an agent.")
+	if unknown {
+		return usagef("unknown agent command %q", args[0])
+	}
+	return nil
+}
+
+// Main runs one vibe command and returns the process exit code.
+func Main(ctx context.Context, env *Env, args []string) int {
+	if len(args) == 0 || args[0] == "help" || args[0] == "-h" || args[0] == "--help" {
+		usage(env.Stdout)
+		return ExitOK
+	}
+	if args[0] == "hook" {
+		return runHook(ctx, env, args[1:])
+	}
+	for _, c := range commands() {
+		if c.name == args[0] && c.run != nil {
+			err := c.run(ctx, env, args[1:])
+			if err != nil && !errors.Is(err, errSilent) && !errors.Is(err, errDenied) && !errors.Is(err, flag.ErrHelp) {
+				fmt.Fprintln(env.Stderr, "vibe "+c.name+": "+err.Error())
+			}
+			return exitCode(err)
+		}
+	}
+	fmt.Fprintf(env.Stderr, "vibe: unknown command %q\n\n", args[0])
+	usage(env.Stderr)
+	return ExitUsage
+}
+
+func usage(w io.Writer) {
+	fmt.Fprintln(w, "vibe coordinates coding agents across a team: claim files before editing, see who is changing what.")
+	fmt.Fprintln(w, "\nUsage: vibe <command> [arguments]\n\nCommands:")
+	for _, c := range commands() {
+		if !c.hidden {
+			fmt.Fprintf(w, "  %-13s %s\n", c.name, c.summary)
+		}
+	}
+	fmt.Fprintln(w, "\nYour agents claim and release files themselves, through MCP and hooks. Agents that only")
+	fmt.Fprintln(w, "have a shell use vibe agent claim|release|plan|check (see vibe instructions).")
+	fmt.Fprintln(w, "\nRun vibe <command> -h for a command's flags. Exit codes: 0 ok, 1 error, 2 usage, 3 denied, 4 hub unreachable, 5 not joined.")
+}
+
+type usageError struct{ msg string }
+
+func (e *usageError) Error() string { return e.msg }
+
+func usagef(format string, args ...any) error { return &usageError{fmt.Sprintf(format, args...)} }
+
+// errDenied makes a command exit with ExitDenied after printing its own output.
+var errDenied = errors.New("denied")
+
+// errSilent means the command already explained the failure.
+var errSilent = errors.New("")
+
+func exitCode(err error) int {
+	var ue *usageError
+	switch {
+	case err == nil, errors.Is(err, flag.ErrHelp):
+		return ExitOK
+	case errors.As(err, &ue):
+		return ExitUsage
+	case errors.Is(err, errDenied):
+		return ExitDenied
+	case client.IsUnreachable(err):
+		return ExitUnreachable
+	case errors.Is(err, client.ErrNoSession), client.IsSessionGone(err):
+		return ExitNotJoined
+	}
+	return ExitError
+}
+
+// parseFlags parses flags that may come before, between or after positional
+// arguments, so "vibe agent claim a.go --intent x" works.
+func parseFlags(fs *flag.FlagSet, args []string) ([]string, error) {
+	var positional []string
+	for {
+		if err := fs.Parse(args); err != nil {
+			if errors.Is(err, flag.ErrHelp) {
+				return nil, err
+			}
+			return nil, &usageError{err.Error()}
+		}
+		args = fs.Args()
+		if len(args) == 0 {
+			return positional, nil
+		}
+		positional = append(positional, args[0])
+		args = args[1:]
+	}
+}
+
+func newFlags(env *Env, name, args string) *flag.FlagSet {
+	fs := flag.NewFlagSet("vibe "+name, flag.ContinueOnError)
+	fs.SetOutput(env.Stderr)
+	fs.Usage = func() {
+		fmt.Fprintf(env.Stderr, "Usage: vibe %s %s\n", name, args)
+		fs.PrintDefaults()
+	}
+	return fs
+}
+
+// openRepo finds the git work tree the command runs in.
+func openRepo(env *Env) (*gitx.Repo, string, error) {
+	cwd, err := env.Getwd()
+	if err != nil {
+		return nil, "", err
+	}
+	repo, err := gitx.Open(cwd)
+	if err != nil {
+		return nil, cwd, fmt.Errorf("%w; run vibe inside your clone of the shared repository", err)
+	}
+	return repo, cwd, nil
+}
+
+// joined loads this clone's session and repository.
+func joined(env *Env) (*client.Session, *gitx.Repo, string, error) {
+	repo, cwd, err := openRepo(env)
+	if err != nil {
+		return nil, nil, "", err
+	}
+	sess, err := client.Find(env.Home, repo.Root)
+	if err != nil {
+		return nil, nil, "", err
+	}
+	if sess.Ended {
+		return nil, nil, "", fmt.Errorf("%w (the session this clone joined has ended)", client.ErrNoSession)
+	}
+	return sess, repo, cwd, nil
+}
+
+// repoPaths turns command-line paths into repo-relative ones.
+func repoPaths(repo *gitx.Repo, cwd string, args []string) ([]string, error) {
+	if len(args) == 0 {
+		return nil, usagef("name at least one file")
+	}
+	out := make([]string, 0, len(args))
+	for _, a := range args {
+		rel, ok := repo.Rel(cwd, a)
+		if !ok {
+			return nil, usagef("%s is not a file inside this clone (%s)", a, repo.Root)
+		}
+		out = append(out, rel)
+	}
+	return out, nil
+}
+
+const requestTimeout = 5 * time.Second
+
+func printf(env *Env, format string, args ...any) { fmt.Fprintf(env.Stdout, format, args...) }
+
+func warnf(env *Env, format string, args ...any) { fmt.Fprintf(env.Stderr, format, args...) }
+
+// dur renders seconds the way people read them: 45s, 12m, 1h04m.
+func dur(secs int64) string {
+	d := time.Duration(secs) * time.Second
+	switch {
+	case d < time.Minute:
+		return fmt.Sprintf("%ds", int(d.Seconds()))
+	case d < time.Hour:
+		return fmt.Sprintf("%dm", int(d.Minutes()))
+	default:
+		return fmt.Sprintf("%dh%02dm", int(d.Hours()), int(d.Minutes())%60)
+	}
+}
+
+// detectAgents lists the agents that look installed on this machine.
+func detectAgents(env *Env) []string {
+	var found []string
+	if claudeCLI(env) != "" {
+		found = append(found, "claude")
+	}
+	if _, err := env.LookPath("codex"); err == nil {
+		found = append(found, "codex")
+	}
+	_, onPath := env.LookPath("cursor")
+	if _, err := os.Stat(filepath.Join(env.UserHome, ".cursor")); onPath == nil || err == nil {
+		found = append(found, "cursor")
+	}
+	sort.Strings(found)
+	return found
+}
+
+func splitList(s string) []string {
+	var out []string
+	for _, part := range strings.Split(s, ",") {
+		if p := strings.TrimSpace(part); p != "" {
+			out = append(out, strings.ToLower(p))
+		}
+	}
+	return out
+}

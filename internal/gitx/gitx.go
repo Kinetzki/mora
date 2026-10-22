@@ -1,0 +1,423 @@
+// Package gitx runs the git commands vibe needs and turns OS paths into the
+// repo-relative, slash-separated paths the hub keys leases by.
+package gitx
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"slices"
+	"strings"
+	"time"
+)
+
+// ErrNotRepo means the directory is not inside a git work tree.
+var ErrNotRepo = errors.New("not inside a git repository")
+
+// Timeout bounds every git command, so a hung git can't hang an agent hook.
+const Timeout = 5 * time.Second
+
+// FindRoot walks up from dir to the nearest directory containing .git without
+// starting a process, so agent hooks can bail out fast outside a session.
+func FindRoot(dir string) (string, error) {
+	dir, err := filepath.Abs(dir)
+	if err != nil {
+		return "", err
+	}
+	for {
+		if _, err := os.Stat(filepath.Join(dir, ".git")); err == nil {
+			return canonical(dir), nil
+		}
+		parent := filepath.Dir(dir)
+		if parent == dir {
+			return "", ErrNotRepo
+		}
+		dir = parent
+	}
+}
+
+// Repo is a work tree. Root is canonical: absolute, long-named, symlinks resolved.
+type Repo struct {
+	Root string
+}
+
+// Open finds the work tree containing dir. Inside a submodule it returns the
+// superproject, so paths are keyed the same in every clone.
+func Open(dir string) (*Repo, error) {
+	out, err := run(dir, "rev-parse", "--show-superproject-working-tree", "--show-toplevel")
+	if err != nil {
+		return nil, ErrNotRepo
+	}
+	lines := strings.Split(strings.TrimSpace(out), "\n")
+	return &Repo{Root: canonical(filepath.FromSlash(lines[0]))}, nil
+}
+
+// Git runs a git command in the work tree and returns its standard output.
+func (r *Repo) Git(args ...string) (string, error) { return run(r.Root, args...) }
+
+// HasCommits reports whether HEAD points at a commit; a freshly initialized
+// repository has none.
+func (r *Repo) HasCommits() bool {
+	_, err := r.Git("rev-parse", "--verify", "-q", "HEAD")
+	return err == nil
+}
+
+// Fingerprint identifies the repository by its root commits. Clones of the
+// same project share them whatever their remotes are called.
+func (r *Repo) Fingerprint() (string, error) {
+	out, err := r.Git("rev-list", "--max-parents=0", "HEAD")
+	if err != nil {
+		return "", fmt.Errorf("can't fingerprint the repository (does it have a commit yet?): %w", err)
+	}
+	roots := strings.Fields(out)
+	slices.Sort(roots)
+	sum := sha256.Sum256([]byte(strings.Join(roots, ",")))
+	return hex.EncodeToString(sum[:8]), nil
+}
+
+// Branch names the line of work: the upstream branch's name when one is
+// configured, else the local branch, else "detached@<sha>". Remote names are
+// dropped, so origin/feat and upstream/feat count as one branch.
+func (r *Repo) Branch() string {
+	local, err := r.Git("symbolic-ref", "--short", "-q", "HEAD")
+	local = strings.TrimSpace(local)
+	if err != nil || local == "" {
+		if head, err := r.Head(); err == nil {
+			return "detached@" + head[:min(len(head), 7)]
+		}
+		return ""
+	}
+	if merge, err := r.Git("config", "--get", "branch."+local+".merge"); err == nil {
+		if up := strings.TrimPrefix(strings.TrimSpace(merge), "refs/heads/"); up != "" {
+			return up
+		}
+	}
+	return local
+}
+
+// Head returns the commit HEAD points at.
+func (r *Repo) Head() (string, error) {
+	out, err := r.Git("rev-parse", "HEAD")
+	return strings.TrimSpace(out), err
+}
+
+// Dirty lists files modified relative to HEAD, including new untracked files
+// but not ignored ones, as repo-relative slash paths.
+func (r *Repo) Dirty() ([]string, error) {
+	out, err := r.Git("status", "--porcelain=v1", "-z", "--untracked-files=all")
+	if err != nil {
+		return nil, err
+	}
+	return parseStatus(out), nil
+}
+
+func parseStatus(out string) []string {
+	var paths []string
+	fields := strings.Split(out, "\x00")
+	for i := 0; i < len(fields); i++ {
+		entry := fields[i]
+		if len(entry) < 4 {
+			continue
+		}
+		paths = append(paths, entry[3:])
+		if entry[0] == 'R' || entry[0] == 'C' {
+			i++ // the next field is the rename's source path
+			if i < len(fields) && fields[i] != "" {
+				paths = append(paths, fields[i])
+			}
+		}
+	}
+	return paths
+}
+
+// Numstat returns "+added -removed" per tracked file changed relative to HEAD.
+func (r *Repo) Numstat(paths []string) map[string]string {
+	out := map[string]string{}
+	if len(paths) == 0 {
+		return out
+	}
+	text, err := r.Git(append([]string{"diff", "--numstat", "HEAD", "--"}, paths...)...)
+	if err != nil {
+		return out
+	}
+	for line := range strings.Lines(text) {
+		f := strings.SplitN(strings.TrimRight(line, "\r\n"), "\t", 3)
+		if len(f) != 3 {
+			continue
+		}
+		if f[0] == "-" {
+			out[f[2]] = "binary"
+		} else {
+			out[f[2]] = "+" + f[0] + " -" + f[1]
+		}
+	}
+	return out
+}
+
+// BlobAt returns the blob id of path at rev, or "" when it doesn't exist there.
+func (r *Repo) BlobAt(rev, path string) string {
+	out, err := r.Git("rev-parse", "--verify", "-q", rev+":"+path)
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(out)
+}
+
+// HasCommit reports whether the commit exists in this clone.
+func (r *Repo) HasCommit(sha string) bool {
+	_, err := r.Git("cat-file", "-e", sha+"^{commit}")
+	return err == nil
+}
+
+// IsAncestor reports whether commit a is reachable from b.
+func (r *Repo) IsAncestor(a, b string) bool {
+	_, err := r.Git("merge-base", "--is-ancestor", a, b)
+	return err == nil
+}
+
+// Ignored returns the subset of paths that .gitignore rules exclude.
+func (r *Repo) Ignored(paths []string) map[string]bool {
+	out := map[string]bool{}
+	if len(paths) == 0 {
+		return out
+	}
+	text, _ := r.Git(append([]string{"check-ignore", "--"}, paths...)...) // exit 1 just means none are ignored
+	for line := range strings.Lines(text) {
+		out[strings.TrimRight(line, "\r\n")] = true
+	}
+	return out
+}
+
+// ChangedFile is one file a commit touched, with its blob in the commit
+// ("" when the commit deleted it).
+type ChangedFile struct {
+	Path string
+	Blob string
+}
+
+// CommitFiles lists the files a commit changed relative to its first parent.
+func (r *Repo) CommitFiles(sha string) ([]ChangedFile, error) {
+	out, err := r.Git("diff-tree", "-r", "-z", "--no-commit-id", "--root", sha)
+	if err != nil {
+		return nil, err
+	}
+	return parseDiffTree(out), nil
+}
+
+// parseDiffTree reads raw diff-tree -z output: ":old new oldblob newblob S\0path\0".
+func parseDiffTree(out string) []ChangedFile {
+	var files []ChangedFile
+	fields := strings.Split(out, "\x00")
+	for i := 0; i+1 < len(fields); i += 2 {
+		meta := strings.Fields(strings.TrimPrefix(fields[i], ":"))
+		if len(meta) < 5 {
+			continue
+		}
+		blob := meta[3]
+		if strings.Trim(blob, "0") == "" {
+			blob = ""
+		}
+		files = append(files, ChangedFile{Path: fields[i+1], Blob: blob})
+	}
+	return files
+}
+
+// ErrNoRemoteBranch means the remote has no such branch: it was never pushed.
+var ErrNoRemoteBranch = errors.New("the remote has no such branch")
+
+// RemoteFor returns the remote the current branch tracks, else origin, else
+// the first remote; "" when the clone has none.
+func (r *Repo) RemoteFor() string {
+	if local, err := r.Git("symbolic-ref", "--short", "-q", "HEAD"); err == nil {
+		if remote, err := r.Git("config", "--get", "branch."+strings.TrimSpace(local)+".remote"); err == nil && strings.TrimSpace(remote) != "" && strings.TrimSpace(remote) != "." {
+			return strings.TrimSpace(remote)
+		}
+	}
+	out, err := r.Git("remote")
+	if err != nil {
+		return ""
+	}
+	remotes := strings.Fields(out)
+	if slices.Contains(remotes, "origin") {
+		return "origin"
+	}
+	if len(remotes) > 0 {
+		return remotes[0]
+	}
+	return ""
+}
+
+// FetchBranch downloads one branch from remote into its remote-tracking ref.
+// It changes no files and no local branch, so it is safe while an agent
+// works. Branch names usually come from a teammate: check them with
+// ValidBranchName first.
+func (r *Repo) FetchBranch(remote, branch string, timeout time.Duration) error {
+	if !ValidBranchName(branch) || !ValidBranchName(remote) {
+		return fmt.Errorf("refusing to fetch %q from %q: not a plain branch name", branch, remote)
+	}
+	refspec := "refs/heads/" + branch + ":refs/remotes/" + remote + "/" + branch
+	_, err := runTimeout(r.Root, timeout, "fetch", "--quiet", "--no-tags", remote, refspec)
+	if err != nil && strings.Contains(err.Error(), "couldn't find remote ref") {
+		return ErrNoRemoteBranch
+	}
+	return err
+}
+
+// ValidBranchName accepts plain branch names (feat/login-v2) and rejects
+// anything git could read as an option, a range or a revision expression.
+func ValidBranchName(b string) bool {
+	if b == "" || len(b) > 200 || strings.HasPrefix(b, "-") || strings.HasPrefix(b, "/") || strings.HasSuffix(b, "/") ||
+		strings.HasSuffix(b, ".") || strings.HasSuffix(b, ".lock") || strings.Contains(b, "..") || strings.Contains(b, "//") {
+		return false
+	}
+	return !strings.ContainsFunc(b, func(c rune) bool {
+		return !('a' <= c && c <= 'z' || 'A' <= c && c <= 'Z' || '0' <= c && c <= '9' || strings.ContainsRune("._/-", c))
+	})
+}
+
+// IntegrationBranch guesses the branch work merges into: the remote's
+// default branch (origin/main), else the current branch.
+func (r *Repo) IntegrationBranch() string {
+	if out, err := r.Git("symbolic-ref", "-q", "--short", "refs/remotes/origin/HEAD"); err == nil {
+		if b := strings.TrimSpace(out); b != "" {
+			return b
+		}
+	}
+	return r.Branch()
+}
+
+// UserName is git's user.name, used as the default display name.
+func (r *Repo) UserName() string {
+	out, _ := r.Git("config", "--get", "user.name")
+	return strings.TrimSpace(out)
+}
+
+// Staged lists the files staged for the next commit.
+func (r *Repo) Staged() ([]string, error) {
+	out, err := r.Git("diff", "--cached", "--name-only", "-z")
+	if err != nil {
+		return nil, err
+	}
+	return nonEmpty(strings.Split(out, "\x00")), nil
+}
+
+// RevList lists the commits in rangeArgs (e.g. "abc..def" or "def --not --remotes"), newest first, at most limit.
+func (r *Repo) RevList(limit int, rangeArgs ...string) ([]string, error) {
+	out, err := r.Git(append([]string{"rev-list", fmt.Sprintf("--max-count=%d", limit)}, rangeArgs...)...)
+	if err != nil {
+		return nil, err
+	}
+	return strings.Fields(out), nil
+}
+
+func nonEmpty(ss []string) []string {
+	return slices.DeleteFunc(ss, func(s string) bool { return s == "" })
+}
+
+// HooksPath returns core.hooksPath if the repository sets one (husky,
+// lefthook), in which case vibe must not write into .git/hooks.
+func (r *Repo) HooksPath() string {
+	out, err := r.Git("config", "--get", "core.hooksPath")
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(out)
+}
+
+// GitDir returns the absolute path of the repository's .git directory.
+func (r *Repo) GitDir() (string, error) {
+	out, err := r.Git("rev-parse", "--absolute-git-dir")
+	if err != nil {
+		return "", err
+	}
+	return filepath.FromSlash(strings.TrimSpace(out)), nil
+}
+
+// Rel converts an OS path (absolute, or relative to cwd) to a repo-relative
+// slash path. ok is false for paths outside the work tree or inside .git.
+func (r *Repo) Rel(cwd, p string) (rel string, ok bool) {
+	p = fromWSL(p)
+	if !filepath.IsAbs(p) {
+		p = filepath.Join(cwd, p)
+	}
+	p = canonical(filepath.Clean(p))
+	root := r.Root
+	if len(p) <= len(root) || !samePath(p[:len(root)], root) || !os.IsPathSeparator(p[len(root)]) {
+		return "", false
+	}
+	rel = filepath.ToSlash(p[len(root)+1:])
+	if rel == ".git" || strings.HasPrefix(rel, ".git/") {
+		return "", false
+	}
+	return rel, true
+}
+
+// canonical resolves symlinks and short names on the longest existing prefix
+// of p, so a file that doesn't exist yet still maps to its real directory.
+func canonical(p string) string {
+	p = filepath.Clean(p)
+	var tail []string
+	for cur := p; ; {
+		if resolved, err := filepath.EvalSymlinks(cur); err == nil {
+			resolved = longPath(resolved)
+			if abs, err := filepath.Abs(resolved); err == nil {
+				resolved = abs
+			}
+			slices.Reverse(tail)
+			return filepath.Join(append([]string{resolved}, tail...)...)
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return p
+		}
+		tail = append(tail, filepath.Base(cur))
+		cur = parent
+	}
+}
+
+// samePath compares path prefixes the way the platform's filesystem does by default.
+func samePath(a, b string) bool {
+	if runtime.GOOS == "windows" || runtime.GOOS == "darwin" {
+		return strings.EqualFold(a, b)
+	}
+	return a == b
+}
+
+// fromWSL maps /mnt/c/... to C:\... when a Windows build gets a WSL path.
+func fromWSL(p string) string {
+	if runtime.GOOS != "windows" || len(p) < 7 || !strings.HasPrefix(p, "/mnt/") || p[6] != '/' {
+		return p
+	}
+	drive := p[5]
+	if !('a' <= drive && drive <= 'z' || 'A' <= drive && drive <= 'Z') {
+		return p
+	}
+	return strings.ToUpper(string(drive)) + `:\` + filepath.FromSlash(p[7:])
+}
+
+func run(dir string, args ...string) (string, error) { return runTimeout(dir, Timeout, args...) }
+
+func runTimeout(dir string, timeout time.Duration, args ...string) (string, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "git", args...)
+	cmd.Dir = dir
+	cmd.Env = append(os.Environ(), "GIT_TERMINAL_PROMPT=0", "LC_ALL=C")
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &stdout, &stderr
+	if err := cmd.Run(); err != nil {
+		msg := strings.TrimSpace(stderr.String())
+		if msg == "" {
+			msg = err.Error()
+		}
+		return stdout.String(), fmt.Errorf("git %s: %s", args[0], msg)
+	}
+	return stdout.String(), nil
+}

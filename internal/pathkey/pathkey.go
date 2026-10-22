@@ -1,0 +1,96 @@
+// Package pathkey turns repo-relative paths into the keys the hub compares.
+//
+// Clients do the OS-specific normalization (separators, symlinks, 8.3 names,
+// Unicode form) before sending a path. This package re-validates what arrives
+// at the hub boundary and derives the case-folded key, so every client folds
+// the same way no matter what it runs on.
+package pathkey
+
+import (
+	"errors"
+	"fmt"
+	"strings"
+	"unicode"
+	"unicode/utf8"
+)
+
+// MaxLen is the longest path, in bytes, the hub accepts.
+const MaxLen = 1024
+
+// ErrInvalid is wrapped by every error Parse returns.
+var ErrInvalid = errors.New("invalid repo-relative path")
+
+// Ref is one file as people see it (Display) and as leases compare it (Key).
+// The zero Ref is invalid; only Parse makes valid ones.
+type Ref struct {
+	key     string
+	display string
+}
+
+// Key is the case-folded form used to compare paths. Windows and macOS clones
+// are case-insensitive, so src/Auth.ts and src/auth.ts must collide.
+func (r Ref) Key() string { return r.key }
+
+// Display is the path exactly as the client sent it.
+func (r Ref) Display() string { return r.display }
+
+// IsZero reports whether r was never produced by Parse.
+func (r Ref) IsZero() bool { return r.key == "" }
+
+func (r Ref) String() string { return r.display }
+
+// Parse validates a repo-relative, slash-separated path and returns its Ref.
+func Parse(p string) (Ref, error) {
+	if reason := problem(p); reason != "" {
+		return Ref{}, fmt.Errorf("%w %q: %s", ErrInvalid, truncate(p), reason)
+	}
+	return Ref{key: strings.ToLower(p), display: p}, nil
+}
+
+// MustParse is Parse for paths known to be valid, such as test fixtures.
+func MustParse(p string) Ref {
+	r, err := Parse(p)
+	if err != nil {
+		panic(err)
+	}
+	return r
+}
+
+func problem(p string) string {
+	switch {
+	case p == "":
+		return "empty"
+	case len(p) > MaxLen:
+		return fmt.Sprintf("longer than %d bytes", MaxLen)
+	case !utf8.ValidString(p):
+		return "not valid UTF-8"
+	case strings.ContainsRune(p, '\\'):
+		return "uses backslashes; send forward slashes"
+	case strings.HasPrefix(p, "/"), hasDriveLetter(p):
+		return "absolute; send a path relative to the repo root"
+	}
+	if strings.ContainsFunc(p, unicode.IsControl) {
+		return "contains control characters"
+	}
+	for seg := range strings.SplitSeq(p, "/") {
+		switch seg {
+		case "":
+			return "has an empty segment"
+		case ".", "..":
+			return "contains . or .. segments"
+		}
+	}
+	return ""
+}
+
+func hasDriveLetter(p string) bool {
+	return len(p) >= 2 && p[1] == ':' && ('a' <= p[0] && p[0] <= 'z' || 'A' <= p[0] && p[0] <= 'Z')
+}
+
+func truncate(p string) string {
+	const keep = 80
+	if len(p) <= keep {
+		return p
+	}
+	return p[:keep] + "…"
+}

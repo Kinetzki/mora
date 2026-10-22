@@ -1,0 +1,479 @@
+package adapters
+
+import (
+	"encoding/json"
+	"errors"
+	"os"
+	"path/filepath"
+	"reflect"
+	"slices"
+	"strings"
+	"testing"
+)
+
+func TestParse(t *testing.T) {
+	tests := []struct {
+		name    string
+		adapter Adapter
+		event   Event
+		payload string
+		want    Input
+	}{
+		{
+			name: "claude edit", adapter: Claude{}, event: PreEdit,
+			payload: `{"session_id":"abc-123","cwd":"/repo","hook_event_name":"PreToolUse","tool_name":"Edit","tool_use_id":"tu1","tool_input":{"file_path":"/repo/src/a.go","old_string":"x","new_string":"y"}}`,
+			want:    Input{Session: "abc-123", Cwd: "/repo", ToolUseID: "tu1", Paths: []string{"/repo/src/a.go"}},
+		},
+		{
+			name: "claude notebook", adapter: Claude{}, event: PostEdit,
+			payload: `{"session_id":"s","cwd":"/repo","tool_name":"NotebookEdit","tool_input":{"notebook_path":"nb.ipynb"}}`,
+			want:    Input{Session: "s", Cwd: "/repo", Paths: []string{"nb.ipynb"}},
+		},
+		{
+			name: "claude shell has no paths", adapter: Claude{}, event: PreShell,
+			payload: `{"session_id":"s","cwd":"/repo","tool_name":"Bash","tool_use_id":"tu9","tool_input":{"command":"gofmt -w ."}}`,
+			want:    Input{Session: "s", Cwd: "/repo", ToolUseID: "tu9"},
+		},
+		{
+			name: "claude session start ignores unknown fields", adapter: Claude{}, event: SessionStart,
+			payload: `{"session_id":"s","cwd":"/repo","source":"resume","model":"x","agent_type":"y"}`,
+			want:    Input{Session: "s", Cwd: "/repo"},
+		},
+		{
+			name: "codex apply_patch", adapter: Codex{}, event: PreEdit,
+			payload: `{"session_id":"thr_1","cwd":"/repo","tool_name":"apply_patch","tool_use_id":"c1","tool_input":{"command":"*** Begin Patch\n*** Update File: src/a.go\n*** Move to: src/b.go\n@@\n-x\n+y\n*** Add File: docs/new.md\n+hi\n*** Delete File: old.txt\n*** End Patch\n"}}`,
+			want:    Input{Session: "thr_1", Cwd: "/repo", ToolUseID: "c1", Paths: []string{"src/a.go", "src/b.go", "docs/new.md", "old.txt"}},
+		},
+		{
+			name: "codex patch as argv", adapter: Codex{}, event: PostEdit,
+			payload: `{"session_id":"thr_1","cwd":"/repo","tool_name":"apply_patch","tool_input":{"command":["apply_patch","*** Begin Patch\r\n*** Add File: x.go\r\n+package x\r\n*** End Patch"]}}`,
+			want:    Input{Session: "thr_1", Cwd: "/repo", Paths: []string{"x.go"}},
+		},
+		{
+			name: "cursor write", adapter: Cursor{}, event: PreEdit,
+			payload: `{"conversation_id":"conv-1","generation_id":"gen-1","hook_event_name":"preToolUse","workspace_roots":["/repo"],"tool_name":"Write","tool_input":{"target_file":"src/a.go"}}`,
+			want:    Input{Session: "conv-1", Cwd: "/repo", ToolUseID: "gen-1", Paths: []string{"src/a.go"}},
+		},
+		{
+			name: "cursor after file edit", adapter: Cursor{}, event: PostEdit,
+			payload: `{"conversation_id":"conv-1","workspace_roots":["/repo"],"file_path":"/repo/src/a.go","edits":[{"old_string":"a","new_string":"b"}]}`,
+			want:    Input{Session: "conv-1", Cwd: "/repo", Paths: []string{"/repo/src/a.go"}},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := tt.adapter.Parse(tt.event, []byte(tt.payload))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got.Session != tt.want.Session || got.Cwd != tt.want.Cwd || got.ToolUseID != tt.want.ToolUseID || !slices.Equal(got.Paths, tt.want.Paths) {
+				t.Fatalf("Parse = %+v, want %+v", got, tt.want)
+			}
+		})
+	}
+	for _, a := range All() {
+		if _, err := a.Parse(PreEdit, []byte("not json")); err == nil {
+			t.Errorf("%s accepted invalid JSON", a.Name())
+		}
+	}
+}
+
+func decodeOutput(t *testing.T, out []byte) map[string]any {
+	t.Helper()
+	var m map[string]any
+	if err := json.Unmarshal(out, &m); err != nil {
+		t.Fatalf("output %q is not JSON: %v", out, err)
+	}
+	return m
+}
+
+func TestRenderClaudeAndCodex(t *testing.T) {
+	for _, a := range []Adapter{Claude{}, Codex{}} {
+		t.Run(a.Name(), func(t *testing.T) {
+			out, code := a.Render(PreEdit, Output{Deny: true, Reason: "held by alice"})
+			spec := decodeOutput(t, out)["hookSpecificOutput"].(map[string]any)
+			if code != 0 || spec["hookEventName"] != "PreToolUse" || spec["permissionDecision"] != "deny" || spec["permissionDecisionReason"] != "held by alice" {
+				t.Fatalf("deny = %s (exit %d)", out, code)
+			}
+
+			out, _ = a.Render(PreEdit, Output{Context: "heads up"})
+			spec = decodeOutput(t, out)["hookSpecificOutput"].(map[string]any)
+			if _, decided := spec["permissionDecision"]; decided || spec["additionalContext"] != "heads up" {
+				t.Fatalf("allow with context = %s; an allowed edit must not set permissionDecision", out)
+			}
+
+			if out, code := a.Render(PreEdit, Output{}); len(out) != 0 || code != 0 {
+				t.Fatalf("plain allow = %q (exit %d), want no output", out, code)
+			}
+			for e, want := range map[Event]string{SessionStart: "SessionStart", Prompt: "UserPromptSubmit", PostEdit: "PostToolUse", PostShell: "PostToolUse"} {
+				out, _ := a.Render(e, Output{Context: "x"})
+				if got := decodeOutput(t, out)["hookSpecificOutput"].(map[string]any)["hookEventName"]; got != want {
+					t.Errorf("%s hookEventName = %v, want %s", e, got, want)
+				}
+			}
+			if out, _ := a.Render(Stop, Output{Context: "x"}); len(out) != 0 {
+				t.Errorf("stop printed %q", out)
+			}
+		})
+	}
+}
+
+func TestRenderCursor(t *testing.T) {
+	c := Cursor{}
+	if m := decodeOutput(t, first(c.Render(PreEdit, Output{Deny: true, Reason: "held"}))); m["permission"] != "deny" || m["agent_message"] != "held" || m["user_message"] != "held" {
+		t.Fatalf("deny = %v", m)
+	}
+	if m := decodeOutput(t, first(c.Render(PreEdit, Output{}))); m["permission"] != "allow" {
+		t.Fatalf("allow = %v", m)
+	}
+	if m := decodeOutput(t, first(c.Render(SessionStart, Output{Context: "brief"}))); m["additional_context"] != "brief" {
+		t.Fatalf("session start = %v", m)
+	}
+	if m := decodeOutput(t, first(c.Render(Prompt, Output{}))); m["continue"] != true {
+		t.Fatalf("prompt = %v", m)
+	}
+	for _, e := range []Event{PostEdit, PostShell, Stop, SessionEnd} {
+		decodeOutput(t, first(c.Render(e, Output{})))
+	}
+}
+
+func first(b []byte, _ int) []byte { return b }
+
+func TestParseEventAndGet(t *testing.T) {
+	if _, err := ParseEvent("pre-edit"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ParseEvent("explode"); err == nil {
+		t.Fatal("accepted an unknown event")
+	}
+	if a, err := Get("Claude"); err != nil || a.Name() != "claude" {
+		t.Fatalf("Get = %v, %v", a, err)
+	}
+	if _, err := Get("vim"); err == nil {
+		t.Fatal("accepted an unknown agent")
+	}
+}
+
+func testEnv(t *testing.T) Env {
+	return Env{RepoRoot: t.TempDir(), UserHome: t.TempDir(), HubURL: "http://192.168.1.20:7420/", Token: "tok123"}
+}
+
+func readJSON(t *testing.T, path string) map[string]any {
+	t.Helper()
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return decodeOutput(t, data)
+}
+
+func TestClaudeInstallKeepsForeignHooks(t *testing.T) {
+	env := testEnv(t)
+	settings := filepath.Join(env.RepoRoot, ".claude", "settings.local.json")
+	foreign := `{"permissions":{"allow":["Bash(go test:*)"]},"hooks":{"PreToolUse":[{"matcher":"Bash","hooks":[{"type":"command","command":"./lint.sh"}]}]}}`
+	if err := os.MkdirAll(filepath.Dir(settings), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(settings, []byte(foreign), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	var calls [][]string
+	env.RunClaude = func(args ...string) (string, error) { calls = append(calls, args); return "", nil }
+	env.ClaudeMCP = MCPLocal
+
+	changes, err := Claude{}.Install(env)
+	if err != nil {
+		t.Fatal(err)
+	}
+	env.ClaudeMCP = "" // a reinstall keeps the clone's mode and must not duplicate entries
+	if _, err := (Claude{}).Install(env); err != nil {
+		t.Fatal(err)
+	}
+
+	root := readJSON(t, settings)
+	if root["permissions"] == nil {
+		t.Fatal("install dropped the user's permissions")
+	}
+	pre := root["hooks"].(map[string]any)["PreToolUse"].([]any)
+	if len(pre) != 3 { // the user's lint hook + vibe's pre-edit + pre-shell
+		t.Fatalf("PreToolUse has %d groups, want 3: %v", len(pre), pre)
+	}
+	raw, _ := os.ReadFile(settings)
+	if !strings.Contains(string(raw), `"vibe hook claude pre-edit"`) || !strings.Contains(string(raw), "./lint.sh") {
+		t.Fatalf("settings = %s", raw)
+	}
+	if strings.Contains(string(raw), "tok123") {
+		t.Fatal("the token leaked into the repo's settings file")
+	}
+	if _, err := os.Stat(settings + ".vibe-bak"); err != nil {
+		t.Fatal("no backup of the original settings")
+	}
+	addCall := calls[len(calls)-1]
+	if !slices.Contains(addCall, "Authorization: Bearer tok123") || !slices.Contains(addCall, "http://192.168.1.20:7420/mcp") || !slices.Contains(addCall, "local") {
+		t.Fatalf("claude mcp add args = %v", addCall)
+	}
+	if len(changes) == 0 {
+		t.Fatal("install reported no changes")
+	}
+
+	if _, err := (Claude{}).Uninstall(env); err != nil {
+		t.Fatal(err)
+	}
+	raw, _ = os.ReadFile(settings)
+	if strings.Contains(string(raw), "vibe hook") || !strings.Contains(string(raw), "./lint.sh") {
+		t.Fatalf("after uninstall = %s", raw)
+	}
+}
+
+func TestClaudeInstallWithoutCLIPrintsCommand(t *testing.T) {
+	env := testEnv(t)
+	env.ClaudeMCP = MCPLocal
+	changes, err := Claude{}.Install(env)
+	if err != nil {
+		t.Fatal(err)
+	}
+	last := changes[len(changes)-1].Action
+	if !strings.Contains(last, "claude mcp add") || strings.Contains(last, "tok123") {
+		t.Fatalf("fallback = %q, want the command with the token redacted", last)
+	}
+}
+
+func TestClaudeInstallProjectMCP(t *testing.T) {
+	env := testEnv(t)
+	mcpPath := filepath.Join(env.RepoRoot, ".mcp.json")
+	settings := filepath.Join(env.RepoRoot, ".claude", "settings.local.json")
+	if err := os.WriteFile(mcpPath, []byte(`{"mcpServers":{"db":{"command":"db-server"}}}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	var calls [][]string
+	env.RunClaude = func(args ...string) (string, error) { calls = append(calls, args); return "", nil }
+
+	for range 2 { // a new clone gets project mode, and a reinstall keeps it
+		if _, err := (Claude{}).Install(env); err != nil {
+			t.Fatal(err)
+		}
+	}
+	servers := readJSON(t, mcpPath)["mcpServers"].(map[string]any)
+	if servers["db"] == nil || !isVibeMCP(servers["vibe"]) {
+		t.Fatalf(".mcp.json servers = %v, want the team's db server and vibe's", servers)
+	}
+	if raw, _ := os.ReadFile(mcpPath); strings.Contains(string(raw), "tok123") || strings.Contains(string(raw), "7420") {
+		t.Fatalf(".mcp.json holds the hub address or token, so it can't be committed: %s", raw)
+	}
+	if got := readJSON(t, settings)["enabledMcpjsonServers"]; !reflect.DeepEqual(got, []any{"vibe"}) {
+		t.Fatalf("enabledMcpjsonServers = %v, want vibe approved once", got)
+	}
+	for _, c := range calls {
+		if slices.Contains(c, "add") {
+			t.Fatalf("project mode ran claude %v", c)
+		}
+	}
+	if len(calls) == 0 || !slices.Contains(calls[0], "remove") {
+		t.Fatalf("calls = %v; an older local registration would shadow .mcp.json, so it must go", calls)
+	}
+
+	// Switching to local keeps the (possibly shared) .mcp.json but withdraws
+	// this developer's approval, and later reinstalls stay local.
+	env.ClaudeMCP = MCPLocal
+	if _, err := (Claude{}).Install(env); err != nil {
+		t.Fatal(err)
+	}
+	env.ClaudeMCP = ""
+	if ClaudeMCPMode(env) != MCPLocal {
+		t.Fatal("a clone switched to local mode reverted to project mode")
+	}
+	if !isVibeMCP(readJSON(t, mcpPath)["mcpServers"].(map[string]any)["vibe"]) {
+		t.Fatal("local mode removed the .mcp.json entry teammates may share")
+	}
+	if !slices.Contains(calls[len(calls)-1], "add") {
+		t.Fatalf("local mode didn't register the hub: %v", calls[len(calls)-1])
+	}
+
+	if _, err := (Claude{}).Uninstall(env); err != nil {
+		t.Fatal(err)
+	}
+	if servers := readJSON(t, mcpPath)["mcpServers"].(map[string]any); servers["vibe"] != nil || servers["db"] == nil {
+		t.Fatalf("after uninstall, .mcp.json servers = %v", servers)
+	}
+}
+
+func TestClaudeUninstallRemovesAnMCPFileItCreated(t *testing.T) {
+	env := testEnv(t)
+	if _, err := (Claude{}).Install(env); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := (Claude{}).Uninstall(env); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(env.RepoRoot, ".mcp.json")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf(".mcp.json left behind: %v", err)
+	}
+	if raw, _ := os.ReadFile(filepath.Join(env.RepoRoot, ".claude", "settings.local.json")); strings.Contains(string(raw), "enabledMcpjsonServers") {
+		t.Fatalf("approval left behind: %s", raw)
+	}
+}
+
+func TestClaudeRejectsAnUnknownMCPMode(t *testing.T) {
+	env := testEnv(t)
+	env.ClaudeMCP = "global"
+	if _, err := (Claude{}).Install(env); err == nil {
+		t.Fatal("accepted an unknown mode")
+	}
+}
+
+func TestCodexInstall(t *testing.T) {
+	env := testEnv(t)
+	config := filepath.Join(env.UserHome, ".codex", "config.toml")
+	if err := os.MkdirAll(filepath.Dir(config), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	original := "model = \"gpt-5\"\n\n[mcp_servers.other]\ncommand = \"x\"\n"
+	if err := os.WriteFile(config, []byte(original), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := (Codex{}).Install(env); err != nil {
+		t.Fatal(err)
+	}
+	env.Token = "tok456"
+	if _, err := (Codex{}).Install(env); err != nil {
+		t.Fatal(err)
+	}
+
+	text, _ := os.ReadFile(config)
+	if strings.Count(string(text), "[mcp_servers.vibe]") != 1 || !strings.Contains(string(text), `"Bearer tok456"`) || strings.Contains(string(text), "tok123") {
+		t.Fatalf("config.toml = %s", text)
+	}
+	if !strings.HasPrefix(string(text), original) {
+		t.Fatal("install changed the user's own settings")
+	}
+	hooks := readJSON(t, filepath.Join(env.RepoRoot, ".codex", "hooks.json"))["hooks"].(map[string]any)
+	if pre := hooks["PreToolUse"].([]any)[0].(map[string]any); pre["matcher"] != codexEditMatcher {
+		t.Fatalf("codex pre-edit matcher = %v", pre["matcher"])
+	}
+
+	if _, err := (Codex{}).Uninstall(env); err != nil {
+		t.Fatal(err)
+	}
+	text, _ = os.ReadFile(config)
+	if strings.Contains(string(text), "vibe") || !strings.Contains(string(text), "[mcp_servers.other]") {
+		t.Fatalf("after uninstall config.toml = %s", text)
+	}
+}
+
+func TestCodexRefusesAForeignVibeServer(t *testing.T) {
+	env := testEnv(t)
+	config := filepath.Join(env.UserHome, ".codex", "config.toml")
+	os.MkdirAll(filepath.Dir(config), 0o755)
+	os.WriteFile(config, []byte("[mcp_servers.vibe]\nurl = \"http://elsewhere\"\n"), 0o644)
+
+	if _, err := (Codex{}).Install(env); err == nil {
+		t.Fatal("overwrote a [mcp_servers.vibe] table vibe didn't write")
+	}
+}
+
+func TestCodexHomeOverride(t *testing.T) {
+	env := testEnv(t)
+	env.CodexHome = filepath.Join(t.TempDir(), "codex-home")
+	if _, err := (Codex{}).Install(env); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(env.CodexHome, "config.toml")); err != nil {
+		t.Fatal("CODEX_HOME was ignored")
+	}
+}
+
+func TestCursorInstall(t *testing.T) {
+	env := testEnv(t)
+	mcpPath := filepath.Join(env.UserHome, ".cursor", "mcp.json")
+	os.MkdirAll(filepath.Dir(mcpPath), 0o755)
+	os.WriteFile(mcpPath, []byte(`{"mcpServers":{"github":{"command":"gh-mcp"}}}`), 0o644)
+
+	if _, err := (Cursor{}).Install(env); err != nil {
+		t.Fatal(err)
+	}
+
+	servers := readJSON(t, mcpPath)["mcpServers"].(map[string]any)
+	vibe := servers["vibe"].(map[string]any)
+	if servers["github"] == nil || vibe["url"] != "http://192.168.1.20:7420/mcp" || vibe["headers"].(map[string]any)["Authorization"] != "Bearer tok123" {
+		t.Fatalf("mcp.json servers = %v", servers)
+	}
+	hooks := readJSON(t, filepath.Join(env.RepoRoot, ".cursor", "hooks.json"))
+	if hooks["version"] != float64(1) || len(hooks["hooks"].(map[string]any)) != len(cursorEvents) {
+		t.Fatalf("hooks.json = %v", hooks)
+	}
+
+	if _, err := (Cursor{}).Uninstall(env); err != nil {
+		t.Fatal(err)
+	}
+	servers = readJSON(t, mcpPath)["mcpServers"].(map[string]any)
+	if servers["vibe"] != nil || servers["github"] == nil {
+		t.Fatalf("after uninstall servers = %v", servers)
+	}
+	if _, err := os.Stat(filepath.Join(env.RepoRoot, ".cursor", "hooks.json")); err == nil {
+		raw, _ := os.ReadFile(filepath.Join(env.RepoRoot, ".cursor", "hooks.json"))
+		if strings.Contains(string(raw), "vibe hook") {
+			t.Fatalf("hooks.json still has vibe entries: %s", raw)
+		}
+	}
+}
+
+func TestInstallRefusesInvalidJSON(t *testing.T) {
+	env := testEnv(t)
+	settings := filepath.Join(env.RepoRoot, ".claude", "settings.local.json")
+	os.MkdirAll(filepath.Dir(settings), 0o755)
+	os.WriteFile(settings, []byte(`{"broken": `), 0o644)
+
+	if _, err := (Claude{}).Install(env); err == nil {
+		t.Fatal("overwrote a settings file it couldn't parse")
+	}
+	if raw, _ := os.ReadFile(settings); string(raw) != `{"broken": ` {
+		t.Fatal("the unparseable file was modified")
+	}
+}
+
+func TestGitHooks(t *testing.T) {
+	dir := t.TempDir()
+	original := "#!/bin/sh\necho mine\n"
+	if err := os.WriteFile(filepath.Join(dir, "pre-commit"), []byte(original), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := InstallGitHooks(dir); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := InstallGitHooks(dir); err != nil { // idempotent
+		t.Fatal(err)
+	}
+
+	for _, name := range GitHooks {
+		data, err := os.ReadFile(filepath.Join(dir, name))
+		if err != nil || !strings.Contains(string(data), "vibe git "+name) {
+			t.Fatalf("%s = %q, %v", name, data, err)
+		}
+	}
+	if aside, _ := os.ReadFile(filepath.Join(dir, "pre-commit.pre-vibe")); string(aside) != original {
+		t.Fatal("the user's pre-commit hook was not kept")
+	}
+	if push, _ := os.ReadFile(filepath.Join(dir, "pre-push")); !strings.Contains(string(push), "input=$(cat)") {
+		t.Fatal("pre-push must forward stdin to both hooks")
+	}
+
+	if _, err := UninstallGitHooks(dir); err != nil {
+		t.Fatal(err)
+	}
+	if data, _ := os.ReadFile(filepath.Join(dir, "pre-commit")); string(data) != original {
+		t.Fatalf("pre-commit after uninstall = %q, want the original back", data)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "post-commit")); err == nil {
+		t.Fatal("post-commit still installed")
+	}
+}
+
+func TestHookCommandsNeverChange(t *testing.T) {
+	// Codex re-asks for trust when a hook's command changes, so these strings
+	// are a compatibility contract.
+	if got := hookCommand("codex", PreEdit); got != "vibe hook codex pre-edit" {
+		t.Fatalf("hook command = %q", got)
+	}
+}

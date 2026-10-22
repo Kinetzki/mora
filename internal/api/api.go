@@ -1,0 +1,295 @@
+// Package api is the JSON contract between the hub and its clients (the vibe
+// CLI, its agent hooks and git hooks). Changing a field is a protocol change:
+// bump Version and keep old clients working or reject them clearly.
+package api
+
+import "time"
+
+// Version is the protocol version. Clients send it in VersionHeader and the
+// hub rejects a mismatch with 426 and ErrorCodeUpgrade.
+const Version = "1"
+
+const (
+	VersionHeader = "Vibe-Protocol"
+	MaxBodyBytes  = 1 << 20
+	// AgentHeader names the running agent (one Claude Code window, say) that
+	// a hook or vibe mcp call comes from, as "<program>:<pid>:<start time>".
+	// One developer's agents then can't edit the same file at once. Calls
+	// for the developer (people, git hooks) leave it out.
+	AgentHeader = "Vibe-Agent"
+	// BranchHeader is the branch the clone is on, path-escaped. vibe mcp
+	// sends it, because MCP tool calls carry no branch of their own.
+	BranchHeader = "Vibe-Branch"
+)
+
+// Error codes in ErrorBody. Each maps to one CLI exit code.
+const (
+	ErrorCodeBadRequest   = "bad_request"
+	ErrorCodeUnauthorized = "not_joined"
+	ErrorCodeForbidden    = "forbidden"
+	ErrorCodeNotFound     = "not_found"
+	ErrorCodeConflict     = "conflict"
+	ErrorCodeLimit        = "limit"
+	ErrorCodeUpgrade      = "upgrade_required"
+	ErrorCodeInternal     = "internal"
+)
+
+// ErrorBody is the body of every non-2xx response.
+type ErrorBody struct {
+	Error ErrorDetail `json:"error"`
+}
+
+type ErrorDetail struct {
+	Code    string `json:"code"`
+	Message string `json:"message"`
+}
+
+// JoinRequest exchanges an invite code for a guest token.
+type JoinRequest struct {
+	Invite          string `json:"invite"`
+	Name            string `json:"name"`
+	RepoFingerprint string `json:"repoFingerprint"`
+	RepoRoot        string `json:"repoRoot"` // the guest's clone, so the hub can relativize absolute paths agents send
+	ClientVersion   string `json:"clientVersion"`
+}
+
+type JoinResponse struct {
+	GuestID           string `json:"guestId"`
+	Name              string `json:"name"`
+	Token             string `json:"token"`
+	SessionID         string `json:"sessionId"`
+	HostName          string `json:"hostName"`
+	CrossBranch       string `json:"crossBranch"`
+	IntegrationBranch string `json:"integrationBranch"`
+}
+
+// Holder is someone else's lease as a client sees it: a teammate's, or (Self)
+// one of the caller's other running agents'.
+type Holder struct {
+	Name     string `json:"name"`
+	Agent    string `json:"agent,omitempty"` // which of their agents, such as "claude 2"
+	Self     bool   `json:"self,omitempty"`
+	Branch   string `json:"branch"`
+	Intent   string `json:"intent"`
+	Parked   bool   `json:"parked,omitempty"`
+	HeldSecs int64  `json:"heldSecs"`
+	LeftSecs int64  `json:"leftSecs"`
+}
+
+// Record is a change record: who last changed a file and where the change lives.
+type Record struct {
+	ID       uint64    `json:"id"`
+	Path     string    `json:"path"`
+	Name     string    `json:"name"`
+	Branch   string    `json:"branch"`
+	Summary  string    `json:"summary,omitempty"`
+	Diffstat string    `json:"diffstat,omitempty"`
+	Commit   string    `json:"commit,omitempty"`
+	Blob     string    `json:"blob,omitempty"`
+	Pushed   bool      `json:"pushed,omitempty"`
+	Settled  bool      `json:"settled,omitempty"`
+	At       time.Time `json:"at"`
+}
+
+// PathResult is one path of a claim, check or edit report.
+type PathResult struct {
+	Path     string   `json:"path"`
+	Outcome  string   `json:"outcome"` // granted, renewed, co-leased, denied, skipped, conflict
+	LeaseID  uint64   `json:"leaseId,omitempty"`
+	Holders  []Holder `json:"holders,omitempty"`
+	Records  []Record `json:"records,omitempty"`
+	Warnings []string `json:"warnings,omitempty"`
+}
+
+// Event is one feed entry.
+type Event struct {
+	Seq     uint64    `json:"seq"`
+	Type    string    `json:"type"`
+	Actor   string    `json:"actor,omitempty"`
+	Paths   []string  `json:"paths,omitempty"`
+	Message string    `json:"message"`
+	At      time.Time `json:"at"`
+}
+
+// Notices are feed events for the caller's channel, attached to most responses.
+type Notices struct {
+	Events []Event `json:"events,omitempty"`
+	More   int     `json:"more,omitempty"`
+	Gap    bool    `json:"gap,omitempty"`
+}
+
+// ClaimRequest serves vibe agent claim (Source "cli") and vibe agent check (DryRun).
+type ClaimRequest struct {
+	Paths    []string `json:"paths"`
+	Intent   string   `json:"intent,omitempty"`
+	Branch   string   `json:"branch,omitempty"`
+	HoldSecs int64    `json:"holdSecs,omitempty"`
+	DryRun   bool     `json:"dryRun,omitempty"`
+}
+
+type ClaimResponse struct {
+	Granted bool         `json:"granted"`
+	Paths   []PathResult `json:"paths"`
+	Notices Notices      `json:"notices"`
+}
+
+type ReleaseRequest struct {
+	Paths   []string `json:"paths,omitempty"`
+	All     bool     `json:"all,omitempty"`
+	Summary string   `json:"summary,omitempty"`
+	Force   bool     `json:"force,omitempty"`
+}
+
+type ReleaseResponse struct {
+	Released    []string `json:"released"`
+	Recorded    []string `json:"recorded"`
+	Uncommitted []string `json:"uncommitted,omitempty"` // released with uncommitted edits: teammates can't get them
+	Unpushed    []string `json:"unpushed,omitempty"`    // committed but not seen pushed
+	Notices     Notices  `json:"notices"`
+}
+
+type PlanRequest struct {
+	Paths   []string `json:"paths"`
+	Summary string   `json:"summary"`
+}
+
+type PlanOverlap struct {
+	Path     string   `json:"path"`
+	Holders  []Holder `json:"holders,omitempty"`
+	Planners []string `json:"planners,omitempty"`
+}
+
+type PlanResponse struct {
+	Overlaps []PlanOverlap `json:"overlaps"`
+	Notices  Notices       `json:"notices"`
+}
+
+// Lease is one row of the board.
+type Lease struct {
+	Path     string `json:"path"`
+	Name     string `json:"name"`
+	Instance string `json:"instance,omitempty"` // which of the holder's running agents, such as "claude 2"
+	Agent    string `json:"agent,omitempty"`
+	Branch   string `json:"branch"`
+	Intent   string `json:"intent"`
+	Auto     bool   `json:"auto,omitempty"`
+	Source   string `json:"source"` // agent or cli
+	Edited   bool   `json:"edited,omitempty"`
+	Parked   bool   `json:"parked,omitempty"`
+	HeldSecs int64  `json:"heldSecs"`
+	LeftSecs int64  `json:"leftSecs"`
+	Waiting  int    `json:"waiting,omitempty"`
+}
+
+type Plan struct {
+	Name     string   `json:"name"`
+	Paths    []string `json:"paths"`
+	Summary  string   `json:"summary"`
+	LeftSecs int64    `json:"leftSecs"`
+}
+
+type Guest struct {
+	Name      string `json:"name"`
+	Host      bool   `json:"host,omitempty"`
+	Hooks     bool   `json:"hooks"` // false: no agent hook has called in, so edits are unprotected
+	LastSeenS int64  `json:"lastSeenSecs"`
+}
+
+type StatusResponse struct {
+	SessionID         string   `json:"sessionId"`
+	HostName          string   `json:"hostName"`
+	You               string   `json:"you"`
+	CrossBranch       string   `json:"crossBranch"`
+	IntegrationBranch string   `json:"integrationBranch"`
+	Guests            []Guest  `json:"guests"`
+	Leases            []Lease  `json:"leases"`
+	Plans             []Plan   `json:"plans"`
+	Records           []Record `json:"records"`
+	Notices           Notices  `json:"notices"`
+}
+
+type LogResponse struct {
+	Records []Record `json:"records"`
+}
+
+type FeedResponse struct {
+	Events []Event `json:"events"`
+	Gap    bool    `json:"gap,omitempty"`
+	Last   uint64  `json:"last"`
+}
+
+// HookRequest is what vibe hook sends for every agent hook event. Paths are
+// already repo-relative and slash-separated.
+type HookRequest struct {
+	Session  string            `json:"session"`
+	Agent    string            `json:"agent"`
+	Branch   string            `json:"branch,omitempty"`
+	Paths    []string          `json:"paths,omitempty"`
+	Dirty    []string          `json:"dirty,omitempty"`    // stop, session-start: files modified vs HEAD
+	Diffstat map[string]string `json:"diffstat,omitempty"` // by path
+	Complete bool              `json:"complete,omitempty"` // Dirty was not truncated
+}
+
+// HookResponse tells the hook what to say to the agent. Context is plain text
+// for the agent; Deny blocks the edit with Reason.
+type HookResponse struct {
+	Deny    bool         `json:"deny,omitempty"`
+	Reason  string       `json:"reason,omitempty"`
+	Context string       `json:"context,omitempty"`
+	Paths   []PathResult `json:"paths,omitempty"`
+}
+
+// CommitRequest comes from the post-commit git hook.
+type CommitRequest struct {
+	Sha    string       `json:"sha"`
+	Branch string       `json:"branch"`
+	Files  []CommitFile `json:"files"`
+}
+
+type CommitFile struct {
+	Path string `json:"path"`
+	Blob string `json:"blob,omitempty"`
+}
+
+type CommitResponse struct {
+	Released []string `json:"released"`
+}
+
+// PushRequest comes from the pre-push git hook.
+type PushRequest struct {
+	Shas  []string `json:"shas"`
+	Paths []string `json:"paths"`
+}
+
+// CheckFilesResponse answers pre-commit and pre-push: files that someone
+// else holds, as warnings.
+type CheckFilesResponse struct {
+	Warnings []string `json:"warnings"`
+}
+
+type CheckFilesRequest struct {
+	Paths []string `json:"paths"`
+}
+
+type SettleRequest struct {
+	Records []uint64 `json:"records"`
+}
+
+type InviteRequest struct {
+	ExpiresSecs int64  `json:"expiresSecs,omitempty"`
+	Uses        int    `json:"uses,omitempty"`
+	Revoke      string `json:"revoke,omitempty"`
+}
+
+type InviteResponse struct {
+	Code      string    `json:"code,omitempty"`
+	URL       string    `json:"url,omitempty"`
+	ExpiresAt time.Time `json:"expiresAt,omitempty"`
+}
+
+type KickRequest struct {
+	Name string `json:"name"`
+}
+
+// Empty is the body of responses that carry nothing.
+type Empty struct{}

@@ -1,0 +1,141 @@
+package state
+
+import (
+	"fmt"
+	"maps"
+	"slices"
+	"strings"
+	"time"
+
+	"vibe-team/internal/textsafe"
+)
+
+// AddGuest registers a developer who joined with a valid invite. The hub
+// mints ids; display names are unique ignoring case.
+func (s *State) AddGuest(now time.Time, id GuestID, name string, admin bool) (Guest, error) {
+	s.advance(now)
+	if id == "" {
+		return Guest{}, fmt.Errorf("%w: empty guest id", ErrInvalidRequest)
+	}
+	if g, ok := s.guests[id]; ok {
+		return *g, nil
+	}
+	name = textsafe.Clean(name, s.cfg.MaxNameLen)
+	if name == "" {
+		return Guest{}, ErrBadName
+	}
+	for _, g := range s.guests {
+		if strings.EqualFold(g.Name, name) {
+			return Guest{}, ErrNameTaken
+		}
+	}
+	if len(s.guests) >= s.cfg.MaxGuests {
+		return Guest{}, ErrGuestLimit
+	}
+	g := &Guest{ID: id, Name: name, Admin: admin, JoinedAt: now}
+	s.guests[id] = g
+	s.emit(now, Event{Type: EventGuestJoined, Actor: id, Message: name + " joined"})
+	return *g, nil
+}
+
+// RemoveGuest handles leave and kick: every lease the guest holds ends, with
+// a change record for files that had uncommitted changes, and their sessions,
+// plan, waits and notice cursors are dropped.
+func (s *State) RemoveGuest(now time.Time, id GuestID, reason string) error {
+	s.advance(now)
+	g, err := s.guest(id)
+	if err != nil {
+		return err
+	}
+	reason = s.clean(reason)
+	for _, l := range s.leasesOf(id) {
+		if l.Edited {
+			s.recordRelease(now, l, "")
+		}
+		s.free(now, l, "", EventLockReleased, fmt.Sprintf("%s released %s (%s)", g.Name, l.Path, reason))
+	}
+	maps.DeleteFunc(s.sessions, func(k sessionKey, _ *Session) bool { return k.guest == id })
+	maps.DeleteFunc(s.instances, func(k instanceKey, _ string) bool { return k.guest == id })
+	maps.DeleteFunc(s.cursors, func(k cursorKey, _ uint64) bool { return k.guest == id })
+	delete(s.plans, id)
+	for key, ws := range s.waiters {
+		maps.DeleteFunc(ws, func(w waiter, _ time.Time) bool { return w.guest == id })
+		if len(ws) == 0 {
+			delete(s.waiters, key)
+		}
+	}
+	delete(s.guests, id)
+	s.emit(now, Event{Type: EventGuestLeft, Message: fmt.Sprintf("%s left (%s)", g.Name, reason)})
+	return nil
+}
+
+// Guest returns a copy of one guest.
+func (s *State) Guest(id GuestID) (Guest, error) {
+	g, err := s.guest(id)
+	if err != nil {
+		return Guest{}, err
+	}
+	return *g, nil
+}
+
+// Guests returns every guest ordered by name.
+func (s *State) Guests() []Guest {
+	out := make([]Guest, 0, len(s.guests))
+	for _, g := range s.guests {
+		out = append(out, *g)
+	}
+	slices.SortFunc(out, func(a, b Guest) int { return strings.Compare(strings.ToLower(a.Name), strings.ToLower(b.Name)) })
+	return out
+}
+
+// StartSession registers or revives an agent session, of the running agent
+// inst when known, and records the branch it reported. Hooks also register
+// sessions lazily, because Cursor doesn't wait for its sessionStart hook.
+func (s *State) StartSession(now time.Time, guest GuestID, id SessionID, inst InstanceID, agent, branch string) error {
+	s.advance(now)
+	g, err := s.guest(guest)
+	if err != nil {
+		return err
+	}
+	if !validSessionID(id) {
+		return ErrBadSessionID
+	}
+	if !validInstanceID(inst) {
+		return fmt.Errorf("%w: bad agent instance id", ErrInvalidRequest)
+	}
+	s.useBranch(g, branch)
+	s.ensureSession(g, id, inst, s.clean(agent))
+	return nil
+}
+
+// EndSession starts the grace period after which the session's leases are
+// let go: freed if untouched, parked if edited. Activity from the same
+// session during the grace period revives it, which covers resume.
+func (s *State) EndSession(now time.Time, guest GuestID, id SessionID) error {
+	s.advance(now)
+	if _, err := s.guest(guest); err != nil {
+		return err
+	}
+	if sess, ok := s.sessions[sessionKey{guest, id}]; ok && sess.live() {
+		sess.EndedAt = now
+	}
+	return nil
+}
+
+func (s *State) ensureSession(g *Guest, id SessionID, inst InstanceID, agent string) *Session {
+	k := sessionKey{g.ID, id}
+	sess, ok := s.sessions[k]
+	if !ok {
+		sess = &Session{Guest: g.ID, ID: id}
+		s.sessions[k] = sess
+	}
+	sess.EndedAt = time.Time{}
+	if agent != "" {
+		sess.Agent = agent
+	}
+	if inst != "" {
+		sess.Instance = inst
+		s.ensureInstance(g.ID, inst)
+	}
+	return sess
+}

@@ -1,0 +1,141 @@
+// Package adapters connects vibe to each coding agent: it parses the JSON an
+// agent's hook sends, renders vibe's verdict in the shape that agent expects,
+// and installs or removes the agent's MCP and hook configuration.
+//
+// Field names marked "verify" in the agent files come from documentation that
+// doesn't pin them down; Phase 0 of docs/flow.md captures real payloads.
+package adapters
+
+import (
+	"encoding/json"
+	"fmt"
+	"slices"
+	"strings"
+)
+
+// Event is a vibe hook event. Each agent's hook config maps its own events
+// and tool matchers onto these.
+type Event string
+
+const (
+	SessionStart Event = "session-start"
+	Prompt       Event = "prompt"
+	PreEdit      Event = "pre-edit"
+	PostEdit     Event = "post-edit"
+	PreShell     Event = "pre-shell"
+	PostShell    Event = "post-shell"
+	Stop         Event = "stop"
+	SessionEnd   Event = "session-end"
+)
+
+// Events lists every event in the order hook configs declare them.
+var Events = []Event{SessionStart, Prompt, PreEdit, PostEdit, PreShell, PostShell, Stop, SessionEnd}
+
+// ParseEvent validates an event name from the command line.
+func ParseEvent(s string) (Event, error) {
+	if e := Event(s); slices.Contains(Events, e) {
+		return e, nil
+	}
+	return "", fmt.Errorf("unknown hook event %q", s)
+}
+
+// Input is what vibe needs from a hook payload.
+type Input struct {
+	Session   string   // agent conversation id
+	Cwd       string   // where the agent runs; relative paths resolve against it
+	ToolUseID string   // pairs a shell command's before and after hooks
+	Paths     []string // files the tool call touches, as the agent wrote them
+}
+
+// Output is vibe's verdict for the agent.
+type Output struct {
+	Deny    bool
+	Reason  string // why the edit is blocked, for the agent and the user
+	Context string // extra text the agent should read
+}
+
+// Adapter is one coding agent.
+type Adapter interface {
+	Name() string
+	Parse(e Event, payload []byte) (Input, error)
+	// Render returns what the hook prints on stdout and its exit code. vibe
+	// hooks only ever exit 0 or 2, because agents treat other codes as "allow".
+	Render(e Event, out Output) (stdout []byte, exitCode int)
+	Install(env Env) ([]Change, error)
+	Uninstall(env Env) ([]Change, error)
+}
+
+// Env is where an install writes.
+type Env struct {
+	RepoRoot  string
+	UserHome  string // the user's home directory, for user-level agent config
+	CodexHome string // $CODEX_HOME, else UserHome/.codex
+	HubURL    string
+	Token     string
+	// ClaudeMCP is how Claude Code reaches the hub: MCPProject or MCPLocal.
+	// "" keeps what the clone already uses; a new clone gets MCPProject.
+	ClaudeMCP string
+	// RunClaude runs the claude CLI with args in the repo root; nil means
+	// "not installed". Tests replace it.
+	RunClaude func(args ...string) (string, error)
+}
+
+// Change is one thing an install did, for the user to see.
+type Change struct {
+	Path   string
+	Action string
+}
+
+func (c Change) String() string { return c.Action + ": " + c.Path }
+
+// All returns every supported agent.
+func All() []Adapter { return []Adapter{Claude{}, Codex{}, Cursor{}} }
+
+// Get returns the adapter for an agent name.
+func Get(name string) (Adapter, error) {
+	for _, a := range All() {
+		if a.Name() == strings.ToLower(name) {
+			return a, nil
+		}
+	}
+	return nil, fmt.Errorf("unknown agent %q; use claude, codex or cursor", name)
+}
+
+// hookCommand is the command an agent runs for an event. It must never
+// change between versions: Codex re-asks for trust when a hook's command does.
+func hookCommand(agent string, e Event) string { return "vibe hook " + agent + " " + string(e) }
+
+// commandPrefix identifies hook entries vibe manages, for clean reinstalls.
+func commandPrefix(agent string) string { return "vibe hook " + agent + " " }
+
+// pathKeys are the tool_input fields that may name the file a tool touches.
+var pathKeys = []string{"file_path", "notebook_path", "path", "target_file", "filePath", "targetFile", "target_notebook"}
+
+func pathsFromToolInput(input map[string]any) []string {
+	var out []string
+	for _, k := range pathKeys {
+		if p, ok := input[k].(string); ok && p != "" && !slices.Contains(out, p) {
+			out = append(out, p)
+		}
+	}
+	if edits, ok := input["edits"].([]any); ok { // multi-file edit tools
+		for _, e := range edits {
+			if m, ok := e.(map[string]any); ok {
+				for _, p := range pathsFromToolInput(m) {
+					if !slices.Contains(out, p) {
+						out = append(out, p)
+					}
+				}
+			}
+		}
+	}
+	return out
+}
+
+func mustJSON(v any) []byte {
+	b, err := json.Marshal(v)
+	if err != nil {
+		panic(err) // only static map/struct values reach here
+	}
+	return b
+}

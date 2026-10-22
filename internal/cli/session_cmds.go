@@ -1,0 +1,456 @@
+package cli
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net"
+	"net/http"
+	"os/user"
+	"runtime"
+	"strconv"
+	"time"
+
+	"vibe-team/internal/api"
+	"vibe-team/internal/client"
+	"vibe-team/internal/gitx"
+	"vibe-team/internal/hub"
+	"vibe-team/internal/lanaddr"
+	"vibe-team/internal/state"
+)
+
+const defaultPort = 7420
+
+// vibe identifies a project by its first commit, so a repository needs one
+// before it can host or join a session.
+var (
+	errNoCommitsHost = errors.New("this repository has no commits yet. vibe identifies a project by its first commit, " +
+		"and teammates clone from it. Make one and push it (git commit --allow-empty -m \"Initial commit\", then git push), then run this again")
+	errNoCommitsJoin = errors.New("this clone has no commits, so it can't be the host's repository. " +
+		"Clone the host's repository (git clone <url>), then join from inside that clone")
+)
+
+func runHost(ctx context.Context, env *Env, args []string) error {
+	fs := newFlags(env, "host", "[flags]")
+	name := fs.String("name", "", "your display name (default: git user.name)")
+	listen := fs.String("listen", "", "address teammates connect to (default: your LAN address; 127.0.0.1 for this machine only)")
+	port := fs.Int("port", defaultPort, "port to listen on (0 picks a free one)")
+	crossBranch := fs.String("cross-branch", "deny", "files held on another branch: deny, or warn and allow")
+	integration := fs.String("integration", "", "branch work merges into (default: the remote's default branch)")
+	inviteTTL := fs.Duration("invite-ttl", hub.DefaultInviteTTL, "how long the invite link works")
+	inviteUses := fs.Int("invite-uses", 0, "how many people may join with the link (0: any number)")
+	idleTTL := fs.Duration("idle-ttl", state.DefaultConfig().ActiveTTL, "idle time before an agent's lease ends")
+	parkedTTL := fs.Duration("parked-ttl", state.DefaultConfig().ParkedTTL, "how long uncommitted work with no active agent stays held")
+	agents := fs.String("agents", "auto", "agents to wire on this machine: auto, none, or a list like claude,codex")
+	claudeMCP := claudeMCPFlag(fs)
+	if _, err := parseFlags(fs, args); err != nil {
+		return err
+	}
+	if err := checkClaudeMCP(*claudeMCP); err != nil {
+		return err
+	}
+	cfg := state.DefaultConfig()
+	switch *crossBranch {
+	case "deny":
+	case "warn":
+		cfg.CrossBranch = state.CrossBranchWarn
+	default:
+		return usagef("--cross-branch must be deny or warn")
+	}
+	cfg.ActiveTTL, cfg.ParkedTTL = *idleTTL, *parkedTTL
+
+	repo, _, err := openRepo(env)
+	if err != nil {
+		return err
+	}
+	if !repo.HasCommits() {
+		return errNoCommitsHost
+	}
+	fingerprint, err := repo.Fingerprint()
+	if err != nil {
+		return err
+	}
+	if err := refuseIfJoined(ctx, env, repo); err != nil {
+		return err
+	}
+	if *name == "" {
+		*name = defaultName(repo)
+	}
+	if *integration == "" {
+		*integration = repo.IntegrationBranch()
+	}
+	ip, err := listenIP(*listen)
+	if err != nil {
+		return err
+	}
+
+	lnLAN, err := net.Listen("tcp", net.JoinHostPort(ip.String(), strconv.Itoa(*port)))
+	if err != nil {
+		return fmt.Errorf("can't listen on %s:%d (%v); pick another --port", ip, *port, err)
+	}
+	actualPort := lnLAN.Addr().(*net.TCPAddr).Port
+	listeners := []net.Listener{lnLAN}
+	if !ip.IsLoopback() {
+		lnLocal, err := net.Listen("tcp", net.JoinHostPort("127.0.0.1", strconv.Itoa(actualPort)))
+		if err != nil {
+			lnLAN.Close()
+			return fmt.Errorf("can't listen on 127.0.0.1:%d: %v", actualPort, err)
+		}
+		listeners = append(listeners, lnLocal)
+	}
+
+	publicURL := fmt.Sprintf("http://%s:%d", ip, actualPort)
+	h := hub.New(hub.Config{State: cfg, RepoFingerprint: fingerprint, IntegrationBranch: *integration, PublicURL: publicURL})
+	token, err := h.AddHost(*name, repo.Root)
+	if err != nil {
+		closeAll(listeners)
+		return err
+	}
+	srv := &http.Server{Handler: h.Handler(), ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 15 * time.Second, WriteTimeout: 30 * time.Second, IdleTimeout: time.Minute}
+	for _, ln := range listeners {
+		go srv.Serve(ln) // returns http.ErrServerClosed on shutdown
+	}
+
+	sess := client.ForRoot(env.Home, repo.Root)
+	sess.HubURL = fmt.Sprintf("http://127.0.0.1:%d", actualPort)
+	sess.Token, sess.Name, sess.Host, sess.HostName = token, *name, true, *name
+	sess.SessionID, sess.Fingerprint, sess.JoinedAt = h.SessionID(), fingerprint, env.Now()
+	sess.CrossBranch, sess.IntegrationBranch = cfg.CrossBranch.String(), *integration
+	if err := sess.Save(); err != nil {
+		srv.Close()
+		return err
+	}
+
+	code, expires := h.NewInvite(*inviteTTL, *inviteUses)
+	printf(env, "vibe-team session %s is running.\n", h.SessionID())
+	printf(env, "  Host:          %s (%s)\n", *name, repo.Root)
+	printf(env, "  Listening on:  %s", publicURL)
+	if !ip.IsLoopback() {
+		printf(env, " (LAN) and http://127.0.0.1:%d (this machine)", actualPort)
+	}
+	printf(env, "\n  Cross-branch:  %s    Integration branch: %s\n\n", cfg.CrossBranch, *integration)
+	printf(env, "Share this invite link with teammates (works until %s):\n  %s\n", expires.Local().Format("Jan 2 15:04"), h.InviteURL(code))
+	printf(env, "Each teammate runs this inside their clone of the repo:\n  vibe join %s\n\n", h.InviteURL(code))
+	printf(env, "This is plain HTTP: use it only on a network you trust, or over a VPN.\n")
+	if runtime.GOOS == "windows" && !ip.IsLoopback() {
+		printf(env, "If teammates can't connect, allow vibe through Windows Defender Firewall for Private networks.\n")
+	}
+	installIntegrations(env, sess, repo, *agents, *claudeMCP, true)
+	printf(env, "\nPress Ctrl+C to end the session. Activity:\n")
+
+	sweepCtx, stopSweep := context.WithCancel(ctx)
+	defer stopSweep()
+	go h.Sweep(sweepCtx, 5*time.Second)
+
+	_, seen := h.ConsoleFeed(0) // the banner already covers what happened so far
+	printNew := func() {
+		var events []api.Event
+		events, seen = h.ConsoleFeed(seen)
+		for _, e := range events {
+			printf(env, "%s  %s\n", e.At.Local().Format("15:04"), e.Message)
+		}
+	}
+	tick := time.NewTicker(time.Second)
+	defer tick.Stop()
+wait:
+	for {
+		select {
+		case <-ctx.Done():
+			break wait
+		case <-h.Done():
+			break wait
+		case <-tick.C:
+			printNew()
+		}
+	}
+	h.End()
+	printNew()
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	_ = srv.Shutdown(shutdownCtx) // in-flight requests get 410; nothing else to do on error
+	if err := sess.Remove(); err != nil {
+		warnf(env, "couldn't remove the session file %s: %v\n", sess.Path(), err)
+	}
+	printf(env, "Session ended. Teammates' agents now edit without coordination until a new session starts.\n")
+	return nil
+}
+
+func listenIP(listen string) (net.IP, error) {
+	if listen != "" {
+		ip := net.ParseIP(listen)
+		if ip == nil || ip.To4() == nil {
+			return nil, usagef("--listen must be an IPv4 address such as 192.168.1.20 or 127.0.0.1")
+		}
+		if ip.IsUnspecified() {
+			return nil, usagef("--listen 0.0.0.0 would expose the hub on every network; give the one address teammates use")
+		}
+		return ip.To4(), nil
+	}
+	cands, err := lanaddr.Candidates()
+	if err != nil {
+		return nil, err
+	}
+	best, err := lanaddr.Pick(cands)
+	if err != nil {
+		return nil, err
+	}
+	return best.IP, nil
+}
+
+func closeAll(ls []net.Listener) {
+	for _, l := range ls {
+		l.Close()
+	}
+}
+
+func defaultName(repo *gitx.Repo) string {
+	if n := repo.UserName(); n != "" {
+		return n
+	}
+	if u, err := user.Current(); err == nil && u.Username != "" {
+		return u.Username
+	}
+	return "host"
+}
+
+// refuseIfJoined stops a second host or join in a clone whose session is
+// still alive; a dead one is simply replaced.
+func refuseIfJoined(ctx context.Context, env *Env, repo *gitx.Repo) error {
+	sess, err := client.Find(env.Home, repo.Root)
+	if err != nil || sess.Ended {
+		return nil
+	}
+	var st api.StatusResponse
+	if err := sess.Client(2*time.Second).Do(ctx, http.MethodGet, "/v1/status", nil, &st); err != nil {
+		return nil
+	}
+	if sess.Host {
+		return fmt.Errorf("this clone is already hosting session %s; end it first with vibe end", st.SessionID)
+	}
+	return fmt.Errorf("this clone already joined session %s hosted by %s; run vibe leave first", st.SessionID, st.HostName)
+}
+
+func runJoin(ctx context.Context, env *Env, args []string) error {
+	fs := newFlags(env, "join", "<invite-link> [flags]")
+	name := fs.String("name", "", "your display name (default: git user.name)")
+	agents := fs.String("agents", "auto", "agents to wire: auto, none, or a list like claude,codex")
+	noRehydrate := fs.Bool("no-rehydrate", false, "don't claim the files you already have modified")
+	claudeMCP := claudeMCPFlag(fs)
+	pos, err := parseFlags(fs, args)
+	if err != nil {
+		return err
+	}
+	if err := checkClaudeMCP(*claudeMCP); err != nil {
+		return err
+	}
+	if len(pos) != 1 {
+		return usagef("usage: vibe join <invite-link>")
+	}
+	base, code, err := client.ParseInvite(pos[0])
+	if err != nil {
+		return usagef("%v", err)
+	}
+	repo, _, err := openRepo(env)
+	if err != nil {
+		return err
+	}
+	if !repo.HasCommits() {
+		return errNoCommitsJoin
+	}
+	fingerprint, err := repo.Fingerprint()
+	if err != nil {
+		return err
+	}
+	if err := refuseIfJoined(ctx, env, repo); err != nil {
+		return err
+	}
+	if *name == "" {
+		*name = defaultName(repo)
+	}
+	var offline []string
+	if old, err := client.Find(env.Home, repo.Root); err == nil {
+		offline = old.Offline
+	}
+
+	var resp api.JoinResponse
+	req := api.JoinRequest{Invite: code, Name: *name, RepoFingerprint: fingerprint, RepoRoot: repo.Root, ClientVersion: Version}
+	if err := client.New(base, "", requestTimeout).Do(ctx, http.MethodPost, "/v1/join", req, &resp); err != nil {
+		var apiErr *client.Error
+		if errors.As(err, &apiErr) && apiErr.Code == api.ErrorCodeConflict {
+			return fmt.Errorf("%s (try --name if the name is taken)", apiErr.Message)
+		}
+		return err
+	}
+	sess := client.ForRoot(env.Home, repo.Root)
+	sess.HubURL, sess.Token, sess.Name, sess.SessionID = base, resp.Token, resp.Name, resp.SessionID
+	sess.RepoRoot, sess.Fingerprint, sess.HostName, sess.JoinedAt = repo.Root, fingerprint, resp.HostName, env.Now()
+	sess.CrossBranch, sess.IntegrationBranch = resp.CrossBranch, resp.IntegrationBranch
+	if err := sess.Save(); err != nil {
+		return err
+	}
+	printf(env, "Joined session %s hosted by %s as %s.\n", resp.SessionID, resp.HostName, resp.Name)
+	printf(env, "Cross-branch edits: %s. Integration branch: %s.\n", resp.CrossBranch, resp.IntegrationBranch)
+
+	if !*noRehydrate {
+		rehydrate(ctx, env, sess, repo, offline)
+	}
+	installIntegrations(env, sess, repo, *agents, *claudeMCP, true)
+	printf(env, "\nRestart any agent sessions that are already running so they load the new MCP server and hooks.\n")
+	return nil
+}
+
+// rehydrate claims the files this clone already has modified, so work in
+// progress is protected from the moment of joining (or rejoining after the
+// host restarted).
+func rehydrate(ctx context.Context, env *Env, sess *client.Session, repo *gitx.Repo, extra []string) {
+	dirty, err := repo.Dirty()
+	if err != nil {
+		warnf(env, "couldn't list modified files: %v\n", err)
+		return
+	}
+	paths := append(dirty, extra...)
+	if len(paths) == 0 {
+		return
+	}
+	paths = paths[:min(len(paths), state.DefaultConfig().MaxPathsPerCall)]
+	var resp api.HookResponse
+	err = sess.Client(requestTimeout).Do(ctx, http.MethodPost, "/v1/hook/post-edit",
+		api.HookRequest{Agent: "rehydrate", Branch: repo.Branch(), Paths: paths}, &resp)
+	if err != nil {
+		warnf(env, "couldn't claim your modified files: %v\n", err)
+		return
+	}
+	claimed, conflicts := 0, 0
+	for _, pr := range resp.Paths {
+		if pr.Outcome == "conflict" {
+			conflicts++
+			for _, h := range pr.Holders {
+				printf(env, "  CONFLICT: %s is modified here but %s holds it on %s (%q)\n", pr.Path, h.Name, h.Branch, h.Intent)
+			}
+		} else {
+			claimed++
+		}
+	}
+	printf(env, "Claimed %d file(s) you already have modified.", claimed)
+	if conflicts > 0 {
+		printf(env, " %d conflict(s) above: coordinate with the holder before continuing.", conflicts)
+	}
+	printf(env, "\n")
+}
+
+func runLeave(ctx context.Context, env *Env, args []string) error {
+	if _, err := parseFlags(newFlags(env, "leave", ""), args); err != nil {
+		return err
+	}
+	sess, _, _, err := joined(env)
+	if err != nil {
+		return err
+	}
+	if sess.Host {
+		return fmt.Errorf("you are hosting; end the session with vibe end")
+	}
+	err = sess.Client(requestTimeout).Do(ctx, http.MethodPost, "/v1/leave", nil, nil)
+	if err != nil && !client.IsUnreachable(err) && !client.IsSessionGone(err) {
+		return err
+	}
+	if client.IsUnreachable(err) {
+		warnf(env, "The hub is unreachable; your leases there will expire on their own.\n")
+	}
+	if err := sess.Remove(); err != nil {
+		return err
+	}
+	printf(env, "Left the session. Your files were released.\n")
+	return nil
+}
+
+func runKick(ctx context.Context, env *Env, args []string) error {
+	pos, err := parseFlags(newFlags(env, "kick", "<name>"), args)
+	if err != nil {
+		return err
+	}
+	if len(pos) != 1 {
+		return usagef("usage: vibe kick <name>")
+	}
+	sess, _, _, err := joined(env)
+	if err != nil {
+		return err
+	}
+	if err := sess.Client(requestTimeout).Do(ctx, http.MethodPost, "/v1/admin/kick", api.KickRequest{Name: pos[0]}, nil); err != nil {
+		return err
+	}
+	printf(env, "Removed %s; their files were released.\n", pos[0])
+	return nil
+}
+
+func runEnd(ctx context.Context, env *Env, args []string) error {
+	if _, err := parseFlags(newFlags(env, "end", ""), args); err != nil {
+		return err
+	}
+	sess, _, _, err := joined(env)
+	if err != nil {
+		return err
+	}
+	if err := sess.Client(requestTimeout).Do(ctx, http.MethodPost, "/v1/admin/end", nil, nil); err != nil {
+		return err
+	}
+	printf(env, "Session ended.\n")
+	return nil
+}
+
+func runInvite(ctx context.Context, env *Env, args []string) error {
+	fs := newFlags(env, "invite", "[--expires 8h] [--uses N] [--revoke ID|all]")
+	expires := fs.Duration("expires", hub.DefaultInviteTTL, "how long the link works")
+	uses := fs.Int("uses", 0, "how many people may join with it (0: any number)")
+	revoke := fs.String("revoke", "", "revoke an invite by its code or first 6 characters, or all")
+	if _, err := parseFlags(fs, args); err != nil {
+		return err
+	}
+	sess, _, _, err := joined(env)
+	if err != nil {
+		return err
+	}
+	c := sess.Client(requestTimeout)
+	if *revoke != "" {
+		if err := c.Do(ctx, http.MethodPost, "/v1/admin/invite", api.InviteRequest{Revoke: *revoke}, nil); err != nil {
+			return err
+		}
+		printf(env, "Revoked.\n")
+		return nil
+	}
+	var resp api.InviteResponse
+	if err := c.Do(ctx, http.MethodPost, "/v1/admin/invite", api.InviteRequest{ExpiresSecs: int64(expires.Seconds()), Uses: *uses}, &resp); err != nil {
+		return err
+	}
+	printf(env, "%s\n(works until %s; revoke with: vibe invite --revoke %s)\n", resp.URL, resp.ExpiresAt.Local().Format("Jan 2 15:04"), resp.Code[:6])
+	return nil
+}
+
+func runWhoami(_ context.Context, env *Env, args []string) error {
+	fs := newFlags(env, "whoami", "[--json] [--token]")
+	asJSON := fs.Bool("json", false, "print JSON")
+	token := fs.Bool("token", false, "print only your token, for configuring an agent by hand")
+	if _, err := parseFlags(fs, args); err != nil {
+		return err
+	}
+	sess, _, _, err := joined(env)
+	if err != nil {
+		return err
+	}
+	switch {
+	case *token:
+		printf(env, "%s\n", sess.Token)
+	case *asJSON:
+		out := map[string]any{"name": sess.Name, "host": sess.Host, "hostName": sess.HostName, "sessionId": sess.SessionID,
+			"hubUrl": sess.HubURL, "clone": sess.RepoRoot, "crossBranch": sess.CrossBranch, "integrationBranch": sess.IntegrationBranch}
+		data, _ := json.MarshalIndent(out, "", "  ")
+		printf(env, "%s\n", data)
+	default:
+		role := "guest of " + sess.HostName
+		if sess.Host {
+			role = "host"
+		}
+		printf(env, "%s (%s) in session %s\nHub:   %s\nClone: %s\n", sess.Name, role, sess.SessionID, sess.HubURL, sess.RepoRoot)
+	}
+	return nil
+}

@@ -1,0 +1,335 @@
+package hub
+
+import (
+	"fmt"
+	"net/http"
+	"slices"
+	"strconv"
+	"strings"
+	"time"
+
+	"vibe-team/internal/api"
+	"vibe-team/internal/pathkey"
+	"vibe-team/internal/state"
+)
+
+const (
+	channelCLI = "cli"
+	channelMCP = "mcp"
+)
+
+func sessionChannel(id string) string { return "session:" + id }
+
+func (h *Hub) handleInvitePage(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+	fmt.Fprintf(w, "This is a vibe-team invite.\n\nIn your clone of the repository, run:\n\n  vibe join %s\n",
+		strings.TrimSuffix(h.cfg.PublicURL, "/")+r.URL.Path)
+}
+
+func (h *Hub) handleJoin(_ http.ResponseWriter, r *http.Request) (any, error) {
+	var req api.JoinRequest
+	if err := decode(r, &req); err != nil {
+		return nil, err
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	m, token, err := h.join(req.Invite, req.Name, req.RepoFingerprint, req.RepoRoot)
+	if err != nil {
+		return nil, err
+	}
+	return api.JoinResponse{
+		GuestID:           string(m.id),
+		Name:              h.nameOf(m.id),
+		Token:             token,
+		SessionID:         h.sessionID,
+		HostName:          h.cfg.HostName,
+		CrossBranch:       h.cfg.State.CrossBranch.String(),
+		IntegrationBranch: h.cfg.IntegrationBranch,
+	}, nil
+}
+
+// status builds the board as the member sees it.
+func (h *Hub) status(m *member, recordLimit int) api.StatusResponse {
+	now := h.cfg.Now()
+	board := h.st.Board(now, recordLimit)
+	resp := api.StatusResponse{
+		SessionID:         h.sessionID,
+		HostName:          h.cfg.HostName,
+		You:               h.nameOf(m.id),
+		CrossBranch:       h.cfg.State.CrossBranch.String(),
+		IntegrationBranch: h.cfg.IntegrationBranch,
+		Leases:            toLeases(board.Leases),
+		Plans:             toPlans(board.Plans, now),
+		Records:           toRecords(board.Records),
+	}
+	for _, g := range h.st.Guests() {
+		mm := h.members[g.ID]
+		if mm == nil {
+			continue
+		}
+		resp.Guests = append(resp.Guests, api.Guest{Name: g.Name, Host: mm.host, Hooks: mm.hooksSeen, LastSeenS: secs(now.Sub(mm.lastSeen))})
+	}
+	return resp
+}
+
+func (h *Hub) handleStatus(_ http.ResponseWriter, _ *http.Request, m *member) (any, error) {
+	resp := h.status(m, 20)
+	resp.Notices = h.notices(m, channelCLI, "", nil, false, 0)
+	return resp, nil
+}
+
+func (h *Hub) handleClaim(_ http.ResponseWriter, r *http.Request, m *member) (any, error) {
+	var req api.ClaimRequest
+	if err := decode(r, &req); err != nil {
+		return nil, err
+	}
+	paths, err := m.parsePaths(req.Paths)
+	if err != nil {
+		return nil, err
+	}
+	res, err := h.st.Claim(h.cfg.Now(), state.ClaimRequest{
+		Guest:  m.id,
+		Agent:  "cli",
+		Branch: req.Branch,
+		Paths:  paths,
+		Intent: req.Intent,
+		Source: state.SourceCLI,
+		Hold:   time.Duration(req.HoldSecs) * time.Second,
+		DryRun: req.DryRun,
+	})
+	if err != nil {
+		return nil, err
+	}
+	return api.ClaimResponse{Granted: res.Granted, Paths: toPathResults(res.Paths), Notices: h.notices(m, channelCLI, "", nil, false, 0)}, nil
+}
+
+func (h *Hub) handleRelease(_ http.ResponseWriter, r *http.Request, m *member) (any, error) {
+	var req api.ReleaseRequest
+	if err := decode(r, &req); err != nil {
+		return nil, err
+	}
+	if req.Force && !isLoopback(r.RemoteAddr) {
+		return nil, state.ErrNotAdmin
+	}
+	res, err := h.release(m, req, "") // people release for the developer, whichever agent holds the file
+	if err != nil {
+		return nil, err
+	}
+	res.Notices = h.notices(m, channelCLI, "", nil, false, 0)
+	return res, nil
+}
+
+func (h *Hub) release(m *member, req api.ReleaseRequest, inst state.InstanceID) (api.ReleaseResponse, error) {
+	var paths []pathkey.Ref
+	if !req.All {
+		var err error
+		if paths, err = m.parsePaths(req.Paths); err != nil {
+			return api.ReleaseResponse{}, err
+		}
+	}
+	res, err := h.st.Release(h.cfg.Now(), state.ReleaseRequest{Guest: m.id, Instance: inst, Paths: paths, All: req.All, Summary: req.Summary, Force: req.Force})
+	if err != nil {
+		return api.ReleaseResponse{}, err
+	}
+	return api.ReleaseResponse{
+		Released:    displays(res.Released),
+		Recorded:    displays(res.Recorded),
+		Uncommitted: displays(res.Uncommitted),
+		Unpushed:    displays(res.Unpushed),
+	}, nil
+}
+
+// shareNudge tells a releasing agent which changes teammates can't get until
+// they are committed and pushed; "" when there are none.
+func shareNudge(res api.ReleaseResponse) string {
+	var lines []string
+	if len(res.Uncommitted) > 0 {
+		lines = append(lines, "Teammates can't get your changes to "+strings.Join(res.Uncommitted, ", ")+" until you commit and push them. Commit and push now, or tell the user to.")
+	}
+	if len(res.Unpushed) > 0 {
+		lines = append(lines, strings.Join(res.Unpushed, ", ")+" is committed, but vibe hasn't seen it pushed. Push it so teammates can pull it.")
+	}
+	return strings.Join(lines, "\n")
+}
+
+func (h *Hub) handlePlan(_ http.ResponseWriter, r *http.Request, m *member) (any, error) {
+	var req api.PlanRequest
+	if err := decode(r, &req); err != nil {
+		return nil, err
+	}
+	overlaps, err := h.plan(m, req)
+	if err != nil {
+		return nil, err
+	}
+	return api.PlanResponse{Overlaps: overlaps, Notices: h.notices(m, channelCLI, "", nil, false, 0)}, nil
+}
+
+func (h *Hub) plan(m *member, req api.PlanRequest) ([]api.PlanOverlap, error) {
+	paths, err := m.parsePaths(req.Paths)
+	if err != nil {
+		return nil, err
+	}
+	overlaps, err := h.st.BroadcastPlan(h.cfg.Now(), m.id, paths, req.Summary)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]api.PlanOverlap, 0, len(overlaps))
+	for _, o := range overlaps {
+		out = append(out, api.PlanOverlap{Path: o.Path.Display(), Holders: toHolders(o.Holders), Planners: o.Planners})
+	}
+	return out, nil
+}
+
+func (h *Hub) handleLog(_ http.ResponseWriter, r *http.Request, m *member) (any, error) {
+	var ref pathkey.Ref
+	if p := r.URL.Query().Get("path"); p != "" {
+		refs, err := m.parsePaths([]string{p})
+		if err != nil {
+			return nil, err
+		}
+		ref = refs[0]
+	}
+	limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
+	return api.LogResponse{Records: toRecords(h.st.Records(h.cfg.Now(), ref, limit))}, nil
+}
+
+func (h *Hub) handleFeed(_ http.ResponseWriter, r *http.Request, m *member) (any, error) {
+	after, _ := strconv.ParseUint(r.URL.Query().Get("after"), 10, 64)
+	limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
+	events, gap, err := h.st.Feed(h.cfg.Now(), m.id, after, min(max(limit, 0), 500))
+	if err != nil {
+		return nil, err
+	}
+	resp := api.FeedResponse{Events: h.toEvents(events), Gap: gap, Last: after}
+	if len(events) > 0 {
+		resp.Last = events[len(events)-1].Seq
+	}
+	return resp, nil
+}
+
+func (h *Hub) handleSettle(_ http.ResponseWriter, r *http.Request, m *member) (any, error) {
+	var req api.SettleRequest
+	if err := decode(r, &req); err != nil {
+		return nil, err
+	}
+	for _, id := range req.Records {
+		_ = h.st.Settle(h.cfg.Now(), m.id, id) // unknown records were already pruned; nothing to settle
+	}
+	return nil, nil
+}
+
+func (h *Hub) handleLeave(_ http.ResponseWriter, _ *http.Request, m *member) (any, error) {
+	if m.host {
+		return nil, fmt.Errorf("%w: the host ends the session with vibe end", errBadRequest)
+	}
+	return nil, h.removeMember(m, "left the session")
+}
+
+func (h *Hub) handleCommit(_ http.ResponseWriter, r *http.Request, m *member) (any, error) {
+	var req api.CommitRequest
+	if err := decode(r, &req); err != nil {
+		return nil, err
+	}
+	files := make([]state.CommitFile, 0, len(req.Files))
+	for _, f := range req.Files {
+		refs, err := m.parsePaths([]string{f.Path})
+		if err != nil {
+			continue // a path the hub can't key (outside the clone) has no lease or record to update
+		}
+		files = append(files, state.CommitFile{Path: refs[0], Blob: f.Blob})
+	}
+	if len(files) == 0 {
+		return api.CommitResponse{}, nil
+	}
+	released, err := h.st.Commit(h.cfg.Now(), state.CommitRequest{Guest: m.id, Sha: req.Sha, Branch: req.Branch, Files: files})
+	if err != nil {
+		return nil, err
+	}
+	return api.CommitResponse{Released: displays(released)}, nil
+}
+
+func (h *Hub) handlePreCommit(_ http.ResponseWriter, r *http.Request, m *member) (any, error) {
+	var req api.CheckFilesRequest
+	if err := decode(r, &req); err != nil {
+		return nil, err
+	}
+	return h.checkFiles(m, req.Paths)
+}
+
+func (h *Hub) handlePrePush(_ http.ResponseWriter, r *http.Request, m *member) (any, error) {
+	var req api.PushRequest
+	if err := decode(r, &req); err != nil {
+		return nil, err
+	}
+	if len(req.Shas) > 0 {
+		if _, err := h.st.MarkPushed(h.cfg.Now(), m.id, req.Shas); err != nil {
+			return nil, err
+		}
+	}
+	return h.checkFiles(m, req.Paths)
+}
+
+// checkFiles warns about files in a commit or push that someone else holds.
+func (h *Hub) checkFiles(m *member, raw []string) (api.CheckFilesResponse, error) {
+	var resp api.CheckFilesResponse
+	paths := make([]pathkey.Ref, 0, len(raw))
+	for _, p := range raw {
+		if refs, err := m.parsePaths([]string{p}); err == nil {
+			paths = append(paths, refs[0])
+		}
+	}
+	for chunk := range slices.Chunk(paths, h.cfg.State.MaxPathsPerCall) {
+		res, err := h.st.Claim(h.cfg.Now(), state.ClaimRequest{Guest: m.id, Paths: chunk, DryRun: true})
+		if err != nil {
+			return resp, err
+		}
+		for _, pr := range res.Paths {
+			for _, hd := range pr.Holders {
+				resp.Warnings = append(resp.Warnings, holderLine(pr.Path.Display(), toHolders([]state.Holder{hd})[0]))
+			}
+		}
+	}
+	return resp, nil
+}
+
+func (h *Hub) handleInvite(_ http.ResponseWriter, r *http.Request, _ *member) (any, error) {
+	var req api.InviteRequest
+	if err := decode(r, &req); err != nil {
+		return nil, err
+	}
+	if req.Revoke != "" {
+		if h.revokeInvite(req.Revoke) == 0 {
+			return nil, fmt.Errorf("%w: no invite %q", state.ErrUnknownRecord, req.Revoke)
+		}
+		return api.InviteResponse{}, nil
+	}
+	ttl := time.Duration(req.ExpiresSecs) * time.Second
+	if ttl <= 0 {
+		ttl = DefaultInviteTTL
+	}
+	code, expires := h.newInvite(ttl, max(req.Uses, 0))
+	return api.InviteResponse{Code: code, URL: h.InviteURL(code), ExpiresAt: expires}, nil
+}
+
+func (h *Hub) handleKick(_ http.ResponseWriter, r *http.Request, host *member) (any, error) {
+	var req api.KickRequest
+	if err := decode(r, &req); err != nil {
+		return nil, err
+	}
+	for _, g := range h.st.Guests() {
+		if !strings.EqualFold(g.Name, req.Name) {
+			continue
+		}
+		m := h.members[g.ID]
+		if m == nil || m == host {
+			return nil, fmt.Errorf("%w: the host can't remove themselves", errBadRequest)
+		}
+		return nil, h.removeMember(m, "removed by the host")
+	}
+	return nil, fmt.Errorf("%w: nobody named %q", state.ErrUnknownRecord, req.Name)
+}
+
+func (h *Hub) handleEnd(_ http.ResponseWriter, _ *http.Request, _ *member) (any, error) {
+	h.end()
+	return nil, nil
+}

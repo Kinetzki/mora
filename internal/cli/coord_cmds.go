@@ -1,0 +1,409 @@
+package cli
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/url"
+	"strconv"
+	"strings"
+	"text/tabwriter"
+	"time"
+
+	"vibe-team/internal/api"
+	"vibe-team/internal/client"
+)
+
+func printJSON(env *Env, v any) error {
+	data, err := json.MarshalIndent(v, "", "  ")
+	if err != nil {
+		return err
+	}
+	printf(env, "%s\n", data)
+	return nil
+}
+
+func runStatus(ctx context.Context, env *Env, args []string) error {
+	fs := newFlags(env, "status", "[--json] [--mine] [--watch]")
+	asJSON := fs.Bool("json", false, "print JSON")
+	mine := fs.Bool("mine", false, "only your own leases")
+	watch := fs.Bool("watch", false, "refresh every 3 seconds until Ctrl+C")
+	if _, err := parseFlags(fs, args); err != nil {
+		return err
+	}
+	sess, _, _, err := joined(env)
+	if err != nil {
+		return err
+	}
+	c := sess.Client(requestTimeout)
+	for {
+		var st api.StatusResponse
+		if err := c.Do(ctx, http.MethodGet, "/v1/status", nil, &st); err != nil {
+			return err
+		}
+		if *mine {
+			kept := st.Leases[:0]
+			for _, l := range st.Leases {
+				if l.Name == st.You {
+					kept = append(kept, l)
+				}
+			}
+			st.Leases = kept
+		}
+		if *asJSON {
+			return printJSON(env, st)
+		}
+		if *watch && env.IsTTY {
+			printf(env, "\x1b[H\x1b[2J")
+		}
+		renderStatus(env, st)
+		if !*watch {
+			return nil
+		}
+		select {
+		case <-ctx.Done():
+			return nil
+		case <-time.After(3 * time.Second):
+		}
+	}
+}
+
+func renderStatus(env *Env, st api.StatusResponse) {
+	printf(env, "Session %s hosted by %s. Cross-branch edits: %s. Integration branch: %s.\n", st.SessionID, st.HostName, st.CrossBranch, st.IntegrationBranch)
+	var people []string
+	for _, g := range st.Guests {
+		p := g.Name
+		switch {
+		case g.Name == st.You:
+			p += " (you)"
+		case g.Host:
+			p += " (host)"
+		}
+		if !g.Hooks {
+			p += " [no agent hooks yet]"
+		}
+		people = append(people, p)
+	}
+	printf(env, "People: %s\n\n", strings.Join(people, ", "))
+	if len(st.Leases) == 0 {
+		printf(env, "Nobody holds any file.\n")
+	} else {
+		tw := tabwriter.NewWriter(env.Stdout, 0, 4, 2, ' ', 0)
+		fmt.Fprintln(tw, "FILE\tHOLDER\tBRANCH\tSTATE\tHELD\tLEFT\tINTENT")
+		for _, l := range st.Leases {
+			stateText := "held"
+			switch {
+			case l.Parked:
+				stateText = "parked"
+			case l.Edited:
+				stateText = "editing"
+			}
+			if l.Waiting > 0 {
+				stateText += fmt.Sprintf(" (%d waiting)", l.Waiting)
+			}
+			holder := l.Name
+			if l.Instance != "" {
+				holder += " (" + l.Instance + ")" // which of their running agents, such as "claude 2"
+			}
+			fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\t%s\n", l.Path, holder, l.Branch, stateText, dur(l.HeldSecs), dur(l.LeftSecs), l.Intent)
+		}
+		tw.Flush()
+	}
+	if len(st.Plans) > 0 {
+		printf(env, "\nPlans:\n")
+		for _, p := range st.Plans {
+			printf(env, "  %s: %s (%s)\n", p.Name, p.Summary, strings.Join(p.Paths, ", "))
+		}
+	}
+	if len(st.Records) > 0 {
+		printf(env, "\nRecent changes:\n")
+		for _, r := range st.Records[:min(len(st.Records), 8)] {
+			printf(env, "  %s\n", recordLine(r))
+		}
+	}
+}
+
+func recordLine(r api.Record) string {
+	where := "uncommitted"
+	if r.Commit != "" {
+		where = r.Commit[:min(len(r.Commit), 7)]
+		if r.Pushed {
+			where += ", pushed"
+		}
+	}
+	line := fmt.Sprintf("%s  %s by %s on %s (%s)", r.At.Local().Format("Jan 2 15:04"), r.Path, r.Name, r.Branch, where)
+	if r.Summary != "" {
+		line += ": " + r.Summary
+	}
+	if r.Diffstat != "" {
+		line += " [" + r.Diffstat + "]"
+	}
+	return line
+}
+
+func runClaim(ctx context.Context, env *Env, args []string) error {
+	fs := newFlags(env, "agent claim", "<files...> --intent \"what and why\" [--for 1h] [--json]")
+	intent := fs.String("intent", "", "one line on what you are about to change and why (required)")
+	hold := fs.Duration("for", 0, "how long to hold the files (default: the session's idle time, at most 4h)")
+	asJSON := fs.Bool("json", false, "print JSON")
+	pos, err := parseFlags(fs, args)
+	if err != nil {
+		return err
+	}
+	if strings.TrimSpace(*intent) == "" {
+		return usagef("--intent is required: say what you are about to change, so teammates know")
+	}
+	return claimOrCheck(ctx, env, pos, api.ClaimRequest{Intent: *intent, HoldSecs: int64(hold.Seconds())}, *asJSON)
+}
+
+func runCheck(ctx context.Context, env *Env, args []string) error {
+	fs := newFlags(env, "agent check", "<files...> [--json]")
+	asJSON := fs.Bool("json", false, "print JSON")
+	pos, err := parseFlags(fs, args)
+	if err != nil {
+		return err
+	}
+	return claimOrCheck(ctx, env, pos, api.ClaimRequest{DryRun: true}, *asJSON)
+}
+
+func claimOrCheck(ctx context.Context, env *Env, files []string, req api.ClaimRequest, asJSON bool) error {
+	sess, repo, cwd, err := joined(env)
+	if err != nil {
+		return err
+	}
+	if req.Paths, err = repoPaths(repo, cwd, files); err != nil {
+		return err
+	}
+	req.Branch = repo.Branch()
+	var resp api.ClaimResponse
+	if err := sess.Client(requestTimeout).Do(ctx, http.MethodPost, "/v1/claim", req, &resp); err != nil {
+		return err
+	}
+	fetch := func(branch, _ string) bool { return fetchBranch(repo, branch, 10*time.Second) }
+	warnings, settled := staleWarnings(repo, resp.Paths, req.Branch, sess.IntegrationBranch, fetch)
+	settle(ctx, sess, settled)
+	if asJSON {
+		out := struct {
+			api.ClaimResponse
+			StaleWarnings []string `json:"staleWarnings,omitempty"`
+		}{resp, warnings}
+		if err := printJSON(env, out); err != nil {
+			return err
+		}
+	} else {
+		renderClaim(env, resp, req.DryRun)
+		for _, w := range warnings {
+			warnf(env, "warning: %s\n", w)
+		}
+	}
+	if !resp.Granted {
+		return errDenied
+	}
+	return nil
+}
+
+func renderClaim(env *Env, resp api.ClaimResponse, dryRun bool) {
+	for _, pr := range resp.Paths {
+		switch pr.Outcome {
+		case "denied":
+			for _, h := range pr.Holders {
+				state := "held"
+				if h.Parked {
+					state = "parked (uncommitted work, no active agent)"
+				}
+				printf(env, "denied:  %s is %s by %s on %s for %s: %q\n", pr.Path, state, h.Name, h.Branch, dur(h.HeldSecs), h.Intent)
+			}
+		case "skipped":
+			printf(env, "skipped: %s (not claimed because another file was denied)\n", pr.Path)
+		default:
+			verb := map[string]string{"granted": "claimed", "renewed": "renewed", "co-leased": "claimed (also held on another branch)"}[pr.Outcome]
+			if dryRun {
+				verb = map[string]string{"granted": "free", "renewed": "yours", "co-leased": "allowed (held on another branch too)"}[pr.Outcome]
+			}
+			printf(env, "%-8s %s\n", verb+":", pr.Path)
+		}
+		for _, w := range pr.Warnings {
+			warnf(env, "warning: %s\n", w)
+		}
+	}
+	if !resp.Granted && !dryRun {
+		printf(env, "Nothing was claimed. You'll see it in vibe watch when the files free up.\n")
+	}
+	for _, e := range resp.Notices.Events {
+		printf(env, "  · %s\n", e.Message)
+	}
+}
+
+func settle(ctx context.Context, sess *client.Session, ids []uint64) {
+	if len(ids) > 0 {
+		_ = sess.Client(time.Second).Do(ctx, http.MethodPost, "/v1/settle", api.SettleRequest{Records: ids}, nil) // only retires warnings early
+	}
+}
+
+func runRelease(ctx context.Context, env *Env, args []string) error {
+	fs := newFlags(env, "agent release", "<files...>|--all [--summary \"what changed\"] [--json]")
+	all := fs.Bool("all", false, "release every file you hold")
+	summary := fs.String("summary", "", "one line on what changed, for teammates")
+	asJSON := fs.Bool("json", false, "print JSON")
+	pos, err := parseFlags(fs, args)
+	if err != nil {
+		return err
+	}
+	sess, repo, cwd, err := joined(env)
+	if err != nil {
+		return err
+	}
+	req := api.ReleaseRequest{All: *all, Summary: *summary}
+	if !*all {
+		if req.Paths, err = repoPaths(repo, cwd, pos); err != nil {
+			return err
+		}
+	}
+	var resp api.ReleaseResponse
+	if err := sess.Client(requestTimeout).Do(ctx, http.MethodPost, "/v1/release", req, &resp); err != nil {
+		return err
+	}
+	if *asJSON {
+		return printJSON(env, resp)
+	}
+	switch {
+	case len(resp.Released) > 0:
+		printf(env, "released: %s\n", strings.Join(resp.Released, ", "))
+		if len(resp.Uncommitted) > 0 {
+			warnf(env, "commit and push %s: teammates can't get those changes until you do\n", strings.Join(resp.Uncommitted, ", "))
+		}
+		if len(resp.Unpushed) > 0 {
+			warnf(env, "push %s: it's committed, but vibe hasn't seen it pushed\n", strings.Join(resp.Unpushed, ", "))
+		}
+	case len(resp.Recorded) > 0:
+		printf(env, "Your leases had already ended; recorded the summary for %s.\n", strings.Join(resp.Recorded, ", "))
+	default:
+		printf(env, "You held none of those files.\n")
+	}
+	if *summary == "" && len(resp.Released) > 0 {
+		warnf(env, "tip: add --summary \"what changed\" so teammates know what to expect\n")
+	}
+	return nil
+}
+
+// runUnlock is the host's way to free files someone else holds: a lease
+// parked by a teammate who went home, or held by an agent that crashed.
+func runUnlock(ctx context.Context, env *Env, args []string) error {
+	fs := newFlags(env, "unlock", "<files...>")
+	pos, err := parseFlags(fs, args)
+	if err != nil {
+		return err
+	}
+	sess, repo, cwd, err := joined(env)
+	if err != nil {
+		return err
+	}
+	if !sess.Host {
+		return fmt.Errorf("only the host can unlock files held by someone else")
+	}
+	paths, err := repoPaths(repo, cwd, pos)
+	if err != nil {
+		return err
+	}
+	var resp api.ReleaseResponse
+	if err := sess.Client(requestTimeout).Do(ctx, http.MethodPost, "/v1/release", api.ReleaseRequest{Paths: paths, Force: true}, &resp); err != nil {
+		return err
+	}
+	if len(resp.Released) == 0 {
+		printf(env, "Nobody holds %s.\n", strings.Join(paths, ", "))
+		return nil
+	}
+	printf(env, "unlocked: %s\n", strings.Join(resp.Released, ", "))
+	return nil
+}
+
+func runPlan(ctx context.Context, env *Env, args []string) error {
+	fs := newFlags(env, "agent plan", "<files...> --summary \"the task\" [--json]")
+	summary := fs.String("summary", "", "one line on the planned task (required)")
+	asJSON := fs.Bool("json", false, "print JSON")
+	pos, err := parseFlags(fs, args)
+	if err != nil {
+		return err
+	}
+	if strings.TrimSpace(*summary) == "" {
+		return usagef("--summary is required")
+	}
+	sess, repo, cwd, err := joined(env)
+	if err != nil {
+		return err
+	}
+	paths, err := repoPaths(repo, cwd, pos)
+	if err != nil {
+		return err
+	}
+	var resp api.PlanResponse
+	if err := sess.Client(requestTimeout).Do(ctx, http.MethodPost, "/v1/plan", api.PlanRequest{Paths: paths, Summary: *summary}, &resp); err != nil {
+		return err
+	}
+	if *asJSON {
+		return printJSON(env, resp)
+	}
+	if len(resp.Overlaps) == 0 {
+		printf(env, "Plan announced. Nobody holds or plans those files.\n")
+		return nil
+	}
+	printf(env, "Plan announced. Overlaps:\n")
+	for _, o := range resp.Overlaps {
+		for _, h := range o.Holders {
+			printf(env, "  %s is held by %s on %s: %q\n", o.Path, h.Name, h.Branch, h.Intent)
+		}
+		for _, p := range o.Planners {
+			printf(env, "  %s is also in %s's plan\n", o.Path, p)
+		}
+	}
+	return nil
+}
+
+func runLog(ctx context.Context, env *Env, args []string) error {
+	fs := newFlags(env, "log", "[file] [--limit 20] [--json]")
+	limit := fs.Int("limit", 20, "most records to show")
+	asJSON := fs.Bool("json", false, "print JSON")
+	pos, err := parseFlags(fs, args)
+	if err != nil {
+		return err
+	}
+	sess, repo, cwd, err := joined(env)
+	if err != nil {
+		return err
+	}
+	q := url.Values{"limit": {strconv.Itoa(*limit)}}
+	if len(pos) > 0 {
+		paths, err := repoPaths(repo, cwd, pos[:1])
+		if err != nil {
+			return err
+		}
+		q.Set("path", paths[0])
+	}
+	var resp api.LogResponse
+	if err := sess.Client(requestTimeout).Do(ctx, http.MethodGet, "/v1/log?"+q.Encode(), nil, &resp); err != nil {
+		return err
+	}
+	if *asJSON {
+		return printJSON(env, resp)
+	}
+	if len(resp.Records) == 0 {
+		printf(env, "No recorded changes yet.\n")
+	}
+	for _, r := range resp.Records {
+		printf(env, "%s\n", recordLine(r))
+	}
+	return nil
+}
+
+func runWatch(ctx context.Context, env *Env, args []string) error {
+	if _, err := parseFlags(newFlags(env, "watch", ""), args); err != nil {
+		return err
+	}
+	sess, _, _, err := joined(env)
+	if err != nil {
+		return err
+	}
+	printf(env, "Following session %s. Press Ctrl+C to stop.\n", sess.SessionID)
+	return followFeed(ctx, env, sess.Client(requestTimeout), true)
+}
