@@ -94,9 +94,15 @@ func printGitWarnings(env *Env, action string, warnings []string) {
 
 // pushedChanges reads pre-push's stdin ("<local ref> <local sha> <remote ref>
 // <remote sha>" per line) and returns the commits being pushed and the files
-// they touch.
+// they touch. If stdin can't be read to the end, it warns and returns what it
+// got: the push goes ahead either way.
 func pushedChanges(env *Env, repo *gitx.Repo) (shas, paths []string) {
 	sc := bufio.NewScanner(env.Stdin)
+	defer func() {
+		if err := sc.Err(); err != nil {
+			warnf(env, "vibe: couldn't read the refs being pushed (%v), so this check may miss some files\n", err)
+		}
+	}()
 	for sc.Scan() {
 		f := strings.Fields(sc.Text())
 		if len(f) != 4 || isZeroSHA(f[1]) {

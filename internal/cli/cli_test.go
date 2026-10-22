@@ -13,6 +13,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"testing/iotest"
 	"time"
 
 	"vibe-team/internal/client"
@@ -158,6 +159,15 @@ func TestMCPStdinDropsALeadingBOM(t *testing.T) {
 		if err != nil || string(got) != want {
 			t.Errorf("read %q = %q, %v; want %q", in, got, err, want)
 		}
+	}
+}
+
+func TestPushedChangesWarnsWhenStdinFails(t *testing.T) {
+	var errOut bytes.Buffer
+	env := &Env{Stdin: iotest.ErrReader(errors.New("pipe broke")), Stderr: &errOut}
+	shas, paths := pushedChanges(env, nil)
+	if len(shas)+len(paths) != 0 || !strings.Contains(errOut.String(), "pipe broke") {
+		t.Fatalf("shas %v, paths %v, stderr %q; want nothing found and the read error reported", shas, paths, errOut.String())
 	}
 }
 
