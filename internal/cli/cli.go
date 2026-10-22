@@ -45,8 +45,13 @@ type Env struct {
 	Now      func() time.Time
 	Home     string // vibe's state directory
 	UserHome string // the user's home, for agent configs
-	IsTTY    bool   // stdout is a terminal: colour and screen refresh are allowed
+	IsTTY    bool   // stdout is a terminal: screen refresh is allowed
+	Color    bool   // colour stdout: a terminal, and NO_COLOR isn't set
+	ColorErr bool   // colour stderr, likewise
 	Prompt   prompter
+	// StartHub starts `vibe host <args>` as a background process writing to
+	// logPath, and reports its exit. nil means a detached copy of this binary.
+	StartHub func(args []string, logPath string) (exited <-chan error, err error)
 	// AgentID names the running coding agent this process works for (see
 	// agentproc); nil or "" when unknown. Hooks and vibe mcp send it.
 	AgentID func() string
@@ -66,13 +71,11 @@ func OSEnv() (*Env, error) {
 		return nil, err
 	}
 	userHome, _ := os.UserHomeDir()
-	isTTY := false
-	if fi, err := os.Stdout.Stat(); err == nil {
-		isTTY = fi.Mode()&os.ModeCharDevice != 0
-	}
-	if isTTY {
+	isTTY, errTTY := isTerminal(os.Stdout), isTerminal(os.Stderr)
+	if isTTY || errTTY {
 		enableTerminalOutput()
 	}
+	colors := colorAllowed(os.Getenv)
 	return &Env{
 		Prompt:   newPrompter(os.Stdin, os.Stdout, isTTY),
 		Stdin:    os.Stdin,
@@ -85,8 +88,15 @@ func OSEnv() (*Env, error) {
 		Home:     home,
 		UserHome: userHome,
 		IsTTY:    isTTY,
+		Color:    isTTY && colors,
+		ColorErr: errTTY && colors,
 		AgentID:  agentproc.ID,
 	}, nil
+}
+
+func isTerminal(f *os.File) bool {
+	fi, err := f.Stat()
+	return err == nil && fi.Mode()&os.ModeCharDevice != 0
 }
 
 type command struct {
@@ -164,7 +174,7 @@ func runAgent(ctx context.Context, env *Env, args []string) error {
 // Main runs one vibe command and returns the process exit code.
 func Main(ctx context.Context, env *Env, args []string) int {
 	if len(args) == 0 || args[0] == "help" || args[0] == "-h" || args[0] == "--help" {
-		usage(env.Stdout)
+		usage(env.Stdout, env.out())
 		return ExitOK
 	}
 	if args[0] == "hook" {
@@ -174,22 +184,22 @@ func Main(ctx context.Context, env *Env, args []string) int {
 		if c.name == args[0] && c.run != nil {
 			err := c.run(ctx, env, args[1:])
 			if err != nil && !errors.Is(err, errSilent) && !errors.Is(err, errDenied) && !errors.Is(err, flag.ErrHelp) {
-				fmt.Fprintln(env.Stderr, "vibe "+c.name+": "+err.Error())
+				fmt.Fprintln(env.Stderr, env.errs().red("vibe "+c.name+":")+" "+err.Error())
 			}
 			return exitCode(err)
 		}
 	}
-	fmt.Fprintf(env.Stderr, "vibe: unknown command %q\n\n", args[0])
-	usage(env.Stderr)
+	fmt.Fprintf(env.Stderr, "%s unknown command %q\n\n", env.errs().red("vibe:"), args[0])
+	usage(env.Stderr, env.errs())
 	return ExitUsage
 }
 
-func usage(w io.Writer) {
-	fmt.Fprintln(w, "vibe coordinates coding agents across a team: claim files before editing, see who is changing what.")
-	fmt.Fprintln(w, "\nUsage: vibe <command> [arguments]\n\nCommands:")
+func usage(w io.Writer, s style) {
+	fmt.Fprintln(w, s.bold("vibe")+" coordinates coding agents across a team: claim files before editing, see who is changing what.")
+	fmt.Fprintln(w, "\n"+s.bold("Usage:")+" vibe <command> [arguments]\n\n"+s.bold("Commands:"))
 	for _, c := range commands() {
 		if !c.hidden {
-			fmt.Fprintf(w, "  %-13s %s\n", c.name, c.summary)
+			fmt.Fprintf(w, "  %s %s\n", s.cyan(fmt.Sprintf("%-13s", c.name)), c.summary)
 		}
 	}
 	fmt.Fprintln(w, "\nYour agents claim and release files themselves, through MCP and hooks. Agents that only")

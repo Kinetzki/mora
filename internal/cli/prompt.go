@@ -39,16 +39,17 @@ func newPrompter(in *os.File, out io.Writer, outIsTTY bool) prompter {
 }
 
 const (
-	ansiReset  = "\x1b[0m"
-	ansiBold   = "\x1b[1m"
-	ansiDim    = "\x1b[2m"
-	ansiCyan   = "\x1b[36m"
-	ansiGreen  = "\x1b[32m"
-	ansiYellow = "\x1b[33m"
-	ansiRed    = "\x1b[31m"
-	hideCursor = "\x1b[?25l"
-	showCursor = "\x1b[?25h"
-	clearDown  = "\x1b[J"
+	ansiReset   = "\x1b[0m"
+	ansiBold    = "\x1b[1m"
+	ansiDim     = "\x1b[2m"
+	ansiCyan    = "\x1b[36m"
+	ansiGreen   = "\x1b[32m"
+	ansiYellow  = "\x1b[33m"
+	ansiRed     = "\x1b[31m"
+	ansiMagenta = "\x1b[35m"
+	hideCursor  = "\x1b[?25l"
+	showCursor  = "\x1b[?25h"
+	clearDown   = "\x1b[J"
 )
 
 // ttyPrompter draws Vite-style menus: arrow keys (or j/k) move, space

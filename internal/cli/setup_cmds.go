@@ -94,7 +94,7 @@ func installOrUninstall(env *Env, args []string, install bool) error {
 
 func printChanges(env *Env, who string, changes []adapters.Change) {
 	for _, c := range changes {
-		printf(env, "  %s: %s\n", who, c)
+		printf(env, "  %s %s\n", env.out().cyan(who+":"), c)
 	}
 }
 
@@ -134,15 +134,16 @@ func runDoctor(ctx context.Context, env *Env, args []string) error {
 		return err
 	}
 	failed := false
+	s := env.out()
 	check := func(ok bool, good, bad string) {
-		mark := "ok  "
+		mark := s.green("[ok  ]")
 		msg := good
 		if !ok {
-			mark, msg, failed = "FAIL", bad, true
+			mark, msg, failed = s.red("[FAIL]"), bad, true
 		}
-		printf(env, "[%s] %s\n", mark, msg)
+		printf(env, "%s %s\n", mark, msg)
 	}
-	note := func(msg string) { printf(env, "[note] %s\n", msg) }
+	note := func(msg string) { printf(env, "%s %s\n", s.yellow("[note]"), msg) }
 
 	_, err := env.LookPath("vibe")
 	check(err == nil, "vibe is on PATH, so agent and git hooks can run it",

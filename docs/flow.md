@@ -208,7 +208,7 @@ People don't claim or release by hand: their agents do, through MCP tools and ho
 | Group | Command | Does |
 |---|---|---|
 | Setup | `vibe init` | Guided setup modelled on `npm create vite`: host or join, name, agents (arrow keys and space), cross-branch mode; then runs `host` or `join`. Falls back to numbered prompts when input isn't a terminal. |
-| | `vibe host [--listen IP] [--port N] [--cross-branch deny\|warn] [--integration main]` | Runs the hub in the foreground, prints the invite and streams events. Ctrl+C ends the session. |
+| | `vibe host [--listen IP] [--port N] [--cross-branch deny\|warn] [--integration main]` | Starts the hub as a detached background process and returns once it listens, with the invite printed and agents wired. The hub's output goes to `~/.vibe-team/hubs/<clone>.log`; `vibe watch` follows activity and `vibe end` ends the session. `--foreground` runs it in the terminal until Ctrl+C. |
 | | `vibe join <link> [--name N] [--agents claude,codex,cursor\|none]`, `vibe leave` | Join or leave |
 | | `vibe install <claude\|codex\|cursor\|git>`, `vibe uninstall …` | Wire or unwire one integration without re-joining |
 | | `vibe instructions` | Prints the protocol text for agents that only have a shell |

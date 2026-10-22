@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"os"
 	"os/user"
 	"runtime"
 	"strconv"
@@ -44,6 +45,8 @@ func runHost(ctx context.Context, env *Env, args []string) error {
 	parkedTTL := fs.Duration("parked-ttl", state.DefaultConfig().ParkedTTL, "how long uncommitted work with no active agent stays held")
 	agents := fs.String("agents", "auto", "agents to wire on this machine: auto, none, or a list like claude,codex")
 	claudeMCP := claudeMCPFlag(fs)
+	foreground := fs.Bool("foreground", false, "run the hub in this terminal until Ctrl+C, instead of in the background")
+	readyFile := fs.String("ready-file", "", "internal: where a background hub reports that it is up")
 	if _, err := parseFlags(fs, args); err != nil {
 		return err
 	}
@@ -84,6 +87,9 @@ func runHost(ctx context.Context, env *Env, args []string) error {
 	if err != nil {
 		return err
 	}
+	if !*foreground {
+		return hostInBackground(ctx, env, repo, args, *agents, *claudeMCP)
+	}
 
 	lnLAN, err := net.Listen("tcp", net.JoinHostPort(ip.String(), strconv.Itoa(*port)))
 	if err != nil {
@@ -123,21 +129,25 @@ func runHost(ctx context.Context, env *Env, args []string) error {
 	}
 
 	code, expires := h.NewInvite(*inviteTTL, *inviteUses)
-	printf(env, "vibe-team session %s is running.\n", h.SessionID())
-	printf(env, "  Host:          %s (%s)\n", *name, repo.Root)
-	printf(env, "  Listening on:  %s", publicURL)
-	if !ip.IsLoopback() {
-		printf(env, " (LAN) and http://127.0.0.1:%d (this machine)", actualPort)
+	info := hostInfo{
+		SessionID: h.SessionID(), Name: *name, Root: repo.Root,
+		PublicURL: publicURL, LocalPort: actualPort, LAN: !ip.IsLoopback(),
+		CrossBranch: cfg.CrossBranch.String(), Integration: *integration,
+		InviteURL: h.InviteURL(code), InviteExpires: expires,
 	}
-	printf(env, "\n  Cross-branch:  %s    Integration branch: %s\n\n", cfg.CrossBranch, *integration)
-	printf(env, "Share this invite link with teammates (works until %s):\n  %s\n", expires.Local().Format("Jan 2 15:04"), h.InviteURL(code))
-	printf(env, "Each teammate runs this inside their clone of the repo:\n  vibe join %s\n\n", h.InviteURL(code))
-	printf(env, "This is plain HTTP: use it only on a network you trust, or over a VPN.\n")
-	if runtime.GOOS == "windows" && !ip.IsLoopback() {
-		printf(env, "If teammates can't connect, allow vibe through Windows Defender Firewall for Private networks.\n")
+	if *readyFile != "" {
+		// A background hub: the vibe host that started it shows the banner
+		// and wires agents, in the user's terminal.
+		if err := writeReady(*readyFile, info); err != nil {
+			srv.Close()
+			sess.Remove()
+			return err
+		}
+	} else {
+		printHostBanner(env, info)
+		installIntegrations(env, sess, repo, *agents, *claudeMCP, true)
+		printf(env, "\n%s\n", env.out().dim("Press Ctrl+C to end the session. Activity:"))
 	}
-	installIntegrations(env, sess, repo, *agents, *claudeMCP, true)
-	printf(env, "\nPress Ctrl+C to end the session. Activity:\n")
 
 	sweepCtx, stopSweep := context.WithCancel(ctx)
 	defer stopSweep()
@@ -148,7 +158,7 @@ func runHost(ctx context.Context, env *Env, args []string) error {
 		var events []api.Event
 		events, seen = h.ConsoleFeed(seen)
 		for _, e := range events {
-			printf(env, "%s  %s\n", e.At.Local().Format("15:04"), e.Message)
+			printf(env, "%s\n", eventLine(env.out(), e))
 		}
 	}
 	tick := time.NewTicker(time.Second)
@@ -174,6 +184,52 @@ wait:
 	}
 	printf(env, "Session ended. Teammates' agents now edit without coordination until a new session starts.\n")
 	return nil
+}
+
+// hostInfo is what a starting hub tells whoever shows its banner: the same
+// process, or the vibe host that started it in the background.
+type hostInfo struct {
+	SessionID     string    `json:"sessionId"`
+	Name          string    `json:"name"`
+	Root          string    `json:"root"`
+	PublicURL     string    `json:"publicUrl"`
+	LocalPort     int       `json:"localPort"`
+	LAN           bool      `json:"lan"`
+	CrossBranch   string    `json:"crossBranch"`
+	Integration   string    `json:"integration"`
+	InviteURL     string    `json:"inviteUrl"`
+	InviteExpires time.Time `json:"inviteExpires"`
+}
+
+func printHostBanner(env *Env, info hostInfo) {
+	s := env.out()
+	printf(env, "%s\n", s.green("vibe-team session "+info.SessionID+" is running."))
+	printf(env, "  Host:          %s (%s)\n", s.bold(info.Name), info.Root)
+	printf(env, "  Listening on:  %s", info.PublicURL)
+	if info.LAN {
+		printf(env, " (LAN) and http://127.0.0.1:%d (this machine)", info.LocalPort)
+	}
+	printf(env, "\n  Cross-branch:  %s    Integration branch: %s\n\n", info.CrossBranch, info.Integration)
+	printf(env, "Share this invite link with teammates (works until %s):\n  %s\n", info.InviteExpires.Local().Format("Jan 2 15:04"), s.bold(s.cyan(info.InviteURL)))
+	printf(env, "Each teammate runs this inside their clone of the repo:\n  %s\n\n", s.cyan("vibe join "+info.InviteURL))
+	printf(env, "%s\n", s.yellow("This is plain HTTP: use it only on a network you trust, or over a VPN."))
+	if runtime.GOOS == "windows" && info.LAN {
+		printf(env, "%s\n", s.yellow("If teammates can't connect, allow vibe through Windows Defender Firewall for Private networks."))
+	}
+}
+
+// writeReady reports a background hub's details to the vibe host that
+// started it. The rename makes the file appear complete or not at all.
+func writeReady(path string, info hostInfo) error {
+	data, err := json.Marshal(info)
+	if err != nil {
+		return err
+	}
+	tmp := path + ".tmp"
+	if err := os.WriteFile(tmp, data, 0o600); err != nil {
+		return err
+	}
+	return os.Rename(tmp, path)
 }
 
 func listenIP(listen string) (net.IP, error) {
@@ -289,7 +345,7 @@ func runJoin(ctx context.Context, env *Env, args []string) error {
 	if err := sess.Save(); err != nil {
 		return err
 	}
-	printf(env, "Joined session %s hosted by %s as %s.\n", resp.SessionID, resp.HostName, resp.Name)
+	printf(env, "%s hosted by %s as %s.\n", env.out().green("Joined session "+resp.SessionID), env.out().bold(resp.HostName), env.out().bold(resp.Name))
 	printf(env, "Cross-branch edits: %s. Integration branch: %s.\n", resp.CrossBranch, resp.IntegrationBranch)
 
 	if !*noRehydrate {
@@ -326,7 +382,7 @@ func rehydrate(ctx context.Context, env *Env, sess *client.Session, repo *gitx.R
 		if pr.Outcome == "conflict" {
 			conflicts++
 			for _, h := range pr.Holders {
-				printf(env, "  CONFLICT: %s is modified here but %s holds it on %s (%q)\n", pr.Path, h.Name, h.Branch, h.Intent)
+				printf(env, "  %s %s is modified here but %s holds it on %s (%q)\n", env.out().red("CONFLICT:"), pr.Path, h.Name, h.Branch, h.Intent)
 			}
 		} else {
 			claimed++
@@ -391,10 +447,20 @@ func runEnd(ctx context.Context, env *Env, args []string) error {
 	if err != nil {
 		return err
 	}
-	if err := sess.Client(requestTimeout).Do(ctx, http.MethodPost, "/v1/admin/end", nil, nil); err != nil {
+	err = sess.Client(requestTimeout).Do(ctx, http.MethodPost, "/v1/admin/end", nil, nil)
+	if client.IsUnreachable(err) && sess.Host {
+		// The hub is gone (killed, or the machine restarted): only its
+		// session file is left, and it would make this clone look joined.
+		if err := sess.Remove(); err != nil {
+			return err
+		}
+		printf(env, "The hub wasn't running any more; cleared this clone's session.\n")
+		return nil
+	}
+	if err != nil {
 		return err
 	}
-	printf(env, "Session ended.\n")
+	printf(env, "%s\n", env.out().green("Session ended."))
 	return nil
 }
 

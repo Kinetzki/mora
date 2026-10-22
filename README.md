@@ -101,7 +101,12 @@ vibe init
 5. **A file held on another branch:** *Wait for it* (deny the edit, the default) or *Edit anyway* (allow it with a merge-conflict warning). On the same branch, a held file is always denied.
 6. **Who will join:** *Teammates on my network* or *Just me, on this machine*.
 
-You get an invite link like `http://192.168.1.20:7420/j/…`. **Keep that terminal open**: it is the hub, and it shows activity live. Press Ctrl+C to end the session.
+You get an invite link like `http://192.168.1.20:7420/j/…`, and your terminal back.
+- **The hub runs in the background.** It keeps running after you close the terminal, and every other `vibe` command works meanwhile.
+- **Watching it:** `vibe watch` follows activity live, and `vibe status` shows the board.
+- **Ending it:** `vibe end` ends the session.
+- **Its log** is in `~/.vibe-team/hubs/`.
+- **Prefer the old way?** `vibe host --foreground` keeps the hub in the terminal, showing activity, until Ctrl+C.
 
 > **Windows:** the first time, Windows Defender Firewall may ask whether to allow `vibe` on the network. Allow it for **Private networks**, or teammates can't connect.
 
@@ -149,6 +154,7 @@ The host's options:
 | `--parked-ttl` | `4h` | How long uncommitted work with no active agent stays held |
 | `--invite-ttl`, `--invite-uses` | `8h`, unlimited | How long the invite link works, and for how many people |
 | `--agents` | `auto` | Agents to wire: `auto`, `none`, or a list like `claude,codex` |
+| `--foreground` | off | Keep the hub in this terminal, showing activity, until Ctrl+C |
 | `--claude-mcp` | the clone's current choice, else `project` | `project` (`.mcp.json`) or `local` (`claude mcp add`) |
 
 `vibe join` takes `--name`, `--agents`, `--claude-mcp` and `--no-rehydrate` (don't claim the files you already have modified).
@@ -223,7 +229,7 @@ You yourself are never blocked by your own agents: `vibe agent` from a terminal 
 | `vibe invite [--expires 2h] [--uses 5]` | You need another link; `--revoke <code>\|all` cancels links |
 | `vibe unlock <files...>` | A file is stuck, say someone's laptop died with it parked |
 | `vibe kick <name>` | Someone left without `vibe leave`; their files are released |
-| `vibe end` (or Ctrl+C in the host terminal) | The session is over for everyone |
+| `vibe end` | The session is over for everyone. If the hub already died (say the machine restarted), it clears the leftover session |
 
 These work only from the host's own machine and clone. A guest leaves with `vibe leave`.
 
@@ -250,16 +256,15 @@ There's no edit hook for these agents, so the git pre-commit hook is the backsto
 git clone <repo-url> C:\tmp\alice
 git clone <repo-url> C:\tmp\bob
 
-# Terminal 1: the host. Keep it open.
 cd C:\tmp\alice
-vibe host --listen 127.0.0.1 --name alice
+vibe host --listen 127.0.0.1 --name alice      # prints a link and returns; the hub runs in the background
 
-# Terminal 2: everything else
 cd C:\tmp\bob
-vibe join <link from terminal 1> --name bob
+vibe join <link from above> --name bob
 cd C:\tmp\alice; vibe agent claim README.md --intent "rewrite the intro"   # stands in for alice's agent
 cd C:\tmp\bob;   vibe agent claim README.md --intent "fix typos"           # denied, exit code 3
 vibe status
+vibe end                                       # from alice's clone: ends the session
 ```
 
 Open Claude Code in each clone to see real agents coordinate. For Codex and Cursor, use two machines: they keep their MCP settings per user, so two clones on one machine would share one identity.
@@ -278,7 +283,9 @@ Open Claude Code in each clone to see real agents coordinate. For Codex and Curs
 - **Committing `.mcp.json`** gives teammates the Claude Code wiring for free. Anyone without `vibe` on their PATH will see a failed `vibe` server in `/mcp`, which is harmless.
 - **Removing it all:** `vibe uninstall all` (or `claude`, `codex`, `cursor`, `git` one at a time).
 
-vibe's own state lives in `~/.vibe-team` (`%USERPROFILE%\.vibe-team` on Windows): one session file per clone, plus short-lived shell snapshots. Set `VIBE_HOME` to move it, but set it where your agents run too, not just in one terminal. Otherwise their hooks won't find the session.
+vibe's own state lives in `~/.vibe-team` (`%USERPROFILE%\.vibe-team` on Windows): one session file per clone, the background hub's log in `hubs/`, and short-lived shell snapshots. Set `VIBE_HOME` to move it, but set it where your agents run too, not just in one terminal. Otherwise their hooks won't find the session.
+
+Output is coloured when it goes to a terminal. Set `NO_COLOR=1` to turn colour off; piped output and `--json` are always plain.
 
 ## Rules worth knowing
 

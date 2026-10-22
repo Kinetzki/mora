@@ -8,7 +8,6 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
-	"text/tabwriter"
 	"time"
 
 	"vibe-team/internal/api"
@@ -70,74 +69,78 @@ func runStatus(ctx context.Context, env *Env, args []string) error {
 }
 
 func renderStatus(env *Env, st api.StatusResponse) {
-	printf(env, "Session %s hosted by %s. Cross-branch edits: %s. Integration branch: %s.\n", st.SessionID, st.HostName, st.CrossBranch, st.IntegrationBranch)
+	s := env.out()
+	printf(env, "%s hosted by %s. Cross-branch edits: %s. Integration branch: %s.\n",
+		s.bold("Session "+st.SessionID), s.bold(st.HostName), st.CrossBranch, st.IntegrationBranch)
 	var people []string
 	for _, g := range st.Guests {
 		p := g.Name
 		switch {
 		case g.Name == st.You:
-			p += " (you)"
+			p = s.cyan(p + " (you)")
 		case g.Host:
 			p += " (host)"
 		}
 		if !g.Hooks {
-			p += " [no agent hooks yet]"
+			p += " " + s.yellow("[no agent hooks yet]")
 		}
 		people = append(people, p)
 	}
-	printf(env, "People: %s\n\n", strings.Join(people, ", "))
+	printf(env, "%s %s\n\n", s.bold("People:"), strings.Join(people, ", "))
 	if len(st.Leases) == 0 {
 		printf(env, "Nobody holds any file.\n")
 	} else {
-		tw := tabwriter.NewWriter(env.Stdout, 0, 4, 2, ' ', 0)
-		fmt.Fprintln(tw, "FILE\tHOLDER\tBRANCH\tSTATE\tHELD\tLEFT\tINTENT")
+		rows := [][]cell{{{"FILE", s.bold}, {"HOLDER", s.bold}, {"BRANCH", s.bold}, {"STATE", s.bold}, {"HELD", s.bold}, {"LEFT", s.bold}, {"INTENT", s.bold}}}
 		for _, l := range st.Leases {
-			stateText := "held"
+			state := cell{"held", s.green}
 			switch {
 			case l.Parked:
-				stateText = "parked"
+				state = cell{"parked", s.magenta}
 			case l.Edited:
-				stateText = "editing"
+				state = cell{"editing", s.yellow}
 			}
 			if l.Waiting > 0 {
-				stateText += fmt.Sprintf(" (%d waiting)", l.Waiting)
+				state.text += fmt.Sprintf(" (%d waiting)", l.Waiting)
 			}
-			holder := l.Name
+			holder := cell{l.Name, nil}
+			if l.Name == st.You {
+				holder.paint = s.cyan
+			}
 			if l.Instance != "" {
-				holder += " (" + l.Instance + ")" // which of their running agents, such as "claude 2"
+				holder.text += " (" + l.Instance + ")" // which of their running agents, such as "claude 2"
 			}
-			fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\t%s\n", l.Path, holder, l.Branch, stateText, dur(l.HeldSecs), dur(l.LeftSecs), l.Intent)
+			rows = append(rows, []cell{{l.Path, nil}, holder, {l.Branch, s.dim}, state, {dur(l.HeldSecs), s.dim}, {dur(l.LeftSecs), s.dim}, {l.Intent, nil}})
 		}
-		tw.Flush()
+		printTable(env.Stdout, rows)
 	}
 	if len(st.Plans) > 0 {
-		printf(env, "\nPlans:\n")
+		printf(env, "\n%s\n", s.bold("Plans:"))
 		for _, p := range st.Plans {
-			printf(env, "  %s: %s (%s)\n", p.Name, p.Summary, strings.Join(p.Paths, ", "))
+			printf(env, "  %s: %s %s\n", s.bold(p.Name), p.Summary, s.dim("("+strings.Join(p.Paths, ", ")+")"))
 		}
 	}
 	if len(st.Records) > 0 {
-		printf(env, "\nRecent changes:\n")
+		printf(env, "\n%s\n", s.bold("Recent changes:"))
 		for _, r := range st.Records[:min(len(st.Records), 8)] {
-			printf(env, "  %s\n", recordLine(r))
+			printf(env, "  %s\n", recordLine(s, r))
 		}
 	}
 }
 
-func recordLine(r api.Record) string {
-	where := "uncommitted"
+func recordLine(s style, r api.Record) string {
+	where := s.yellow("uncommitted")
 	if r.Commit != "" {
 		where = r.Commit[:min(len(r.Commit), 7)]
 		if r.Pushed {
 			where += ", pushed"
 		}
 	}
-	line := fmt.Sprintf("%s  %s by %s on %s (%s)", r.At.Local().Format("Jan 2 15:04"), r.Path, r.Name, r.Branch, where)
+	line := fmt.Sprintf("%s  %s by %s on %s (%s)", s.dim(r.At.Local().Format("Jan 2 15:04")), s.bold(r.Path), r.Name, r.Branch, where)
 	if r.Summary != "" {
 		line += ": " + r.Summary
 	}
 	if r.Diffstat != "" {
-		line += " [" + r.Diffstat + "]"
+		line += " " + s.dim("["+r.Diffstat+"]")
 	}
 	return line
 }
@@ -194,7 +197,7 @@ func claimOrCheck(ctx context.Context, env *Env, files []string, req api.ClaimRe
 	} else {
 		renderClaim(env, resp, req.DryRun)
 		for _, w := range warnings {
-			warnf(env, "warning: %s\n", w)
+			warnf(env, "%s %s\n", env.errs().yellow("warning:"), w)
 		}
 	}
 	if !resp.Granted {
@@ -204,6 +207,7 @@ func claimOrCheck(ctx context.Context, env *Env, files []string, req api.ClaimRe
 }
 
 func renderClaim(env *Env, resp api.ClaimResponse, dryRun bool) {
+	s := env.out()
 	for _, pr := range resp.Paths {
 		switch pr.Outcome {
 		case "denied":
@@ -212,26 +216,30 @@ func renderClaim(env *Env, resp api.ClaimResponse, dryRun bool) {
 				if h.Parked {
 					state = "parked (uncommitted work, no active agent)"
 				}
-				printf(env, "denied:  %s is %s by %s on %s for %s: %q\n", pr.Path, state, h.Name, h.Branch, dur(h.HeldSecs), h.Intent)
+				printf(env, "%s  %s is %s by %s on %s for %s: %q\n", s.red("denied:"), pr.Path, state, s.bold(h.Name), h.Branch, dur(h.HeldSecs), h.Intent)
 			}
 		case "skipped":
-			printf(env, "skipped: %s (not claimed because another file was denied)\n", pr.Path)
+			printf(env, "%s %s (not claimed because another file was denied)\n", s.yellow("skipped:"), pr.Path)
 		default:
 			verb := map[string]string{"granted": "claimed", "renewed": "renewed", "co-leased": "claimed (also held on another branch)"}[pr.Outcome]
 			if dryRun {
 				verb = map[string]string{"granted": "free", "renewed": "yours", "co-leased": "allowed (held on another branch too)"}[pr.Outcome]
 			}
-			printf(env, "%-8s %s\n", verb+":", pr.Path)
+			paint := s.green
+			if pr.Outcome == "co-leased" {
+				paint = s.yellow
+			}
+			printf(env, "%s %s\n", paint(fmt.Sprintf("%-8s", verb+":")), pr.Path)
 		}
 		for _, w := range pr.Warnings {
-			warnf(env, "warning: %s\n", w)
+			warnf(env, "%s %s\n", env.errs().yellow("warning:"), w)
 		}
 	}
 	if !resp.Granted && !dryRun {
 		printf(env, "Nothing was claimed. You'll see it in vibe watch when the files free up.\n")
 	}
 	for _, e := range resp.Notices.Events {
-		printf(env, "  · %s\n", e.Message)
+		printf(env, "  %s %s\n", s.dim("·"), e.Message)
 	}
 }
 
@@ -267,14 +275,15 @@ func runRelease(ctx context.Context, env *Env, args []string) error {
 	if *asJSON {
 		return printJSON(env, resp)
 	}
+	e := env.errs()
 	switch {
 	case len(resp.Released) > 0:
-		printf(env, "released: %s\n", strings.Join(resp.Released, ", "))
+		printf(env, "%s %s\n", env.out().green("released:"), strings.Join(resp.Released, ", "))
 		if len(resp.Uncommitted) > 0 {
-			warnf(env, "commit and push %s: teammates can't get those changes until you do\n", strings.Join(resp.Uncommitted, ", "))
+			warnf(env, "%s %s: teammates can't get those changes until you do\n", e.yellow("commit and push"), strings.Join(resp.Uncommitted, ", "))
 		}
 		if len(resp.Unpushed) > 0 {
-			warnf(env, "push %s: it's committed, but vibe hasn't seen it pushed\n", strings.Join(resp.Unpushed, ", "))
+			warnf(env, "%s %s: it's committed, but vibe hasn't seen it pushed\n", e.yellow("push"), strings.Join(resp.Unpushed, ", "))
 		}
 	case len(resp.Recorded) > 0:
 		printf(env, "Your leases had already ended; recorded the summary for %s.\n", strings.Join(resp.Recorded, ", "))
@@ -282,7 +291,7 @@ func runRelease(ctx context.Context, env *Env, args []string) error {
 		printf(env, "You held none of those files.\n")
 	}
 	if *summary == "" && len(resp.Released) > 0 {
-		warnf(env, "tip: add --summary \"what changed\" so teammates know what to expect\n")
+		warnf(env, "%s add --summary \"what changed\" so teammates know what to expect\n", e.dim("tip:"))
 	}
 	return nil
 }
@@ -314,7 +323,7 @@ func runUnlock(ctx context.Context, env *Env, args []string) error {
 		printf(env, "Nobody holds %s.\n", strings.Join(paths, ", "))
 		return nil
 	}
-	printf(env, "unlocked: %s\n", strings.Join(resp.Released, ", "))
+	printf(env, "%s %s\n", env.out().green("unlocked:"), strings.Join(resp.Released, ", "))
 	return nil
 }
 
@@ -348,10 +357,10 @@ func runPlan(ctx context.Context, env *Env, args []string) error {
 		printf(env, "Plan announced. Nobody holds or plans those files.\n")
 		return nil
 	}
-	printf(env, "Plan announced. Overlaps:\n")
+	printf(env, "Plan announced. %s\n", env.out().yellow("Overlaps:"))
 	for _, o := range resp.Overlaps {
 		for _, h := range o.Holders {
-			printf(env, "  %s is held by %s on %s: %q\n", o.Path, h.Name, h.Branch, h.Intent)
+			printf(env, "  %s is held by %s on %s: %q\n", o.Path, env.out().bold(h.Name), h.Branch, h.Intent)
 		}
 		for _, p := range o.Planners {
 			printf(env, "  %s is also in %s's plan\n", o.Path, p)
@@ -391,7 +400,7 @@ func runLog(ctx context.Context, env *Env, args []string) error {
 		printf(env, "No recorded changes yet.\n")
 	}
 	for _, r := range resp.Records {
-		printf(env, "%s\n", recordLine(r))
+		printf(env, "%s\n", recordLine(env.out(), r))
 	}
 	return nil
 }
@@ -404,6 +413,6 @@ func runWatch(ctx context.Context, env *Env, args []string) error {
 	if err != nil {
 		return err
 	}
-	printf(env, "Following session %s. Press Ctrl+C to stop.\n", sess.SessionID)
+	printf(env, "%s\n", env.out().dim("Following session "+sess.SessionID+". Press Ctrl+C to stop."))
 	return followFeed(ctx, env, sess.Client(requestTimeout), true)
 }

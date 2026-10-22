@@ -160,7 +160,7 @@ func startHost(t *testing.T, p *person) (link string, done <-chan int) {
 	var out, errOut syncBuffer
 	finished := make(chan int, 1)
 	go func() {
-		finished <- Main(ctx, p.env("", &out, &errOut), []string{"host", "--listen", "127.0.0.1", "--port", "0", "--agents", "none", "--name", p.name})
+		finished <- Main(ctx, p.env("", &out, &errOut), []string{"host", "--foreground", "--listen", "127.0.0.1", "--port", "0", "--agents", "none", "--name", p.name})
 	}()
 	t.Cleanup(func() {
 		cancel()

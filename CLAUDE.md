@@ -84,6 +84,12 @@ go test -run '^$' -fuzz '^FuzzStateInvariants$' -fuzztime 60s ./internal/state  
   - **Fetch, never pull** (`internal/cli/stale.go`): when a teammate's commit for a file isn't in the clone, the hook fetches that one branch (validated name, 2 s, once per commit per 30 s) so the warning can say "pull" or "not pushed yet" for certain. Never add an automatic pull: it would change files under a running agent.
   - Hook command strings (`vibe hook <agent> <event>`) must never change: Codex re-asks for trust when they do.
 - **Repo fingerprint = root commit(s) only.** Including the origin URL would refuse two local clones of one repo.
+- **The hub runs in the background** (`internal/cli/hub_background.go`).
+  - `vibe host` validates, then starts a detached copy of itself as `vibe host --foreground --ready-file <f>`. On Windows that's `CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW`, so child git and claude commands don't flash windows; elsewhere it's `Setsid`.
+  - The child writes `hostInfo` to the ready file once it listens. The parent then prints the banner and wires agents.
+  - Tests inject `Env.StartHub` or pass `--foreground`; never spawn the test binary.
+  - `vibe end` clears the session of a hub that died.
+- **Colour.** Use `env.out()` / `env.errs()` (`style.go`). They are off unless that stream is a terminal and `NO_COLOR`/`TERM=dumb` are unset. Tables use `printTable`, which aligns by plain-text width; `text/tabwriter` counts escape codes and misaligns.
 
 ### Rules `internal/state` enforces
 

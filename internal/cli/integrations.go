@@ -99,7 +99,7 @@ func installIntegrations(env *Env, sess *client.Session, repo *gitx.Repo, which,
 		agents = splitList(which)
 	}
 	if len(agents) > 0 {
-		printf(env, "\nWiring agents: %s\n", strings.Join(agents, ", "))
+		printf(env, "\n%s %s\n", env.out().bold("Wiring agents:"), strings.Join(agents, ", "))
 	}
 	for _, name := range agents {
 		a, err := adapters.Get(name)
@@ -109,12 +109,10 @@ func installIntegrations(env *Env, sess *client.Session, repo *gitx.Repo, which,
 		}
 		changes, err := a.Install(agentEnv(env, sess, claudeMCP))
 		if err != nil {
-			warnf(env, "  %s: %v\n", name, err)
+			warnf(env, "  %s %v\n", env.errs().red(name+":"), err)
 			continue
 		}
-		for _, c := range changes {
-			printf(env, "  %s: %s\n", name, c)
-		}
+		printChanges(env, name, changes)
 	}
 	if gitHooks {
 		installGitHooks(env, repo)
@@ -150,7 +148,7 @@ func installGitHooks(env *Env, repo *gitx.Repo) {
 		}
 	}
 	if len(names) > 0 {
-		printf(env, "  git: installed %s hooks (they warn, never block)\n", strings.Join(names, ", "))
+		printf(env, "  %s installed %s hooks (they warn, never block)\n", env.out().cyan("git:"), strings.Join(names, ", "))
 	}
 }
 
@@ -176,7 +174,7 @@ func followFeed(ctx context.Context, env *Env, c *client.Client, backlog bool) e
 		case client.IsSessionGone(err):
 			return err
 		case err != nil:
-			warnf(env, "%s  (hub unreachable; retrying)\n", time.Now().Format("15:04"))
+			warnf(env, "%s  %s\n", time.Now().Format("15:04"), env.errs().yellow("(hub unreachable; retrying)"))
 		default:
 			events := feed.Events
 			if first && backlog {
@@ -185,10 +183,10 @@ func followFeed(ctx context.Context, env *Env, c *client.Client, backlog bool) e
 				events = nil
 			}
 			for _, e := range events {
-				printf(env, "%s  %s\n", e.At.Local().Format("15:04"), e.Message)
+				printf(env, "%s\n", eventLine(env.out(), e))
 			}
 			if feed.Gap && !first {
-				printf(env, "(some events were dropped)\n")
+				printf(env, "%s\n", env.out().yellow("(some events were dropped)"))
 			}
 			after, first = feed.Last, false
 		}
