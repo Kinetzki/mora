@@ -14,6 +14,17 @@ import (
 // unchanged, so --json, logs and scripts see plain text.
 type style struct{ on bool }
 
+const (
+	ansiReset   = "\x1b[0m"
+	ansiBold    = "\x1b[1m"
+	ansiDim     = "\x1b[2m"
+	ansiCyan    = "\x1b[36m"
+	ansiGreen   = "\x1b[32m"
+	ansiYellow  = "\x1b[33m"
+	ansiRed     = "\x1b[31m"
+	ansiMagenta = "\x1b[35m"
+)
+
 func (s style) paint(code, text string) string {
 	if !s.on || text == "" {
 		return text

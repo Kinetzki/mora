@@ -3,6 +3,7 @@ package cli
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -36,12 +37,14 @@ func hostInBackground(ctx context.Context, env *Env, repo *gitx.Repo, args []str
 	if start == nil {
 		start = startDetachedHub
 	}
-	exited, err := start(append(slices.Clone(args), "--foreground", "--ready-file", readyPath), logPath)
+	// The hub runs in the clone's root, not wherever vibe host was typed: on
+	// Windows a running process's working directory can't be deleted.
+	hub, err := start(repo.Root, append(slices.Clone(args), "--foreground", "--ready-file", readyPath), logPath)
 	if err != nil {
 		return fmt.Errorf("couldn't start the hub in the background: %w", err)
 	}
 
-	info, err := waitForHub(ctx, readyPath, exited)
+	info, err := waitForHub(ctx, readyPath, hub)
 	if err != nil {
 		if out, readErr := os.ReadFile(logPath); readErr == nil && len(out) > 0 {
 			warnf(env, "%s", out)
@@ -64,9 +67,26 @@ func hostInBackground(ctx context.Context, env *Env, repo *gitx.Repo, args []str
 	return nil
 }
 
-// waitForHub waits until the background hub reports it is listening, it
-// exits, or the wait runs out.
-func waitForHub(ctx context.Context, readyPath string, exited <-chan error) (hostInfo, error) {
+// hubProcess is a background hub that vibe host started.
+type hubProcess struct {
+	exited <-chan error // receives its exit
+	kill   func()
+}
+
+// abandon kills a hub that vibe host gave up on while it was starting, and
+// waits briefly for it to go, so it can't come up later with no agents wired.
+func (h *hubProcess) abandon() {
+	h.kill()
+	select {
+	case <-h.exited:
+	case <-time.After(5 * time.Second):
+	}
+}
+
+// waitForHub waits until the background hub reports it is listening. If it
+// exits first, the wait runs out or ctx ends, the start has failed and the
+// hub is stopped.
+func waitForHub(ctx context.Context, readyPath string, hub *hubProcess) (hostInfo, error) {
 	deadline := time.After(hubStartTimeout)
 	tick := time.NewTicker(100 * time.Millisecond)
 	defer tick.Stop()
@@ -80,20 +100,22 @@ func waitForHub(ctx context.Context, readyPath string, exited <-chan error) (hos
 			return info, nil
 		}
 		select {
-		case err := <-exited:
+		case err := <-hub.exited:
 			return hostInfo{}, fmt.Errorf("the hub stopped while starting (%v)", err)
 		case <-deadline:
-			return hostInfo{}, fmt.Errorf("the hub didn't start within %s", hubStartTimeout)
+			hub.abandon()
+			return hostInfo{}, fmt.Errorf("the hub didn't start within %s, so vibe stopped it", hubStartTimeout)
 		case <-ctx.Done():
-			return hostInfo{}, fmt.Errorf("stopped waiting for the hub; it may still be starting: check with vibe status, stop it with vibe end")
+			hub.abandon()
+			return hostInfo{}, errors.New("canceled; vibe stopped the hub it was starting")
 		case <-tick.C:
 		}
 	}
 }
 
-// startDetachedHub runs this binary as `vibe host <args>` in its own process
-// group, outliving this terminal, with its output in logPath.
-func startDetachedHub(args []string, logPath string) (<-chan error, error) {
+// startDetachedHub runs this binary as `vibe host <args>` in dir and in its
+// own process group, outliving this terminal, with its output in logPath.
+func startDetachedHub(dir string, args []string, logPath string) (*hubProcess, error) {
 	exe, err := os.Executable()
 	if err != nil {
 		return nil, err
@@ -104,6 +126,7 @@ func startDetachedHub(args []string, logPath string) (<-chan error, error) {
 	}
 	defer log.Close() // the hub keeps its own handle
 	cmd := exec.Command(exe, append([]string{"host"}, args...)...)
+	cmd.Dir = dir
 	cmd.Stdout, cmd.Stderr = log, log
 	cmd.SysProcAttr = detachedProcess()
 	if err := cmd.Start(); err != nil {
@@ -111,5 +134,6 @@ func startDetachedHub(args []string, logPath string) (<-chan error, error) {
 	}
 	exited := make(chan error, 1)
 	go func() { exited <- cmd.Wait() }()
-	return exited, nil
+	kill := func() { _ = cmd.Process.Kill() } // fails only if it already exited
+	return &hubProcess{exited: exited, kill: kill}, nil
 }

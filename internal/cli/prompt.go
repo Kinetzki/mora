@@ -30,33 +30,28 @@ type option struct {
 
 var errCanceled = errors.New("canceled")
 
-// newPrompter picks the arrow-key UI when both ends are a terminal.
-func newPrompter(in *os.File, out io.Writer, outIsTTY bool) prompter {
+// newPrompter picks the arrow-key UI when both ends are a terminal that
+// takes escape codes; color is false under NO_COLOR.
+func newPrompter(in *os.File, out io.Writer, outIsTTY, color bool) prompter {
 	if outIsTTY && term.IsTerminal(int(in.Fd())) {
-		return &ttyPrompter{in: in, out: out}
+		return &ttyPrompter{in: in, out: out, s: style{color}}
 	}
 	return &linePrompter{in: bufio.NewReader(in), out: out}
 }
 
 const (
-	ansiReset   = "\x1b[0m"
-	ansiBold    = "\x1b[1m"
-	ansiDim     = "\x1b[2m"
-	ansiCyan    = "\x1b[36m"
-	ansiGreen   = "\x1b[32m"
-	ansiYellow  = "\x1b[33m"
-	ansiRed     = "\x1b[31m"
-	ansiMagenta = "\x1b[35m"
-	hideCursor  = "\x1b[?25l"
-	showCursor  = "\x1b[?25h"
-	clearDown   = "\x1b[J"
+	hideCursor = "\x1b[?25l"
+	showCursor = "\x1b[?25h"
+	clearDown  = "\x1b[J"
 )
 
 // ttyPrompter draws Vite-style menus: arrow keys (or j/k) move, space
-// toggles, enter confirms, Ctrl+C or Esc cancels.
+// toggles, enter confirms, Ctrl+C or Esc cancels. Nothing depends on colour
+// alone: the cursor row has a pointer, and a default sits after the caret.
 type ttyPrompter struct {
 	in  *os.File
 	out io.Writer
+	s   style
 	// raw switches the terminal to raw mode and returns how to undo it;
 	// nil uses golang.org/x/term. Tests replace it.
 	raw func() (restore func(), err error)
@@ -175,37 +170,31 @@ func (f *frame) draw(lines []string) {
 }
 
 func (p *ttyPrompter) Intro(title string) {
-	fmt.Fprintf(p.out, "\n%s┌%s  %s%s%s\n%s│%s\n", ansiDim, ansiReset, ansiBold, title, ansiReset, ansiDim, ansiReset)
+	fmt.Fprintf(p.out, "\n%s  %s\n%s\n", p.s.dim("┌"), p.s.bold(title), p.s.dim("│"))
 }
 
 func (p *ttyPrompter) Outro(text string) {
-	fmt.Fprintf(p.out, "%s└%s  %s\n\n", ansiDim, ansiReset, text)
+	fmt.Fprintf(p.out, "%s  %s\n\n", p.s.dim("└"), text)
 }
 
 // done replaces an answered question with its one-line summary.
 func (p *ttyPrompter) done(f *frame, title, answer string) {
-	f.draw([]string{
-		fmt.Sprintf("%s◇%s  %s", ansiGreen, ansiReset, title),
-		fmt.Sprintf("%s│%s  %s%s%s", ansiDim, ansiReset, ansiDim, answer, ansiReset),
-		fmt.Sprintf("%s│%s", ansiDim, ansiReset),
-	})
+	f.draw([]string{p.s.green("◇") + "  " + title, p.s.dim("│") + "  " + p.s.dim(answer), p.s.dim("│")})
 }
 
 func (p *ttyPrompter) canceled(f *frame, title string) error {
-	f.draw([]string{fmt.Sprintf("%s■%s  %s", ansiRed, ansiReset, title), fmt.Sprintf("%s│%s  %sCanceled%s", ansiDim, ansiReset, ansiDim, ansiReset)})
+	f.draw([]string{p.s.red("■") + "  " + title, p.s.dim("│") + "  " + p.s.dim("Canceled")})
 	return errCanceled
 }
 
-func optionLine(o option, active bool, mark string) string {
-	label := o.Label
+func (p *ttyPrompter) optionLine(o option, active bool, mark string) string {
+	pointer, label := " ", p.s.dim(o.Label)
 	if active {
-		label = ansiCyan + label + ansiReset
-	} else {
-		label = ansiDim + label + ansiReset
+		pointer, label = p.s.cyan("›"), p.s.cyan(o.Label)
 	}
-	line := fmt.Sprintf("%s│%s  %s %s", ansiDim, ansiReset, mark, label)
+	line := p.s.dim("│") + " " + pointer + " " + mark + " " + label
 	if o.Hint != "" {
-		line += "  " + ansiDim + o.Hint + ansiReset
+		line += "  " + p.s.dim(o.Hint)
 	}
 	return line
 }
@@ -215,15 +204,15 @@ func (p *ttyPrompter) Select(title string, opts []option, def int) (int, error) 
 	f := &frame{out: p.out}
 	err := p.interactive(func() error {
 		for {
-			lines := []string{fmt.Sprintf("%s◆%s  %s", ansiCyan, ansiReset, title)}
+			lines := []string{p.s.cyan("◆") + "  " + title}
 			for i, o := range opts {
-				mark := ansiDim + "○" + ansiReset
+				mark := p.s.dim("○")
 				if i == cur {
-					mark = ansiGreen + "●" + ansiReset
+					mark = p.s.green("●")
 				}
-				lines = append(lines, optionLine(o, i == cur, mark))
+				lines = append(lines, p.optionLine(o, i == cur, mark))
 			}
-			lines = append(lines, fmt.Sprintf("%s└%s", ansiCyan, ansiReset))
+			lines = append(lines, p.s.cyan("└"))
 			f.draw(lines)
 			k, r, err := p.readKey()
 			switch {
@@ -248,15 +237,15 @@ func (p *ttyPrompter) MultiSelect(title, help string, opts []option, def []bool)
 	f := &frame{out: p.out}
 	err := p.interactive(func() error {
 		for {
-			lines := []string{fmt.Sprintf("%s◆%s  %s %s(%s)%s", ansiCyan, ansiReset, title, ansiDim, help, ansiReset)}
+			lines := []string{p.s.cyan("◆") + "  " + title + " " + p.s.dim("("+help+")")}
 			for i, o := range opts {
-				mark := ansiDim + "◻" + ansiReset
+				mark := p.s.dim("◻")
 				if sel[i] {
-					mark = ansiGreen + "◼" + ansiReset
+					mark = p.s.green("◼")
 				}
-				lines = append(lines, optionLine(o, i == cur, mark))
+				lines = append(lines, p.optionLine(o, i == cur, mark))
 			}
-			lines = append(lines, fmt.Sprintf("%s└%s", ansiCyan, ansiReset))
+			lines = append(lines, p.s.cyan("└"))
 			f.draw(lines)
 			k, r, err := p.readKey()
 			switch {
@@ -288,15 +277,15 @@ func (p *ttyPrompter) Text(title, def string, validate func(string) error) (stri
 	f := &frame{out: p.out}
 	err := p.interactive(func() error {
 		for {
-			shown := string(value)
-			if shown == "" && def != "" {
-				shown = ansiDim + def + ansiReset
+			field := string(value) + p.s.dim("█")
+			if len(value) == 0 && def != "" {
+				field = p.s.dim("█" + def) // after the caret, so it reads as a default without colour too
 			}
-			lines := []string{fmt.Sprintf("%s◆%s  %s", ansiCyan, ansiReset, title), fmt.Sprintf("%s│%s  %s%s█%s", ansiCyan, ansiReset, shown, ansiDim, ansiReset)}
+			lines := []string{p.s.cyan("◆") + "  " + title, p.s.cyan("│") + "  " + field}
 			if problem != "" {
-				lines = append(lines, fmt.Sprintf("%s└  %s%s", ansiYellow, problem, ansiReset))
+				lines = append(lines, p.s.yellow("└  "+problem))
 			} else {
-				lines = append(lines, fmt.Sprintf("%s└%s", ansiCyan, ansiReset))
+				lines = append(lines, p.s.cyan("└"))
 			}
 			f.draw(lines)
 			k, r, err := p.readKey()

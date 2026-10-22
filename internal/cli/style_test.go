@@ -52,6 +52,21 @@ func TestStatusColorsKeepColumnsAligned(t *testing.T) {
 	}
 }
 
+func TestMenusWithoutColourStillShowTheCursor(t *testing.T) {
+	var out bytes.Buffer
+	p := ttyHarness(t, "j\r")
+	p.out = &out
+	if _, err := p.MultiSelect("Agents", "space toggles", []option{{Label: "Claude"}, {Label: "Codex"}}, []bool{false, false}); err != nil {
+		t.Fatal(err)
+	}
+	if ansiRE.MatchString(out.String()) {
+		t.Fatalf("colour with colour off:\n%q", out.String())
+	}
+	if !strings.Contains(out.String(), "› ◻ Codex") {
+		t.Fatalf("no pointer on the cursor row:\n%s", out.String())
+	}
+}
+
 func TestColorAllowed(t *testing.T) {
 	env := func(vars map[string]string) func(string) string { return func(k string) string { return vars[k] } }
 	if !colorAllowed(env(nil)) || colorAllowed(env(map[string]string{"NO_COLOR": "1"})) || colorAllowed(env(map[string]string{"TERM": "dumb"})) {

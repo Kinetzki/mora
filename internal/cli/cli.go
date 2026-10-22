@@ -45,13 +45,13 @@ type Env struct {
 	Now      func() time.Time
 	Home     string // vibe's state directory
 	UserHome string // the user's home, for agent configs
-	IsTTY    bool   // stdout is a terminal: screen refresh is allowed
+	IsTTY    bool   // stdout is a terminal that takes escape codes: screen refresh is allowed
 	Color    bool   // colour stdout: a terminal, and NO_COLOR isn't set
 	ColorErr bool   // colour stderr, likewise
 	Prompt   prompter
-	// StartHub starts `vibe host <args>` as a background process writing to
-	// logPath, and reports its exit. nil means a detached copy of this binary.
-	StartHub func(args []string, logPath string) (exited <-chan error, err error)
+	// StartHub starts `vibe host <args>` in dir as a background process
+	// writing to logPath. nil means a detached copy of this binary.
+	StartHub func(dir string, args []string, logPath string) (*hubProcess, error)
 	// AgentID names the running coding agent this process works for (see
 	// agentproc); nil or "" when unknown. Hooks and vibe mcp send it.
 	AgentID func() string
@@ -71,13 +71,14 @@ func OSEnv() (*Env, error) {
 		return nil, err
 	}
 	userHome, _ := os.UserHomeDir()
-	isTTY, errTTY := isTerminal(os.Stdout), isTerminal(os.Stderr)
-	if isTTY || errTTY {
-		enableTerminalOutput()
-	}
+	// Menus and screen refresh move the cursor, which a dumb terminal or a
+	// console too old for escape codes can't do: those get plain text, as a
+	// pipe does.
+	dumb := os.Getenv("TERM") == "dumb"
+	isTTY, errTTY := !dumb && terminalOutput(os.Stdout), !dumb && terminalOutput(os.Stderr)
 	colors := colorAllowed(os.Getenv)
 	return &Env{
-		Prompt:   newPrompter(os.Stdin, os.Stdout, isTTY),
+		Prompt:   newPrompter(os.Stdin, os.Stdout, isTTY, colors),
 		Stdin:    os.Stdin,
 		Stdout:   os.Stdout,
 		Stderr:   os.Stderr,
@@ -92,11 +93,6 @@ func OSEnv() (*Env, error) {
 		ColorErr: errTTY && colors,
 		AgentID:  agentproc.ID,
 	}, nil
-}
-
-func isTerminal(f *os.File) bool {
-	fi, err := f.Stat()
-	return err == nil && fi.Mode()&os.ModeCharDevice != 0
 }
 
 type command struct {

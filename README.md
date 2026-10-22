@@ -285,7 +285,7 @@ Open Claude Code in each clone to see real agents coordinate. For Codex and Curs
 
 vibe's own state lives in `~/.vibe-team` (`%USERPROFILE%\.vibe-team` on Windows): one session file per clone, the background hub's log in `hubs/`, and short-lived shell snapshots. Set `VIBE_HOME` to move it, but set it where your agents run too, not just in one terminal. Otherwise their hooks won't find the session.
 
-Output is coloured when it goes to a terminal. Set `NO_COLOR=1` to turn colour off; piped output and `--json` are always plain.
+Output is coloured when it goes to a terminal. Set `NO_COLOR=1` to turn colour off, including in `vibe init`'s menus; piped output and `--json` are always plain.
 
 ## Rules worth knowing
 

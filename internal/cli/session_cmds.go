@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"os/user"
 	"runtime"
@@ -448,9 +449,11 @@ func runEnd(ctx context.Context, env *Env, args []string) error {
 		return err
 	}
 	err = sess.Client(requestTimeout).Do(ctx, http.MethodPost, "/v1/admin/end", nil, nil)
-	if client.IsUnreachable(err) && sess.Host {
+	if client.IsUnreachable(err) && sess.Host && !listening(ctx, sess.HubURL) && ctx.Err() == nil {
 		// The hub is gone (killed, or the machine restarted): only its
 		// session file is left, and it would make this clone look joined.
+		// A hub that is slow, or a request cut short by Ctrl+C, keeps it:
+		// removing it would leave a running hub nothing can stop.
 		if err := sess.Remove(); err != nil {
 			return err
 		}
@@ -462,6 +465,21 @@ func runEnd(ctx context.Context, env *Env, args []string) error {
 	}
 	printf(env, "%s\n", env.out().green("Session ended."))
 	return nil
+}
+
+// listening reports whether anything accepts connections at hubURL: a hub
+// that answers too slowly still does, a dead one doesn't.
+func listening(ctx context.Context, hubURL string) bool {
+	u, err := url.Parse(hubURL)
+	if err != nil {
+		return false
+	}
+	conn, err := (&net.Dialer{Timeout: time.Second}).DialContext(ctx, "tcp", u.Host)
+	if err != nil {
+		return false
+	}
+	conn.Close()
+	return true
 }
 
 func runInvite(ctx context.Context, env *Env, args []string) error {

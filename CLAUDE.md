@@ -86,10 +86,14 @@ go test -run '^$' -fuzz '^FuzzStateInvariants$' -fuzztime 60s ./internal/state  
 - **Repo fingerprint = root commit(s) only.** Including the origin URL would refuse two local clones of one repo.
 - **The hub runs in the background** (`internal/cli/hub_background.go`).
   - `vibe host` validates, then starts a detached copy of itself as `vibe host --foreground --ready-file <f>`. On Windows that's `CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW`, so child git and claude commands don't flash windows; elsewhere it's `Setsid`.
-  - The child writes `hostInfo` to the ready file once it listens. The parent then prints the banner and wires agents.
+  - The child runs in the clone's root (a Windows process's working directory can't be deleted) and writes `hostInfo` to the ready file once it listens. The parent then prints the banner and wires agents.
+  - If the parent gives up (30 s, or Ctrl+C), it kills the child, so no hub comes up later unannounced.
   - Tests inject `Env.StartHub` or pass `--foreground`; never spawn the test binary.
-  - `vibe end` clears the session of a hub that died.
-- **Colour.** Use `env.out()` / `env.errs()` (`style.go`). They are off unless that stream is a terminal and `NO_COLOR`/`TERM=dumb` are unset. Tables use `printTable`, which aligns by plain-text width; `text/tabwriter` counts escape codes and misaligns.
+  - `vibe end` clears the session of a hub that died, but only when nothing listens on its port and the request wasn't cancelled. A slow hub must keep its session file, or nothing could stop it.
+- **Colour.** Use `env.out()` / `env.errs()` (`style.go`). They are off unless that stream is a terminal that takes escape codes and `NO_COLOR`/`TERM=dumb` are unset.
+  - `terminalOutput` turns on escape codes in Windows consoles and reports whether that worked; a console that can't counts as plain, like a pipe.
+  - Tables use `printTable`, which aligns by plain-text width; `text/tabwriter` counts escape codes and misaligns.
+  - `vibe init`'s menus follow `NO_COLOR` too, and never rely on colour alone: a pointer marks the cursor row, and a default shows after the caret.
 
 ### Rules `internal/state` enforces
 
