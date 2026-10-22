@@ -200,6 +200,85 @@ func TestAnAgentHearsWhatItsOtherAgentsDo(t *testing.T) {
 	}
 }
 
+func TestABusyAgentKeepsAllItsFiles(t *testing.T) {
+	f := newFixture(t)
+	edit := func(inst InstanceID, sess SessionID, path string) {
+		t.Helper()
+		if _, err := f.s.Claim(f.now, ClaimRequest{Guest: "alice", Session: sess, Instance: inst, Agent: "claude", Branch: "main", Paths: refs(path), Edit: true}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	edit(window1, "conv-1", "early.tsx")
+	edit("", "conv-x", "no-id.tsx") // an agent whose process couldn't be told, known by its session
+
+	// Both agents keep working on other files for twice the idle time.
+	for range 6 {
+		f.tick(5 * time.Minute)
+		if err := f.s.AgentActive(f.now, "alice", window1, "conv-1"); err != nil {
+			t.Fatal(err)
+		}
+		if err := f.s.AgentActive(f.now, "alice", "", "conv-x"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, path := range []string{"early.tsx", "no-id.tsx"} {
+		if l := f.lease("alice", path); l == nil || l.Parked {
+			t.Fatalf("%s = %+v; a busy agent's early file was let go", path, l)
+		}
+	}
+	if res := f.agentClaim(window2, "x", "early.tsx"); res.Granted {
+		t.Fatal("another window took a file the busy agent still holds")
+	}
+
+	// Once the agent really stops, its edited file parks, and the message says why.
+	f.tick(f.s.Config().ActiveTTL + time.Second)
+	if l := f.lease("alice", "early.tsx"); l == nil || !l.Parked {
+		t.Fatalf("early.tsx = %+v after its agent went idle, want parked", l)
+	}
+	var parked []string
+	for e := range f.s.feed.after(0) {
+		if e.Type == EventLeaseParked {
+			parked = append(parked, e.Message)
+		}
+	}
+	if len(parked) == 0 || !strings.HasPrefix(parked[0], "alice (claude 1)'s uncommitted changes to early.tsx stay held (parked): its agent did nothing for 15m.") {
+		t.Fatalf("parked events = %q", parked)
+	}
+}
+
+func TestACommitLeavesALiveAgentsFiles(t *testing.T) {
+	f := newFixture(t)
+	if err := f.s.StartSession(f.now, "alice", "conv-2", window2, "claude", "main"); err != nil {
+		t.Fatal(err)
+	}
+	f.agentClaim(window2, "bidding", "package.json") // through MCP: no session attached to the lease
+
+	// Window 1 commits the file along with its own work.
+	if released := f.commit("alice", "c0ffee1", "package.json"); len(released) != 0 {
+		t.Fatalf("commit released %v while window 2 is still working", released)
+	}
+	if l := f.lease("alice", "package.json"); l == nil || l.Instance != window2 {
+		t.Fatalf("lease = %+v, want it still with window 2", l)
+	}
+
+	// Once window 2's conversation is over, a commit does release its files.
+	f.s.EndSession(f.now, "alice", "conv-2")
+	f.tick(f.s.Config().Grace + time.Second) // its untouched lease also ends with the agent
+	f.agentClaim(window1, "x", "package.json")
+	f.s.EndSession(f.now, "alice", "conv-1")
+	if released := f.commit("alice", "c0ffee2", "package.json"); len(released) != 1 {
+		t.Fatalf("commit released %v; an agent with no conversation left should let go", released)
+	}
+}
+
+func TestShortDur(t *testing.T) {
+	for d, want := range map[time.Duration]string{15 * time.Minute: "15m", 4 * time.Hour: "4h", 90 * time.Minute: "1h30m", 29 * time.Second: "0m"} {
+		if got := shortDur(d); got != want {
+			t.Errorf("shortDur(%v) = %q, want %q", d, got, want)
+		}
+	}
+}
+
 func TestAgentLabelsAndEventsNameTheWindow(t *testing.T) {
 	f := newFixture(t)
 	f.agentClaim(window1, "backend", "a.go")

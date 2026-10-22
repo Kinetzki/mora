@@ -20,13 +20,15 @@ type proc struct {
 	start     int64
 }
 
-// shells run hook commands on an agent's behalf; the agent is above them.
+// shells run commands on an agent's behalf, and so does git when it runs its
+// hooks (hook <- sh <- sh <- git <- git <- bash <- claude on Windows); the
+// agent is above them.
 var shells = map[string]bool{
 	"sh": true, "bash": true, "zsh": true, "dash": true, "ksh": true, "mksh": true, "fish": true,
-	"csh": true, "tcsh": true, "cmd": true, "powershell": true, "pwsh": true, "env": true,
+	"csh": true, "tcsh": true, "cmd": true, "powershell": true, "pwsh": true, "env": true, "git": true,
 }
 
-const maxDepth = 8
+const maxDepth = 12
 
 // ID returns "<program>:<pid>:<start time>" for the agent this process works
 // for, or "" when it can't tell.

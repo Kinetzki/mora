@@ -31,7 +31,10 @@ This document fixes the runtime flow, the lease state machine, the per-agent hoo
   - A lease records which agent holds it. The guest's other live agents are denied it on every branch, because they share a clone.
   - Calls for the developer (people, git hooks, shell diffs, rehydrate) carry no agent. Those calls are never blocked by the developer's own agents, and the leases they take pass to the first agent that touches them.
 - **The hub is the only clock.** Deadlines use **wall-clock** time (Go's monotonic clock may not advance while a Windows or macOS host sleeps). Clients send durations, never timestamps.
-- **What renews a lease.** Only the owner's claim, pre-edit, post-edit, shell-diff and release calls renew it. Feed polling and `check_workspace_intents` never do. Each lease also has a max age.
+- **What renews a lease.** Activity of the agent holding it.
+  - Every hook call, and every MCP claim, release and plan, renews **all** of that agent's leases, not only the file it touched. A long task keeps the files it edited first, and a lease idles out only when its agent has really done nothing for the idle time.
+  - Feed polling and `check_workspace_intents` never renew.
+  - Each lease also has a max age.
 - **The hub never receives prompts, diffs or file contents.** It sees paths, intents, summaries, shas, blob ids and diffstat counts only.
 - **Correctness comes from lease state.** Every claim and hook response carries it; notices are hints.
 - **Hook command strings never change between versions.** Codex re-trust is keyed on the hook hash. `vibe hook …` exits 0 in under 50 ms when the repo has no session, because committed hooks run for every cloner and in CI.
@@ -134,7 +137,8 @@ This document fixes the runtime flow, the lease state machine, the per-agent hoo
 - **pre-commit**: staged files held by another guest → warning (host config can switch to block).
 - **post-commit**: `POST /v1/git/commit {sha, branch, files:[{path, blob}]}`.
   - Attaches the commit and blob to my change records and leases.
-  - If the lease came from an agent and none of its sessions is still live, release it (the work is now fetchable). Leases taken with `vibe agent claim` stay until released or until their `--for` time ends.
+  - If the lease came from an agent that is no longer live, release it (the work is now fetchable). Live means a live session is attached to the lease, or the holding agent still has a live conversation. In a shared clone, one agent's commit can include a working sibling's files, and those stay with the sibling. Leases taken with `vibe agent claim` stay until released or until their `--for` time ends.
+- **pre-commit, run by an agent**: git hooks send the agent id. If the hub knows that agent, the check warns about staged files another agent in the clone holds, the files a `git add -A` would sweep up. A person's terminal is unknown to the hub and acts for the developer, so it gets no such warning.
 - **pre-push**: marks those records as pushed (best effort) and warns about outgoing files held by others.
 
 ### 8. Session end, leave, kick

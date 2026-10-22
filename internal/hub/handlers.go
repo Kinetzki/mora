@@ -253,7 +253,16 @@ func (h *Hub) handlePreCommit(_ http.ResponseWriter, r *http.Request, m *member)
 	if err := decode(r, &req); err != nil {
 		return nil, err
 	}
-	return h.checkFiles(m, req.Paths)
+	return h.checkFiles(m, req.Paths, h.gitAgent(m, r))
+}
+
+// gitAgent is the agent a git hook ran for, when that agent has called in
+// before; otherwise the commit or push is the developer's own.
+func (h *Hub) gitAgent(m *member, r *http.Request) state.InstanceID {
+	if inst := instanceOf(r.Header); h.st.KnownInstance(m.id, inst) {
+		return inst
+	}
+	return ""
 }
 
 func (h *Hub) handlePrePush(_ http.ResponseWriter, r *http.Request, m *member) (any, error) {
@@ -266,11 +275,13 @@ func (h *Hub) handlePrePush(_ http.ResponseWriter, r *http.Request, m *member) (
 			return nil, err
 		}
 	}
-	return h.checkFiles(m, req.Paths)
+	return h.checkFiles(m, req.Paths, h.gitAgent(m, r))
 }
 
-// checkFiles warns about files in a commit or push that someone else holds.
-func (h *Hub) checkFiles(m *member, raw []string) (api.CheckFilesResponse, error) {
+// checkFiles warns about files in a commit or push that someone else holds:
+// a teammate, or, when an agent runs git, another agent in the same clone,
+// whose unfinished work a `git add -A` sweeps up.
+func (h *Hub) checkFiles(m *member, raw []string, inst state.InstanceID) (api.CheckFilesResponse, error) {
 	var resp api.CheckFilesResponse
 	paths := make([]pathkey.Ref, 0, len(raw))
 	for _, p := range raw {
@@ -279,7 +290,7 @@ func (h *Hub) checkFiles(m *member, raw []string) (api.CheckFilesResponse, error
 		}
 	}
 	for chunk := range slices.Chunk(paths, h.cfg.State.MaxPathsPerCall) {
-		res, err := h.st.Claim(h.cfg.Now(), state.ClaimRequest{Guest: m.id, Paths: chunk, DryRun: true})
+		res, err := h.st.Claim(h.cfg.Now(), state.ClaimRequest{Guest: m.id, Instance: inst, Paths: chunk, DryRun: true})
 		if err != nil {
 			return resp, err
 		}

@@ -108,6 +108,33 @@ func (s *State) StartSession(now time.Time, guest GuestID, id SessionID, inst In
 	return nil
 }
 
+// AgentActive renews every lease one running agent holds whenever it shows
+// a sign of work, so a long task keeps all of its files rather than only the
+// one it touched last. The agent is named by inst; when its process couldn't
+// be told, by its hook session sid. Parked leases stay parked: the agent
+// picks each one up again by touching it, so the lease age limit still holds.
+// Hooks and claims count as work; check_workspace_intents doesn't, so an
+// agent stuck polling the board still lets its files go.
+func (s *State) AgentActive(now time.Time, guest GuestID, inst InstanceID, sid SessionID) error {
+	s.advance(now)
+	if _, err := s.guest(guest); err != nil {
+		return err
+	}
+	if !validInstanceID(inst) || (sid != "" && !validSessionID(sid)) {
+		return fmt.Errorf("%w: bad agent instance or session id", ErrInvalidRequest)
+	}
+	for _, l := range s.leasesOf(guest) {
+		if l.Parked || l.Source != SourceAgent {
+			continue
+		}
+		_, attached := l.Sessions[sid]
+		if (inst != "" && l.Instance == inst) || (inst == "" && sid != "" && attached) {
+			s.renew(now, l)
+		}
+	}
+	return nil
+}
+
 // EndSession starts the grace period after which the session's leases are
 // let go: freed if untouched, parked if edited. Activity from the same
 // session during the grace period revives it, which covers resume.

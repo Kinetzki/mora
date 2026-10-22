@@ -76,6 +76,9 @@ type PlanInput struct {
 
 func (h *Hub) toolClaim(_ context.Context, req *mcp.CallToolRequest, in ClaimInput) (*mcp.CallToolResult, any, error) {
 	return h.tool(req, func(m *member) (string, error) {
+		if err := h.working(m, req); err != nil {
+			return "", err
+		}
 		paths, err := m.parsePaths(in.Paths)
 		if err != nil {
 			return "", err
@@ -116,6 +119,9 @@ func (h *Hub) toolClaim(_ context.Context, req *mcp.CallToolRequest, in ClaimInp
 
 func (h *Hub) toolRelease(_ context.Context, req *mcp.CallToolRequest, in ReleaseInput) (*mcp.CallToolResult, any, error) {
 	return h.tool(req, func(m *member) (string, error) {
+		if err := h.working(m, req); err != nil {
+			return "", err
+		}
 		res, err := h.release(m, api.ReleaseRequest{Paths: in.Paths, All: in.All, Summary: in.Summary}, mcpInstance(req))
 		if err != nil {
 			return "", err
@@ -148,6 +154,9 @@ func (h *Hub) toolCheck(_ context.Context, req *mcp.CallToolRequest, _ CheckInpu
 
 func (h *Hub) toolPlan(_ context.Context, req *mcp.CallToolRequest, in PlanInput) (*mcp.CallToolResult, any, error) {
 	return h.tool(req, func(m *member) (string, error) {
+		if err := h.working(m, req); err != nil {
+			return "", err
+		}
 		overlaps, err := h.plan(m, api.PlanRequest{Paths: in.Paths, Summary: in.Summary})
 		if err != nil {
 			return "", err
@@ -175,6 +184,12 @@ func mcpInstance(req *mcp.CallToolRequest) state.InstanceID {
 		return ""
 	}
 	return instanceOf(req.Extra.Header)
+}
+
+// working records that the calling agent is busy, which renews all its files.
+// Reading the board (check_workspace_intents) doesn't count as work.
+func (h *Hub) working(m *member, req *mcp.CallToolRequest) error {
+	return h.st.AgentActive(h.cfg.Now(), m.id, mcpInstance(req), "")
 }
 
 // mcpBranch is the branch vibe mcp reports the clone is on; "" when unknown,

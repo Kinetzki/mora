@@ -102,16 +102,19 @@ go test -run '^$' -fuzz '^FuzzStateInvariants$' -fuzztime 60s ./internal/state  
    - Notices skip only the reader's own actions, so windows hear each other.
    - After a session ends there is a grace period. Then an untouched lease is freed and an edited one is parked.
    - CLI leases hold for `--for` and ignore sessions and commits.
-3. **Renewal.** Only claims, edit reports and releases renew a lease, and never past `MaxAge`.
-4. **Parking.** A parked lease (edited, no live agent) blocks every branch. It ends on commit, a revert seen in a snapshot, release, leave, kick, force, or `ParkedTTL`.
-5. **Change records.**
+3. **Renewal.** Renewal is per agent, never past `MaxAge`.
+   - Any hook call, and any MCP claim, release or plan, runs `AgentActive`. That renews every non-parked lease of that agent (by instance, else by session), so a long task keeps its early files.
+   - `check_workspace_intents` doesn't renew, so an agent stuck polling lets go.
+4. **Commit release.** A commit frees parked leases, and agent leases whose agent isn't live (`agentLive`: a live session on the lease, or a live conversation of its instance). One agent's `git add -A` must not take a working sibling's files. Git hooks send the agent id, and the hub uses it only for agents it already knows, so a person's terminal acts for the developer. The pre-commit check then warns about a sibling's files.
+5. **Parking.** A parked lease (edited, no live agent) blocks every branch. It ends on commit, a revert seen in a snapshot, release, leave, kick, force, or `ParkedTTL`.
+6. **Change records.**
    - Release, park and commit write per-path records.
    - Commit-then-release keeps the commit.
    - A late release still records the change and notifies the new holder.
    - A snapshot's `Dirty` list is capped by `MaxPathsPerCall`, not the lease limit.
-6. **Branches.** A holder on the caller's branch always blocks. Other branches follow `CrossBranchMode`, with at most one co-lease per branch. A guest's branch falls back to the last one they reported.
-7. **Feed.** The feed is a ring buffer with a per-guest quota and one cursor per (guest, channel). Notices are hints; lease state decides.
-8. **Time.** Every method takes `now`; callers pass wall-clock time.
+7. **Branches.** A holder on the caller's branch always blocks. Other branches follow `CrossBranchMode`, with at most one co-lease per branch. A guest's branch falls back to the last one they reported.
+8. **Feed.** The feed is a ring buffer with a per-guest quota and one cursor per (guest, channel). Notices are hints; lease state decides.
+9. **Time.** Every method takes `now`; callers pass wall-clock time.
 
 ## External constraints (verified 2026-10-22)
 

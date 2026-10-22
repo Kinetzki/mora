@@ -88,7 +88,7 @@ func runSimulation(t *testing.T, data []byte) {
 	}
 	for step := 0; !r.done() && step < 400; step++ {
 		g := simGuests[r.pick(len(simGuests))]
-		op := r.pick(13)
+		op := r.pick(14)
 		var err error
 		switch op {
 		case 0: // claim_scope or vibe claim
@@ -143,6 +143,8 @@ func runSimulation(t *testing.T, data []byte) {
 			} else {
 				_, err = s.MarkPushed(now, g, []string{fmt.Sprintf("%07x", r.pick(step+1)+1)})
 			}
+		case 13: // any hook or tool call from a running agent
+			err = s.AgentActive(now, g, r.instance(), r.session())
 		}
 		if err != nil && !isAllowed(err) {
 			t.Fatalf("step %d, op %d, guest %s: unexpected error %v", step, op, g, err)

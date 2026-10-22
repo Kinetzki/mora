@@ -29,6 +29,7 @@ func runGit(ctx context.Context, env *Env, args []string) error {
 		return nil
 	}
 	c := sess.Client(hookTimeout)
+	c.Agent = env.agentID() // when an agent runs git, the hub warns it about other agents' files it is committing
 	quiet := func(err error) error {
 		if err != nil && !client.IsUnreachable(err) && !client.IsSessionGone(err) {
 			warnf(env, "vibe: %v\n", err)
@@ -86,7 +87,7 @@ func printGitWarnings(env *Env, action string, warnings []string) {
 	if len(warnings) == 0 {
 		return
 	}
-	warnf(env, "vibe: this %s touches files a teammate holds. Coordinate with them; vibe won't block git:\n", action)
+	warnf(env, "vibe: this %s touches files someone else holds: a teammate, or another agent working in this clone. Coordinate with them; vibe won't block git:\n", action)
 	for _, w := range warnings {
 		warnf(env, "  %s\n", w)
 	}

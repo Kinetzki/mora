@@ -554,6 +554,30 @@ func TestTwoAgentWindowsInOneClone(t *testing.T) {
 	if !strings.Contains(got, "alice (claude 1) released src/a.go: done") {
 		t.Fatalf("window 2 wasn't told what window 1 did:\n%s", got)
 	}
+
+	// Window 1 commits with git add -A and sweeps up window 2's unfinished
+	// work. Window 2 is alive (its hooks registered a conversation) and has
+	// claimed src/b.go through MCP only.
+	if code, _, errOut := window2.run(payload("conv-2"), "hook", "claude", "session-start"); code != ExitOK {
+		t.Fatalf("window 2 session-start: exit %d, %s", code, errOut)
+	}
+	callText(t, cs2, "claim_scope", map[string]any{"paths": []string{"src/b.go"}, "intent": "bidding"})
+	writeFile(t, alice.root, "src/b.go", "package src // window 2's work in progress\n")
+	gitCmd(t, alice.root, "add", "-A")
+	if _, _, errOut := window1.run("", "git", "pre-commit"); !strings.Contains(errOut, "src/b.go is held by another agent working in this clone (claude 2)") {
+		t.Fatalf("window 1's pre-commit didn't warn about window 2's file: %q", errOut)
+	}
+	person := *alice
+	person.agent = "code:77:7" // a terminal that never called in: the developer, who isn't warned about their own agents
+	if _, _, errOut := person.run("", "git", "pre-commit"); strings.Contains(errOut, "src/b.go") {
+		t.Fatalf("the developer was warned about their own agent's file: %q", errOut)
+	}
+	gitCmd(t, alice.root, "commit", "-q", "-m", "window 1's commit")
+	window1.mustRun("git", "post-commit")
+	json.Unmarshal([]byte(alice.mustRun("status", "--json")), &st)
+	if !slices.ContainsFunc(st.Leases, func(l api.Lease) bool { return l.Path == "src/b.go" && l.Instance == "claude 2" }) {
+		t.Fatalf("window 1's commit took src/b.go from window 2, which is still working: %+v", st.Leases)
+	}
 }
 
 func TestHookFailsOpenWhenTheHubIsDown(t *testing.T) {

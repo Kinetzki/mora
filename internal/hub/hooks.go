@@ -22,8 +22,15 @@ func (h *Hub) handleHook(_ http.ResponseWriter, r *http.Request, m *member) (any
 	sid := state.SessionID(req.Session)
 	channel := sessionChannel(req.Session)
 	inst := instanceOf(r.Header)
+	event := r.PathValue("event")
+	if event != "session-end" {
+		// Any hook call shows the agent is working, which keeps all its files.
+		if err := h.st.AgentActive(now, m.id, inst, sid); err != nil {
+			return nil, err
+		}
+	}
 
-	switch event := r.PathValue("event"); event {
+	switch event {
 	case "session-start":
 		if err := h.st.StartSession(now, m.id, sid, inst, req.Agent, req.Branch); err != nil {
 			return nil, err

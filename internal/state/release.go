@@ -257,7 +257,9 @@ func (s *State) Commit(now time.Time, req CommitRequest) ([]pathkey.Ref, error) 
 			continue
 		}
 		l.Edited = false
-		if l.Parked || (l.Source == SourceAgent && !s.hasSession(l, false)) {
+		// In a shared clone one agent's commit can sweep up another's files;
+		// a lease whose agent is still working stays with it.
+		if l.Parked || (l.Source == SourceAgent && !s.agentLive(l)) {
 			s.free(now, l, g.ID, EventLockReleased, fmt.Sprintf("%s committed %s in %s", g.Name, f.Path, shortSHA(req.Sha)))
 			released = append(released, f.Path)
 		}

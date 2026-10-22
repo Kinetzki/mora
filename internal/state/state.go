@@ -130,12 +130,29 @@ func (s *State) expireLeases(now time.Time) {
 			}
 			if l.Parked {
 				s.free(now, l, "", EventLeaseExpired, fmt.Sprintf(
-					"%s's parked lease on %s expired; uncommitted work may still be in their clone", s.name(l.Owner), l.Path))
+					"%s's parked lease on %s expired; uncommitted work may still be in their clone", s.who(l), l.Path))
 				continue
 			}
-			s.letGo(now, l, "idle")
+			reason := "its agent did nothing for " + shortDur(s.cfg.ActiveTTL)
+			if !l.Deadline.Before(l.GrantedAt.Add(s.cfg.MaxAge)) {
+				reason = "it reached the " + shortDur(s.cfg.MaxAge) + " lease limit"
+			}
+			s.letGo(now, l, reason)
 		}
 	}
+}
+
+// shortDur renders a duration the way people write it: 15m, 4h, 1h30m.
+func shortDur(d time.Duration) string {
+	d = d.Round(time.Minute)
+	h, m := int(d.Hours()), int(d.Minutes())%60
+	switch {
+	case h == 0:
+		return fmt.Sprintf("%dm", m)
+	case m == 0:
+		return fmt.Sprintf("%dh", h)
+	}
+	return fmt.Sprintf("%dh%dm", h, m)
 }
 
 func (s *State) expireSoftState(now time.Time) {
@@ -166,7 +183,7 @@ func (s *State) letGo(now time.Time, l *Lease, reason string) {
 	case l.Edited:
 		s.park(now, l, reason)
 	default:
-		s.free(now, l, "", EventLeaseExpired, fmt.Sprintf("%s's lease on %s ended: %s", s.name(l.Owner), l.Path, reason))
+		s.free(now, l, "", EventLeaseExpired, fmt.Sprintf("%s's lease on %s ended: %s", s.who(l), l.Path, reason))
 	}
 }
 
@@ -178,8 +195,8 @@ func (s *State) park(now time.Time, l *Lease, reason string) {
 		Type:  EventLeaseParked,
 		Keys:  []string{l.Path.Key()},
 		Paths: []string{l.Path.Display()},
-		Message: fmt.Sprintf("%s has uncommitted changes to %s and no active agent (%s); the file stays held",
-			s.name(l.Owner), l.Path, reason),
+		Message: fmt.Sprintf("%s's uncommitted changes to %s stay held (parked): %s. Commit, release or unlock the file to free it",
+			s.who(l), l.Path, reason),
 	})
 }
 
@@ -440,6 +457,32 @@ func validInstanceID(id InstanceID) bool { return id == "" || validID(string(id)
 
 // ValidInstanceID reports whether a client-sent agent id is usable.
 func ValidInstanceID(id InstanceID) bool { return validInstanceID(id) }
+
+// KnownInstance reports whether id is one of the guest's running agents, one
+// that has called in before. A git hook run from a person's terminal names
+// that terminal, which never has, so it acts for the developer.
+func (s *State) KnownInstance(guest GuestID, id InstanceID) bool {
+	_, ok := s.instances[instanceKey{guest, id}]
+	return ok
+}
+
+// agentLive reports whether the agent holding l is still working: a live
+// session is attached to the lease, or its running agent has a live
+// conversation. A lease claimed through MCP has no session of its own.
+func (s *State) agentLive(l *Lease) bool {
+	if s.hasSession(l, false) {
+		return true
+	}
+	if l.Instance == "" {
+		return false
+	}
+	for k, sess := range s.sessions {
+		if k.guest == l.Owner && sess.Instance == l.Instance && sess.live() {
+			return true
+		}
+	}
+	return false
+}
 
 // InstanceLabel is the short label of a guest's running agent, such as
 // "claude 2", given on first sight; "" for the developer (id "").
