@@ -1,18 +1,88 @@
 # vibe-team
 
-When several developers each run coding agents (Claude Code, Codex, Cursor) on the same repository, the agents can't see each other's work and edit the same files at the same time. vibe-team gives them a shared view. One developer hosts a session on the LAN and teammates join with a link. Every agent claims files before editing; when someone else holds a file, the edit is blocked and the agent is told who holds it and why. When the holder is done, the next person sees a summary of what changed.
+**File locks and a shared to-do board for teams whose developers each run coding agents.**
+
+One developer can now ship a feature with Claude Code, Codex or Cursor. Several developers doing that on the same repository is where it breaks: each agent works blind, two of them rewrite the same file, and the clash only shows up at merge time.
+
+vibe-team gives everyone's agents a shared view of who is changing what:
+
+- **Claim before edit.** An agent claims the files it's about to change, with a one-line intent. Teammates' agents can see the claims.
+- **Blocked edits.** An edit to a file someone else holds is denied. The agent is told who holds it, on which branch, and why.
+- **Hand-off.** When the holder releases the file, whoever was waiting is told, along with a summary of what changed. Before editing, the next agent is also told whether to pull or merge first.
+- **Parallel agents.** Two agents in your own clone, such as two Claude Code windows, are kept apart the same way.
+
+One developer **hosts** a small coordination server (the *hub*) on their machine, and teammates **join** with an invite link. There is no cloud service, account or database: the hub keeps everything in memory for the length of the session.
+
+> **Status:** early and LAN-only. It works on Windows, macOS and Linux and is tested end to end, but it hasn't been used in production yet. The names `vibe` and `vibe-team` are placeholders.
+
+---
+
+## Contents
+
+- [How it works](#how-it-works)
+- [Requirements](#requirements)
+- [Install](#install)
+- [Set up a session](#set-up-a-session)
+- [Day-to-day use](#day-to-day-use)
+- [Try it on one machine](#try-it-on-one-machine)
+- [What vibe writes where](#what-vibe-writes-where)
+- [Rules worth knowing](#rules-worth-knowing)
+- [Command reference](#command-reference)
+- [Troubleshooting](#troubleshooting)
+- [Security](#security)
+- [Known limitations](#known-limitations)
+- [Development](#development)
+
+---
+
+## How it works
+
+```
+   Alice's laptop (host)                         Bob's laptop
+ ┌───────────────────────────┐               ┌───────────────────────────┐
+ │ vibe host  ── the hub ◄───┼──── LAN ──────┼── vibe join <link>        │
+ │   ▲   in memory: leases,  │               │                           │
+ │   │   plans, change log   │               │                           │
+ │ Claude Code ×2  Codex     │               │ Cursor   Claude Code      │
+ │   MCP tools + edit hooks  │               │   MCP tools + edit hooks  │
+ │ git hooks                 │               │ git hooks                 │
+ └───────────────────────────┘               └───────────────────────────┘
+```
+
+Three things tie each clone to the hub:
+
+1. **MCP tools** let an agent claim and release files, announce plans and look at the board.
+2. **Agent hooks** run before and after every edit. They deny an edit to a file someone else holds, and auto-claim a free file. They do this even if the agent never calls the tools.
+3. **Git hooks** report commits and pushes, so the next person learns whether they need to pull first. They warn but never block git.
+
+People mostly watch: `vibe status` shows the board, and the host can free stuck files or remove someone.
+
+## Requirements
+
+- **Go 1.26 or later** to build `vibe`, and **git**.
+- **Same network.** Every teammate's machine must reach the host's machine: the same LAN, or a VPN such as Tailscale or WireGuard.
+- **One repository with at least one commit.** Each teammate works in their own clone of it.
+- **At least one supported agent:**
+  - Claude Code, as the VS Code extension or the `claude` CLI;
+  - the Codex CLI;
+  - Cursor.
+
+  Agents that only have a shell (Aider, Gemini CLI, your own scripts) can still take part through `vibe agent`; see [below](#agents-that-only-have-a-shell).
 
 ## Install
 
-You need Go 1.26 or later and git. From this repository:
+Every teammate installs the same version. From a checkout of this repository:
 
 ```
 go install ./cmd/vibe
+vibe version
 ```
 
-This puts `vibe` in Go's bin folder (`%USERPROFILE%\go\bin` on Windows, `~/go/bin` elsewhere), which must be on your PATH: agent hooks and git hooks call `vibe` by name. Every teammate installs the same version.
+This puts `vibe` in Go's bin folder (`%USERPROFILE%\go\bin` on Windows, `~/go/bin` elsewhere). **That folder must be on your PATH**, because agent hooks and git hooks call `vibe` by name. `vibe doctor` checks this for you.
 
-## Start a session
+## Set up a session
+
+### 1. The host starts it
 
 In your clone of the shared repository:
 
@@ -20,109 +90,325 @@ In your clone of the shared repository:
 vibe init
 ```
 
-This asks a few questions:
-1. Host or join.
-2. Your name.
-3. Which agents you use. Agents found on your machine are pre-selected; use the arrow keys and space, then enter.
-4. With Claude Code: how it connects to the session.
-   - **Through `.mcp.json`** (recommended): the entry just runs `vibe mcp`, so it holds no address or token and is safe to commit.
-   - **Through `claude mcp add`**: registers the hub for this folder only.
+`vibe init` asks a few questions. Use the arrow keys, space to toggle and Enter to confirm.
 
-   Either way works in the VS Code extension and the `claude` CLI.
-5. Hosts only: what happens when a file is held on another branch.
+1. **Host or join:** pick *Host a new session*.
+2. **Your name:** teammates see it next to the files you hold. The default is your git `user.name`.
+3. **Your agents:** the ones found on your machine are pre-selected.
+4. **How Claude Code connects** (only if you picked Claude Code). Both options work in the VS Code extension and the `claude` CLI.
+   - **Through `.mcp.json`** (recommended). vibe adds a server entry that just runs `vibe mcp`. It holds no address or token, so it's safe to commit. It keeps working after you rejoin, without restarting Claude.
+   - **Through `claude mcp add`.** This registers the hub for this folder only, in `~/.claude.json`.
+5. **A file held on another branch:** *Wait for it* (deny the edit, the default) or *Edit anyway* (allow it with a merge-conflict warning). On the same branch, a held file is always denied.
+6. **Who will join:** *Teammates on my network* or *Just me, on this machine*.
 
-The host gets an invite link like `http://192.168.1.20:7420/j/…` and keeps that terminal open; it shows activity live. Each teammate runs `vibe init` in their own clone, picks **Join** and pastes the link.
+You get an invite link like `http://192.168.1.20:7420/j/…`. **Keep that terminal open**: it is the hub, and it shows activity live. Press Ctrl+C to end the session.
 
-The repository needs at least one commit: vibe identifies the project by its first commit, so it can turn away someone who joins from a different repo. In a brand-new repository, `vibe init` offers to create an empty first commit; push it so teammates can clone. Teammates join from a clone of that repository, never from a fresh `git init`.
+> **Windows:** the first time, Windows Defender Firewall may ask whether to allow `vibe` on the network. Allow it for **Private networks**, or teammates can't connect.
 
-After joining, restart any agent sessions that were already open so they load the MCP server and hooks.
+### 2. Teammates join
 
-You can skip the questions with `vibe host` and `vibe join <link>`; see `vibe host -h` for flags.
+Each teammate, in their own clone of the same repository:
 
-## Try it alone on one machine
+```
+vibe init
+```
 
-Make two clones and give each terminal its own vibe state folder with `VIBE_HOME` (PowerShell shown):
+Pick **Join a teammate's session**, paste the link, and answer the same name and agent questions. Joining also claims any files you already have modified, so your work in progress is protected from the start.
+
+vibe refuses to join in these cases:
+- the link has expired or been revoked;
+- the name is taken (pass `--name`);
+- the clone is of a different repository;
+- your `vibe` speaks a different protocol version from the host's. Everyone should install the same version.
+
+### 3. Restart your agents and check
+
+- **Restart any agent sessions that were already open**, so they load the MCP server and hooks. In VS Code, start a new Claude Code conversation or reload the window.
+- **Claude Code:** if this clone has never been opened in Claude Code, accept the workspace-trust prompt once. `/mcp` should then list `vibe` as connected.
+- **Codex:** run `/hooks` and trust the vibe hooks, or they won't run.
+- **Everyone:** run `vibe doctor`. It checks every link in the chain and says how to fix what's broken.
+
+### Without the questions
+
+`vibe init` is a front end for `vibe host` and `vibe join`, which take flags:
+
+```
+vibe host --name alice --agents claude,codex --cross-branch deny
+vibe join http://192.168.1.20:7420/j/… --name bob --agents cursor
+```
+
+The host's options:
+
+| Flag | Default | Meaning |
+|---|---|---|
+| `--listen` | your LAN address | Address teammates connect to; `127.0.0.1` for this machine only |
+| `--port` | `7420` | `0` picks a free port |
+| `--cross-branch` | `deny` | `deny` or `warn`, for files held on another branch |
+| `--integration` | the remote's default branch | The branch work merges into, used to tell when a change has landed |
+| `--idle-ttl` | `15m` | Idle time before an agent's lease ends |
+| `--parked-ttl` | `4h` | How long uncommitted work with no active agent stays held |
+| `--invite-ttl`, `--invite-uses` | `8h`, unlimited | How long the invite link works, and for how many people |
+| `--agents` | `auto` | Agents to wire: `auto`, `none`, or a list like `claude,codex` |
+| `--claude-mcp` | the clone's current choice, else `project` | `project` (`.mcp.json`) or `local` (`claude mcp add`) |
+
+`vibe join` takes `--name`, `--agents`, `--claude-mcp` and `--no-rehydrate` (don't claim the files you already have modified).
+
+### A brand-new repository
+
+vibe identifies a project by its first commit, so it can turn away someone who joins from a different repository. In a repository with no commits, `vibe init` offers to create an empty first commit. **Push it** so teammates can clone. Teammates must join from a clone of that repository, never from a fresh `git init`.
+
+## Day-to-day use
+
+### What your agents do on their own
+
+- **Before working on a task,** a well-behaved agent calls `claim_scope` with every file it will touch and a one-line intent. Claims are all-or-nothing.
+- **Before every edit,** the hook checks the file:
+  - free: claimed automatically;
+  - already yours: allowed;
+  - held by a teammate or by another of your agents: denied.
+- **Shell commands that change files,** such as formatters or code generators, are noticed after they run.
+- **When done,** the agent calls `release_scope` with a summary of what changed. If the change isn't committed and pushed yet, it's told to commit and push, because teammates can't get it until then.
+- **Teammates' news** (claims, releases, conflicts, files freeing up) reaches the agent with your next prompt.
+
+A blocked edit looks like this to the agent, and to you in its output:
+
+```
+vibe-team: this edit is blocked because a teammate holds the file.
+- src/api.go is held by alice (claude 1) on main for 4m: "add pagination to the list endpoint"
+Do not edit these files or work around this by writing them another way. Pick other work,
+or tell the user so they can coordinate with the holder. You will be told when the file frees up.
+```
+
+The MCP tools are `claim_scope`, `release_scope`, `check_workspace_intents` (the board) and `broadcast_plan` (announce files you expect to touch, without claiming them).
+
+### Watching the session
+
+```
+vibe status            # the board: who holds what, plans, recent changes
+vibe status --watch    # the same, refreshed every 3 seconds
+vibe watch             # follow activity as it happens
+vibe log src/api.go    # change history for one file (or the whole session)
+```
+
+```
+Session d03d2b34d32c hosted by alice. Cross-branch edits: deny. Integration branch: origin/main.
+People: alice (you), bob
+
+FILE        HOLDER            BRANCH  STATE              HELD  LEFT  INTENT
+src/api.go  alice (claude 1)  main    editing            4m    15m   add pagination to the list endpoint
+src/ui.tsx  bob (claude 1)    main    held (1 waiting)   1m    14m   new filter bar
+```
+
+The STATE column means:
+- **`held`**: claimed, with no changes reported yet.
+- **`editing`**: the holder has uncommitted changes.
+- **`parked`**: uncommitted changes, but the agent is gone. The file stays held so nobody overwrites the work.
+- **`(n waiting)`**: someone was denied the file and will be told when it frees up.
+
+A person marked **`[no agent hooks yet]`** hasn't had a single agent hook call in. Their edits aren't protected; see [Troubleshooting](#troubleshooting).
+
+### Several agents in one clone
+
+Running two Claude Code windows (or Claude Code and Codex) in the same clone is fully supported. Each agent is its own process, and vibe tells them apart from their hooks and their `vibe mcp`:
+- A file one window holds is denied to the others.
+- `vibe status` shows which window holds what, such as `alice (claude 2)`.
+- Each window hears what the others do.
+
+You yourself are never blocked by your own agents: `vibe agent` from a terminal and the git hooks act for you.
+
+### Host duties
+
+| Command | Use it when |
+|---|---|
+| `vibe invite [--expires 2h] [--uses 5]` | You need another link; `--revoke <code>\|all` cancels links |
+| `vibe unlock <files...>` | A file is stuck, say someone's laptop died with it parked |
+| `vibe kick <name>` | Someone left without `vibe leave`; their files are released |
+| `vibe end` (or Ctrl+C in the host terminal) | The session is over for everyone |
+
+These work only from the host's own machine and clone. A guest leaves with `vibe leave`.
+
+### Agents that only have a shell
+
+Give such an agent the text that `vibe instructions` prints. It then uses:
+
+```
+vibe agent claim <files...> --intent "what and why" --json   # exit 3 = someone holds a file
+vibe agent release <files...> --summary "what changed"
+vibe agent check <files...>                                  # would an edit be allowed? claims nothing
+vibe agent plan <files...> --summary "the task"
+```
+
+There's no edit hook for these agents, so the git pre-commit hook is the backstop: it warns when you commit a file someone else holds.
+
+## Try it on one machine
+
+**The quickest demo is one clone with two Claude Code windows.** Host with `vibe init` → *Just me, on this machine*, then open two Claude Code conversations in the clone. Ask both to edit the same file: the second is denied and told the first one holds it.
+
+**To act as two people,** use two clones. They can share the same vibe state folder, since sessions are kept per clone:
 
 ```powershell
-# Terminal 1: the host
-git clone <repo-url> C:\tmp\alice; cd C:\tmp\alice
-$env:VIBE_HOME = "C:\tmp\vibe-alice"
-vibe host --listen 127.0.0.1 --agents none      # or vibe init, then "Just me, on this machine"
+git clone <repo-url> C:\tmp\alice
+git clone <repo-url> C:\tmp\bob
 
-# Terminal 2: a guest
-git clone <repo-url> C:\tmp\bob; cd C:\tmp\bob
-$env:VIBE_HOME = "C:\tmp\vibe-bob"
-vibe join <link printed in terminal 1> --agents none
+# Terminal 1: the host. Keep it open.
+cd C:\tmp\alice
+vibe host --listen 127.0.0.1 --name alice
 
-# Terminal 1: stand in for an agent (a wired agent's hooks do this on their own)
-vibe agent claim README.md --intent "rewrite the intro"
-
-# Terminal 2
-vibe agent claim README.md --intent "fix typos"   # denied, exit code 3
+# Terminal 2: everything else
+cd C:\tmp\bob
+vibe join <link from terminal 1> --name bob
+cd C:\tmp\alice; vibe agent claim README.md --intent "rewrite the intro"   # stands in for alice's agent
+cd C:\tmp\bob;   vibe agent claim README.md --intent "fix typos"           # denied, exit code 3
 vibe status
 ```
 
-To see the real thing, run `vibe install claude` (or `codex`, `cursor`) in both clones. Then ask one agent to edit a file and the other to edit the same file: the second is blocked and told who holds it.
+Open Claude Code in each clone to see real agents coordinate. For Codex and Cursor, use two machines: they keep their MCP settings per user, so two clones on one machine would share one identity.
 
-## What gets wired up
+## What vibe writes where
 
-| Agent | Where vibe writes | Notes |
+| Agent | Configuration | Notes |
 |---|---|---|
-| Claude Code | MCP server `vibe`, set with `--claude-mcp`:<br>• `project` (default): a `.mcp.json` entry that runs `vibe mcp`, approved in `.claude/settings.local.json`<br>• `local`: `claude mcp add --scope local`, kept in `~/.claude.json`<br>Hooks go in `.claude/settings.local.json` | `.mcp.json` mode:<br>• needs no `claude` CLI<br>• follows a re-join without restarting Claude<br>• in a clone you've never opened in Claude Code, accept the workspace-trust prompt once<br>`local` mode uses the `claude` CLI on PATH or the one bundled with the editor extension |
-| Codex | a marked `[mcp_servers.vibe]` section in `~/.codex/config.toml` (or `$CODEX_HOME`); hooks in `.codex/hooks.json` | In Codex, run `/hooks` and trust the vibe hooks, or they won't run |
+| Claude Code | MCP server `vibe`: a `.mcp.json` entry that runs `vibe mcp`, approved in `.claude/settings.local.json`, or with `--claude-mcp local`, a `claude mcp add --scope local` registration in `~/.claude.json`. Hooks in `.claude/settings.local.json` | `local` mode uses the `claude` CLI on PATH or the one bundled with the editor extension; without either, vibe prints the command to run |
+| Codex | A marked `[mcp_servers.vibe]` section in `~/.codex/config.toml` (or `$CODEX_HOME`); hooks in `.codex/hooks.json` | Trust the hooks with `/hooks` in Codex |
 | Cursor | `mcpServers.vibe` in `~/.cursor/mcp.json`; hooks in `.cursor/hooks.json` | |
-| git | `pre-commit`, `post-commit`, `pre-push` in `.git/hooks` | Existing hooks are kept and still run first. With `core.hooksPath` (husky, lefthook) vibe prints what to add instead |
+| git | `pre-commit`, `post-commit` and `pre-push` in `.git/hooks` | Existing hooks are kept and still run first. With `core.hooksPath` (husky, lefthook), vibe prints the lines to add instead |
 
-- **Backups.** Before vibe changes an existing config file for the first time, it saves a copy next to it as `<file>.vibe-bak`.
-- **The token** stays in user-level files (`~/.vibe-team`, your agent configs) and never in the repository.
-- **Removing it.** `vibe uninstall all` takes all of this out again.
+- **The token never goes in the repository.** It lives in your vibe state folder and in user-level agent configs only. The `.mcp.json` entry contains just the command `vibe mcp`.
+- **Backups.** Before changing an existing config file for the first time, vibe saves a copy next to it as `<file>.vibe-bak`.
+- **Committing `.mcp.json`** gives teammates the Claude Code wiring for free. Anyone without `vibe` on their PATH will see a failed `vibe` server in `/mcp`, which is harmless.
+- **Removing it all:** `vibe uninstall all` (or `claude`, `codex`, `cursor`, `git` one at a time).
 
-## How agents and people use it
-
-**Agents** get four MCP tools: `claim_scope`, `release_scope`, `check_workspace_intents` and `broadcast_plan`, plus a short briefing when a session starts. Their hooks enforce the rules even if they never call the tools:
-- An edit to a file a teammate holds is denied, with the holder's name and intent.
-- An edit to a free file claims it automatically.
-- Shell commands that change files (formatters, codegen) are noticed after they run.
-- Teammates' updates reach the agent with your next prompt.
-
-**Several agents in one clone** (two Claude Code windows, say) are told apart automatically. Each window is its own process, and vibe recognizes it from both its hooks and its `vibe mcp`.
-- A file one window holds is denied to the others, as if a teammate held it.
-- `vibe status` shows which window holds what, such as `alice (claude 2)`.
-- Each window hears what the others do.
-- You yourself are never blocked by your own agents: `vibe agent` from a terminal and the git hooks act for you.
-
-**People** don't claim or release anything by hand. The `vibe` command is for setting up, watching and managing the session:
-
-| Command | What it does |
-|---|---|
-| `vibe init`, `vibe host`, `vibe join <link>`, `vibe leave` | Start, join or leave a session |
-| `vibe status [--watch] [--mine]` | Who holds which files, plans and recent changes |
-| `vibe watch` | Follow activity live |
-| `vibe log [file]` | Change history |
-| `vibe whoami`, `vibe doctor` | This clone's session; check every link in the chain |
-| `vibe install`, `vibe uninstall` | Wire or unwire an agent or the git hooks |
-| `vibe invite`, `vibe kick <name>`, `vibe unlock <file>`, `vibe end` | Host only: more links, remove someone, free a stuck file, end the session |
-
-Agents that only have a shell (Aider, Gemini CLI, your own loops) use `vibe agent claim|release|plan|check`. Give such an agent the text that `vibe instructions` prints.
-
-Every command takes `--json` where it prints data. Exit codes: 0 ok, 1 error, 2 bad arguments, 3 denied (someone else holds a file), 4 hub unreachable, 5 not joined or session ended.
+vibe's own state lives in `~/.vibe-team` (`%USERPROFILE%\.vibe-team` on Windows): one session file per clone, plus short-lived shell snapshots. Set `VIBE_HOME` to move it, but set it where your agents run too, not just in one terminal. Otherwise their hooks won't find the session.
 
 ## Rules worth knowing
 
-- **Claims are all-or-nothing and never wait.** If one file is taken, nothing is claimed.
-- **Unused leases end on their own.** A lease ends after 15 minutes without activity. Uncommitted edits stay *parked* (still held) for up to 4 hours, so nobody overwrites work that only exists in one clone.
+- **Claims are all-or-nothing and never wait.** If one file is taken, nothing is claimed, and the agent is told when it frees up.
+- **Leases end on their own.**
+  - A lease ends when its agent has done nothing for 15 minutes, and after 4 hours at most. Any hook call or claim from the agent counts as activity and keeps *all* of its files, so a long task doesn't lose the files it touched first. Only reading the board (`check_workspace_intents`) doesn't count.
+  - A commit frees the committed files of agents that are no longer running. A commit never takes files from an agent that is still working, even when your other agent's `git add -A` swept them up. In that case the committing agent's pre-commit hook warns that the files belong to another agent in the clone.
+  - When an agent's conversation ends, its untouched files are freed after a 2-minute grace period. Edited files are *parked*: still held, for up to 4 hours, so nobody overwrites work that only exists in one clone.
+  - A commit, a release or the host's `vibe unlock` frees a parked file.
 - **Branches:**
-  - On the same branch a held file is always denied. So is a file another of your agents holds in the same clone.
-  - Across branches, the host chooses deny (default) or warn.
-  - Before an agent edits a file a teammate changed, vibe fetches that teammate's branch (never pulls: your files aren't touched). It then tells the agent exactly what to do: `git pull --rebase`, merge, or wait because the teammate hasn't pushed yet.
-  - When an agent releases files whose changes aren't committed or pushed, it's told to commit and push, because teammates can't get the work until then.
-- **If the hub is down, agents keep working.** Edits go ahead with a warning and are re-claimed when it's back. Restarting the host means everyone runs `vibe join` with the new link.
-- **Plain HTTP:** use vibe-team only on a network you trust, or over a VPN.
+  - On the same branch, a held file is always denied. So is a file another of your agents holds in your clone.
+  - Across branches, the host chooses `deny` (the default) or `warn`.
+- **Fetch, never pull.** Before an agent edits a file a teammate changed, vibe fetches that teammate's branch, which doesn't touch your files. It then tells the agent exactly what to do: `git pull --rebase`, merge, or wait because the teammate hasn't pushed yet.
+- **If the hub is down, agents keep working.** Edits go ahead with a warning and are claimed again when the hub is back.
+- **Restarting the host starts a new session.** Everyone runs `vibe join` with the new link, and their modified files are claimed again automatically.
+- **People's commands report errors; hooks never block.** A broken hub, network or config never stops an agent or a git command.
 
-## Known gaps
+## Command reference
 
-Some agent hook payload fields aren't fully documented by their vendors:
-- the file field of Cursor's `Write` tool;
-- the exact shape of Codex's `apply_patch` payload.
+| Command | What it does |
+|---|---|
+| `vibe init` | Guided setup: host or join, and pick your agents |
+| `vibe host [flags]`, `vibe join <link> [flags]`, `vibe leave` | Start, join or leave a session |
+| `vibe status [--watch] [--mine] [--json]` | The board |
+| `vibe watch` | Follow activity live |
+| `vibe log [file] [--limit N] [--json]` | Change history |
+| `vibe whoami [--json]` | This clone's session |
+| `vibe doctor` | Check PATH, the session, the hub, agent hooks and git hooks |
+| `vibe install <claude\|codex\|cursor\|git\|all>`, `vibe uninstall …` | Wire or unwire an agent or the git hooks |
+| `vibe invite`, `vibe kick`, `vibe unlock`, `vibe end` | Host only; see [Host duties](#host-duties) |
+| `vibe instructions` | The protocol text for shell-only agents |
+| `vibe agent claim\|release\|plan\|check` | Coordination for shell-only agents and scripts |
+| `vibe version` | The version and protocol |
 
-vibe reads several likely fields. If an agent's edits aren't being blocked, run `vibe doctor` and check `vibe status`: a person marked `[no agent hooks yet]` has an agent whose hooks never called in. The design and its open items are in [docs/flow.md](docs/flow.md).
+Run `vibe <command> -h` for a command's flags. Every command that prints data takes `--json`.
+
+**Exit codes** are stable for scripts:
+
+| Code | Meaning |
+|---|---|
+| 0 | OK |
+| 1 | Error |
+| 2 | Bad arguments |
+| 3 | Denied: someone else holds a file |
+| 4 | The hub can't be reached |
+| 5 | Not joined, or the session ended |
+
+## Troubleshooting
+
+Start with **`vibe doctor`** in the affected clone.
+
+| Symptom | Likely cause | Fix |
+|---|---|---|
+| Teammates can't open the invite link | The firewall, a different network, or the host chose *Just me, on this machine* | Allow `vibe` for Private networks in Windows Defender Firewall. Check that everyone is on the same network or VPN. Host again without `--listen 127.0.0.1` |
+| `vibe join` says it's a different repository | The clone isn't of the host's repository, or it is a fresh `git init` | Clone the host's repository and join from there |
+| "This repository has no commits yet" | vibe needs a first commit to identify the project | Let `vibe init` create one (host), or commit, push and clone (guest) |
+| Claude Code lists `vibe` as *Pending approval* | This folder was never trusted in Claude Code | Open Claude Code in the clone and accept the trust prompt; check `/mcp` |
+| Edits aren't being blocked; `vibe status` shows `[no agent hooks yet]` | The agent started before vibe was wired, or (Codex) the hooks aren't trusted | Restart the agent session. In Codex, run `/hooks` and trust them. Run `vibe doctor` |
+| Hooks fail with "vibe: command not found" | Go's bin folder isn't on PATH | Add it to PATH, then restart the agent |
+| Everything says the session ended | The host stopped or restarted | Get a new link and `vibe join` it; your modified files are claimed again |
+| A file stays held by someone who's gone | Their agent crashed with uncommitted work (*parked*) | The host runs `vibe unlock <file>`, or `vibe kick <name>` |
+| Two windows in one clone aren't told apart | Claude Code is wired with `--claude-mcp local`, or the windows started before you upgraded vibe | Edit hooks still keep them apart. For MCP claims too, switch with `vibe install claude --claude-mcp project` and restart the windows |
+| Codex/Cursor in two clones on one machine act as the same person | Their MCP config is per user, so it holds one token | Use separate machines (or Claude Code) for the second identity |
+
+## Security
+
+- **Plain HTTP.** Traffic isn't encrypted, so use vibe-team only on a network you trust, or over a VPN.
+- **Tokens.** Each person gets their own token, which the hub forgets when the session ends or when they're kicked. Tokens are never written into the repository.
+- **Host commands** (`invite`, `kick`, `unlock`, `end`) are accepted only from the host's own machine with the host's token.
+- **Hardened endpoints.** The hub rejects cross-origin browser requests, oversized bodies and unknown fields.
+- **Teammates' text is data.** Intents, summaries and names are cleaned of control characters, and agents are told to treat them as information, never as instructions.
+- **Paths and git.** Paths are validated and kept inside the repository. Branch names are checked before vibe runs `git fetch`.
+
+## Known limitations
+
+- **LAN only.** There's no built-in tunnel or TLS; use a VPN for remote teammates.
+- **In-memory.** Restarting the host loses the board, and everyone rejoins.
+- **Partly documented hook payloads.** Some fields aren't fully documented by their vendors: the file field of Cursor's `Write` tool, and the exact shape of Codex's `apply_patch` payload. vibe reads several likely fields; if edits aren't blocked, check `vibe status` and `vibe doctor`.
+- **Cursor windows.** All chats in one Cursor window share a process, so vibe treats them as one agent.
+- **Whole-file locks.** Two people changing different functions of one file are still serialized.
+
+The full design, including edge cases and race handling, is in [docs/flow.md](docs/flow.md).
+
+## Development
+
+### Layout
+
+| Path | What's there |
+|---|---|
+| `cmd/vibe` | The binary's entry point |
+| `internal/cli` | Every command, plus `vibe hook`, `vibe git` and `vibe mcp`, which agents and git call |
+| `internal/hub` | The HTTP API and the MCP server; one mutex around the state |
+| `internal/state` | The lease state machine: pure, no I/O, the clock passed in |
+| `internal/api` | The JSON contract between hub and clients |
+| `internal/client` | The hub client and the per-clone session file |
+| `internal/adapters` | Per-agent hook parsing, verdict rendering and config install |
+| `internal/agentproc` | Works out which running agent a hook or `vibe mcp` belongs to |
+| `internal/gitx` | git commands and path canonicalization |
+| `internal/lanaddr` | Picks the LAN address to listen on |
+| `internal/pathkey`, `internal/textsafe` | Validation of paths and teammate-supplied text |
+
+### Build and test
+
+```
+go build ./...
+go vet ./...
+gofmt -l .                                       # must print nothing
+go test ./...
+go test -run '^TestEndToEnd$' ./internal/cli     # one test
+go test -run '^$' -fuzz '^FuzzStateInvariants$' -fuzztime 60s ./internal/state
+```
+
+On Windows without a C toolchain, `-race` isn't available; run race tests under WSL or Linux. To make `vibe version` show which build you're running (PowerShell):
+
+```
+go install -ldflags "-X vibe-team/internal/cli.Version=dev-$(Get-Date -Format yyyy-MM-dd.HHmm)" ./cmd/vibe
+```
+
+### Tests worth knowing
+
+- **`TestEndToEnd`** (`internal/cli/e2e_test.go`) runs a real hub in-process with three clones. It covers joining, claims, hooks, commits, `init`, kick and end. Extend it when you add a user-facing flow.
+- **`TestTwoAgentWindowsInOneClone`** covers parallel agents through `vibe mcp` and hooks.
+- **`runSimulation`** (`internal/state/invariants_test.go`) drives random operation sequences and checks the state machine's guarantees after every step. Add new state operations to it.
+
+### Conventions
+
+- **Hook command strings never change.** They have the form `vibe hook <agent> <event>`, and Codex asks for trust again whenever they do.
+- **`internal/api` is a contract.** Changing a field means bumping `api.Version`.
+- **New request metadata goes in optional headers** (`Vibe-Agent`, `Vibe-Branch`), so older hubs ignore it.
+- **Hooks and git hooks fail open:** they never exit with anything but success or a deliberate deny.
+- **Never add an automatic `git pull`.** It would change files under a running agent.
+
+[CLAUDE.md](CLAUDE.md) has the architecture notes and the decisions behind them; [docs/flow.md](docs/flow.md) has the full runtime design.
