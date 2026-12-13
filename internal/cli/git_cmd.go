@@ -28,10 +28,19 @@ func runGit(ctx context.Context, env *Env, args []string) error {
 	if err != nil || sess.Ended {
 		return nil
 	}
+	if sess.Breaking(env.Now()) {
+		return nil // the hub just failed to answer: don't make every git command wait for it again
+	}
 	c := sess.Client(hookTimeout)
 	c.Agent = env.agentID() // when an agent runs git, the hub warns it about other agents' files it is committing
 	quiet := func(err error) error {
-		if err != nil && !client.IsUnreachable(err) && !client.IsSessionGone(err) {
+		switch {
+		case client.IsUnreachable(err):
+			sess.HubDownAt = env.Now()
+			if err := sess.Update(); err != nil {
+				warnf(env, "mora: couldn't update %s: %v\n", sess.Path(), err)
+			}
+		case err != nil && !client.IsSessionGone(err):
 			warnf(env, "mora: %v\n", err)
 		}
 		return nil

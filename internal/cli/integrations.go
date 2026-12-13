@@ -130,12 +130,12 @@ func installGitHooks(env *Env, repo *gitx.Repo) {
 		}
 		return
 	}
-	gitDir, err := repo.GitDir()
+	hooksDir, err := repo.HooksDir()
 	if err != nil {
 		warnf(env, "  git: %v\n", err)
 		return
 	}
-	changes, err := adapters.InstallGitHooks(filepath.Join(gitDir, "hooks"))
+	changes, err := adapters.InstallGitHooks(hooksDir)
 	if err != nil {
 		warnf(env, "  git: %v\n", err)
 	}

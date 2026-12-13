@@ -89,6 +89,61 @@ func TestEventQuotaPerGuest(t *testing.T) {
 	}
 }
 
+// T-STATE-04
+func TestGuestAtQuotaStillReachesWaiters(t *testing.T) {
+	for _, busy := range []int{3, 40} { // quota just reached, and long passed
+		f := newFixture(t, func(c *Config) { c.EventQuotaPerGuest = 4 })
+		for i := range busy {
+			f.take("alice", "main", fmt.Sprintf("busy%d.go", i))
+		}
+		f.take("alice", "main", "shared.go")
+		f.open("bob", "mcp")
+		if res := f.take("bob", "main", "shared.go"); res.Granted {
+			t.Fatal("bob got a file alice holds")
+		}
+
+		f.release("alice", "done", "shared.go")
+
+		got := types(f.notices("bob", "mcp"))
+		if !slices.Contains(got, EventLockReleased) || !slices.Contains(got, EventFileAvailable) {
+			t.Fatalf("after %d earlier events bob heard %v; a busy guest's release must still reach the waiter", busy, got)
+		}
+	}
+}
+
+// T-STATE-05
+func TestFeedAtQuotaDropsTheActorsOldestEvent(t *testing.T) {
+	f := newFeed(8, 2)
+	contents := func() (msgs []string, seqs []uint64) {
+		for e := range f.after(0) {
+			msgs, seqs = append(msgs, e.Message), append(seqs, e.Seq)
+		}
+		return msgs, seqs
+	}
+	for _, e := range []Event{{Actor: "alice", Message: "a1"}, {Actor: "bob", Message: "b1"}, {Actor: "alice", Message: "a2"}} {
+		f.push(e)
+	}
+
+	f.push(Event{Actor: "alice", Message: "a3"}) // alice's oldest is the buffer's first
+	if msgs, _ := contents(); !slices.Equal(msgs, []string{"b1", "a2", "a3"}) {
+		t.Fatalf("buffer = %v, want alice's a1 gone and the new event kept", msgs)
+	}
+	f.push(Event{Actor: "bob", Message: "b2"})
+	f.push(Event{Actor: "alice", Message: "a4"}) // alice's oldest is in the middle
+	f.push(Event{Message: "hub"})                // the hub's own events have no quota
+
+	msgs, seqs := contents()
+	if !slices.Equal(msgs, []string{"b1", "a3", "b2", "a4", "hub"}) {
+		t.Fatalf("buffer = %v, want only alice's a2 evicted and everyone else's events in order", msgs)
+	}
+	if !slices.IsSorted(seqs) || len(slices.Compact(slices.Clone(seqs))) != len(seqs) {
+		t.Fatalf("sequence numbers %v are not strictly increasing", seqs)
+	}
+	if f.perActor["alice"] != 2 || f.perActor["bob"] != 2 || f.firstSeq() != seqs[0] {
+		t.Fatalf("counts = %v, first = %d; want both at quota and first matching the buffer", f.perActor, f.firstSeq())
+	}
+}
+
 func TestFeedIncludesOwnEvents(t *testing.T) {
 	f := newFixture(t)
 	f.take("alice", "main", "a.go")

@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"runtime/debug"
 	"slices"
 	"strings"
 	"time"
@@ -32,7 +33,15 @@ const (
 // must never break the agent: every failure allows the edit (fail open) and,
 // where the agent can show it, says why. It exits 0 within milliseconds when
 // the clone isn't in a session, because committed hook configs run everywhere.
-func runHook(ctx context.Context, env *Env, args []string) int {
+func runHook(ctx context.Context, env *Env, args []string) (code int) {
+	// A Go panic exits 2, which Claude Code and Codex read as "block this":
+	// a bug here would stop edits, prompts or the end of a turn.
+	defer func() {
+		if p := recover(); p != nil {
+			warnf(env, "mora hook: internal error (%v), so this call was not coordinated. Please report it:\n%s", p, debug.Stack())
+			code = ExitOK
+		}
+	}()
 	if len(args) != 2 {
 		warnf(env, "usage: mora hook <claude|codex|cursor> <event>\n")
 		return ExitOK
@@ -57,6 +66,9 @@ func runHook(ctx context.Context, env *Env, args []string) int {
 	if in.Cwd == "" {
 		in.Cwd, _ = env.Getwd()
 	}
+	// Sessions are filed under the clone's canonical root; the agent may name
+	// the same directory through a symlink, a short name or Git Bash's /c/ form.
+	in.Cwd = gitx.Canonical(in.Cwd)
 	sess, err := client.Find(env.Home, in.Cwd)
 	if err != nil || sess.Ended {
 		return ExitOK
@@ -91,7 +103,7 @@ func (r *hookRun) handle(event adapters.Event) adapters.Output {
 	switch event {
 	case adapters.SessionStart:
 		dirty, _ := r.repo.Dirty()
-		resp, err := r.call("session-start", api.HookRequest{Branch: r.repo.Branch(), Dirty: capPaths(dirty)}, hookTimeout)
+		resp, err := r.call("session-start", api.HookRequest{Branch: r.repo.Branch(), Dirty: capPaths(dirty), Source: r.in.Source}, hookTimeout)
 		return adapters.Output{Context: joinLines(resp.Context, r.failure(err))}
 	case adapters.Prompt:
 		resp, err := r.call("prompt", api.HookRequest{Branch: r.repo.Branch()}, hookTimeout)
@@ -114,9 +126,15 @@ func (r *hookRun) handle(event adapters.Event) adapters.Output {
 	case adapters.PostShell:
 		return r.postShell()
 	case adapters.Stop:
-		dirty, _ := r.repo.Dirty()
+		dirty, err := r.repo.Dirty()
+		if err != nil {
+			// An empty list would tell the hub every file was reverted, and it
+			// would free the leases that protect uncommitted work.
+			warnf(r.env, "mora: couldn't list modified files (%v), so this turn's snapshot was skipped\n", err)
+			return adapters.Output{}
+		}
 		capped := capPaths(dirty)
-		_, err := r.call("stop", api.HookRequest{Dirty: capped, Diffstat: r.repo.Numstat(capped), Complete: len(capped) == len(dirty)}, hookTimeout)
+		_, err = r.call("stop", api.HookRequest{Dirty: capped, Diffstat: r.repo.Numstat(capped), Complete: len(capped) == len(dirty)}, hookTimeout)
 		if err != nil && !client.IsUnreachable(err) && !client.IsSessionGone(err) {
 			warnf(r.env, "mora: %v\n", err)
 		}
@@ -132,6 +150,11 @@ func (r *hookRun) preEdit() adapters.Output {
 	paths := r.paths()
 	if len(paths) == 0 {
 		return adapters.Output{}
+	}
+	if r.in.Subagent {
+		// A subagent shares its parent's process, so the hub can't tell its
+		// work from the parent's: the session would be on two tasks at once.
+		return adapters.Output{Deny: true, Reason: subagentEditReason}
 	}
 	branch := r.repo.Branch()
 	resp, err := r.call("pre-edit", api.HookRequest{Branch: branch, Paths: paths}, hookTimeout)
@@ -223,7 +246,7 @@ func (r *hookRun) rememberOffline(paths []string) {
 }
 
 func (r *hookRun) save() {
-	if err := r.sess.Save(); err != nil {
+	if err := r.sess.Update(); err != nil {
 		warnf(r.env, "mora: couldn't update %s: %v\n", r.sess.Path(), err)
 	}
 }
@@ -242,6 +265,14 @@ func (r *hookRun) failure(err error) string {
 		return "mora: the hub couldn't check this edit (" + err.Error() + "), so it is not coordinated."
 	}
 }
+
+const (
+	subagentEditReason = "mora: this edit comes from a subagent, and in a mora session only the main conversation changes files " +
+		"(one session works on one task). Don't retry and don't make the change through the shell. " +
+		"Finish by reporting the change you intended: which file, and what to change. The main conversation will make it."
+	subagentShellAdvice = "In a mora session only the main conversation changes files. " +
+		"Don't change more files; say in your report which files this command changed, so the main conversation can review them."
+)
 
 // Shell commands (formatters, codegen, sed -i) edit files without an edit
 // tool. A snapshot of modified files before the command, diffed after it,
@@ -295,7 +326,11 @@ func (r *hookRun) postShell() adapters.Output {
 	if client.IsUnreachable(err) {
 		r.rememberOffline(changed)
 	}
-	return adapters.Output{Context: joinLines(resp.Context, r.failure(err))}
+	warning := ""
+	if r.in.Subagent {
+		warning = "mora: this shell command changed " + strings.Join(changed, ", ") + " from inside a subagent. " + subagentShellAdvice
+	}
+	return adapters.Output{Context: joinLines(warning, resp.Context, r.failure(err))}
 }
 
 func cleanOldSnapshots(dir string) {

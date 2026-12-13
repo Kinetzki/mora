@@ -60,6 +60,7 @@ func (h *Hub) status(m *member, recordLimit int) api.StatusResponse {
 		IntegrationBranch: h.cfg.IntegrationBranch,
 		Leases:            toLeases(board.Leases),
 		Plans:             toPlans(board.Plans, now),
+		Tasks:             toTasks(board.Tasks),
 		Records:           toRecords(board.Records),
 	}
 	for _, g := range h.st.Guests() {
@@ -180,6 +181,34 @@ func (h *Hub) plan(m *member, req api.PlanRequest) ([]api.PlanOverlap, error) {
 	return out, nil
 }
 
+// handleTask serves mora agent task, for agents that only have a shell. The
+// task goes to the agent the command ran under when that agent has called in
+// before, and to the developer otherwise.
+func (h *Hub) handleTask(_ http.ResponseWriter, r *http.Request, m *member) (any, error) {
+	var req api.TaskRequest
+	if err := decode(r, &req); err != nil {
+		return nil, err
+	}
+	resp, err := h.task(m, h.gitAgent(m, r), req.Description)
+	if err != nil {
+		return nil, err
+	}
+	resp.Notices = h.notices(m, channelCLI, "", nil, false, 0)
+	return resp, nil
+}
+
+func (h *Hub) task(m *member, inst state.InstanceID, description string) (api.TaskResponse, error) {
+	now := h.cfg.Now()
+	if err := h.st.AgentActive(now, m.id, inst, ""); err != nil {
+		return api.TaskResponse{}, err
+	}
+	res, err := h.st.StartTask(now, m.id, inst, description)
+	if err != nil {
+		return api.TaskResponse{}, err
+	}
+	return api.TaskResponse{Previous: res.Previous, Holding: displays(res.Holding)}, nil
+}
+
 func (h *Hub) handleLog(_ http.ResponseWriter, r *http.Request, m *member) (any, error) {
 	var ref pathkey.Ref
 	if p := r.URL.Query().Get("path"); p != "" {
@@ -212,10 +241,8 @@ func (h *Hub) handleSettle(_ http.ResponseWriter, r *http.Request, m *member) (a
 	if err := decode(r, &req); err != nil {
 		return nil, err
 	}
-	for _, id := range req.Records {
-		_ = h.st.Settle(h.cfg.Now(), m.id, id) // unknown records were already pruned; nothing to settle
-	}
-	return nil, nil
+	_, err := h.st.Settle(h.cfg.Now(), m.id, req.Records)
+	return nil, err
 }
 
 func (h *Hub) handleLeave(_ http.ResponseWriter, _ *http.Request, m *member) (any, error) {
@@ -256,8 +283,8 @@ func (h *Hub) handlePreCommit(_ http.ResponseWriter, r *http.Request, m *member)
 	return h.checkFiles(m, req.Paths, h.gitAgent(m, r))
 }
 
-// gitAgent is the agent a git hook ran for, when that agent has called in
-// before; otherwise the commit or push is the developer's own.
+// gitAgent is the agent a git hook or mora agent command ran for, when that
+// agent has called in before; otherwise the call is the developer's own.
 func (h *Hub) gitAgent(m *member, r *http.Request) state.InstanceID {
 	if inst := instanceOf(r.Header); h.st.KnownInstance(m.id, inst) {
 		return inst
@@ -335,7 +362,11 @@ func (h *Hub) handleKick(_ http.ResponseWriter, r *http.Request, host *member) (
 		if m == nil || m == host {
 			return nil, fmt.Errorf("%w: the host can't remove themselves", errBadRequest)
 		}
-		return nil, h.removeMember(m, "removed by the host")
+		if err := h.removeMember(m, "removed by the host"); err != nil {
+			return nil, err
+		}
+		// The link they joined with would let them straight back in.
+		return api.KickResponse{InvitesRevoked: h.revokeInvite("all")}, nil
 	}
 	return nil, fmt.Errorf("%w: nobody named %q", state.ErrUnknownRecord, req.Name)
 }

@@ -45,6 +45,10 @@ type Input struct {
 	Cwd       string   // where the agent runs; relative paths resolve against it
 	ToolUseID string   // pairs a shell command's before and after hooks
 	Paths     []string // files the tool call touches, as the agent wrote them
+	// Subagent is set when the tool call comes from a subagent the agent
+	// spawned, which shares its parent's process and so its identity at the hub.
+	Subagent bool
+	Source   string // SessionStart: why the conversation started (startup, resume, clear, compact)
 }
 
 // Output is mora's verdict for the agent.

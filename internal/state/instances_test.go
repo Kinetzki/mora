@@ -299,3 +299,53 @@ func TestAgentLabelsAndEventsNameTheWindow(t *testing.T) {
 		t.Fatalf("events = %q", took)
 	}
 }
+
+// T-STATE-02
+func TestParkedLeasePickedUpByTheDeveloperForgetsTheAgentThatLeft(t *testing.T) {
+	pickUps := map[string]func(f *fixture){
+		"mora agent claim": func(f *fixture) {
+			f.claim(ClaimRequest{Guest: "alice", Branch: "main", Intent: "by hand", Source: SourceCLI, Hold: 2 * time.Hour, Paths: refs("a.go")})
+		},
+		"rehydrate":  func(f *fixture) { f.edit("alice", "", "main", "a.go") },
+		"shell diff": func(f *fixture) { f.edit("alice", "conv-9", "main", "a.go") },
+	}
+	for name, pickUp := range pickUps {
+		t.Run(name, func(t *testing.T) {
+			f := newFixture(t)
+			f.claim(ClaimRequest{Guest: "alice", Session: "conv-1", Instance: window1, Agent: "claude", Branch: "main", Paths: refs("a.go"), Edit: true})
+			if err := f.s.EndSession(f.now, "alice", "conv-1"); err != nil {
+				t.Fatal(err)
+			}
+			f.tick(f.s.cfg.Grace)
+			if l := f.lease("alice", "a.go"); l == nil || !l.Parked {
+				t.Fatalf("lease = %+v, want it parked once its agent left", l)
+			}
+
+			pickUp(f)
+
+			if res := f.agentClaim(window2, "next task", "a.go"); !res.Granted {
+				t.Fatalf("the developer's next agent got %v: it is blocked by an agent that left", outcomes(res.Paths))
+			}
+			if l := f.lease("alice", "a.go"); l.Instance != window2 {
+				t.Fatalf("holder = %q, want the agent that now works on it", l.Instance)
+			}
+		})
+	}
+}
+
+// T-STATE-03
+func TestShellDiffLeaseIsRenewedByItsSessionsAgent(t *testing.T) {
+	f := newFixture(t)
+	f.edit("alice", "conv-1", "main", "gen.go") // a shell diff names the session, never the agent
+
+	for range 4 { // 20 minutes of steady work, past the idle time
+		f.tick(5 * time.Minute)
+		if err := f.s.AgentActive(f.now, "alice", window1, "conv-1"); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	if l := f.lease("alice", "gen.go"); l == nil || l.Parked {
+		t.Fatalf("lease = %+v; a working agent lost the file its own shell command changed", l)
+	}
+}

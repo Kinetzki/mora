@@ -239,22 +239,29 @@ func TestRelResolvesSymlinks(t *testing.T) {
 	}
 }
 
-func TestFromWSL(t *testing.T) {
+func TestNative(t *testing.T) {
 	if runtime.GOOS != "windows" {
-		if got := fromWSL("/mnt/c/x"); got != "/mnt/c/x" {
-			t.Fatalf("fromWSL changed a path on %s: %q", runtime.GOOS, got)
+		if got := native("/mnt/c/x", "/home/me"); got != "/mnt/c/x" {
+			t.Fatalf("native changed a path on %s: %q", runtime.GOOS, got)
 		}
 		return
 	}
 	tests := map[string]string{
 		"/mnt/c/work/repo/a.go": `C:\work\repo\a.go`,
 		"/mnt/d/x":              `D:\x`,
-		"/mnt/cc/x":             "/mnt/cc/x",
-		"/home/me/a.go":         "/home/me/a.go",
+		"/c/work/repo/a.go":     `C:\work\repo\a.go`, // Git Bash
+		"/d":                    `D:\`,
+		"/mnt/cc/x":             `E:\mnt\cc\x`, // no drive named: the working directory's
+		"/home/me/a.go":         `E:\home\me\a.go`,
+		`\home\me\a.go`:         `E:\home\me\a.go`,
+		`C:\work\a.go`:          `C:\work\a.go`,
+		`\\server\share\a.go`:   `\\server\share\a.go`,
+		`src\a.go`:              `src\a.go`,
+		"":                      "",
 	}
 	for in, want := range tests {
-		if got := fromWSL(in); got != want {
-			t.Errorf("fromWSL(%q) = %q, want %q", in, got, want)
+		if got := native(in, `E:\clone\src`); got != want {
+			t.Errorf("native(%q) = %q, want %q", in, got, want)
 		}
 	}
 }
@@ -268,8 +275,117 @@ func TestHooksPath(t *testing.T) {
 	if got := r.HooksPath(); got != ".husky" {
 		t.Fatalf("HooksPath = %q, want .husky", got)
 	}
-	if dir, err := r.GitDir(); err != nil || filepath.Base(dir) != ".git" {
-		t.Fatalf("GitDir = %q, %v", dir, err)
+}
+
+// otherSpelling returns a second way to write dir: a symlink to it, or on
+// Windows, where creating one needs a privilege, its Git Bash form.
+func otherSpelling(t *testing.T, dir string) string {
+	t.Helper()
+	link := filepath.Join(t.TempDir(), "link")
+	if err := os.Symlink(dir, link); err == nil {
+		return link
+	}
+	if vol := filepath.VolumeName(dir); runtime.GOOS == "windows" && len(vol) == 2 {
+		return "/" + strings.ToLower(vol[:1]) + filepath.ToSlash(dir[2:])
+	}
+	t.Skip("can't create a symlink here")
+	return ""
+}
+
+// T-GITX-01
+func TestHooksDirIsWhereGitRunsHooks(t *testing.T) {
+	r := newRepo(t)
+	want := filepath.Join(r.Root, ".git", "hooks")
+	if dir, err := r.HooksDir(); err != nil || canonical(dir) != canonical(want) {
+		t.Fatalf("HooksDir = %q, %v; want %q", dir, err, want)
+	}
+
+	// A linked worktree has its own git directory but runs the main one's hooks.
+	wtDir := filepath.Join(t.TempDir(), "wt")
+	git(t, r.Root, "worktree", "add", "-q", "-b", "side", wtDir)
+	wt, err := Open(wtDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir, err := wt.HooksDir()
+	if err != nil || !filepath.IsAbs(dir) || canonical(dir) != canonical(want) {
+		t.Fatalf("worktree HooksDir = %q, %v; want the main repository's %q", dir, err, want)
+	}
+}
+
+// T-GITX-02
+func TestRelRootedPathsWithoutADriveLetter(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		t.Skip("drive letters are a Windows matter")
+	}
+	r := newRepo(t)
+	vol := filepath.VolumeName(r.Root) // "C:"
+	rooted := filepath.ToSlash(r.Root[len(vol):])
+	drive := strings.ToLower(vol[:1])
+	tests := []struct {
+		name, p, want string
+		wantOK        bool
+	}{
+		{name: "Git Bash spelling of the clone", p: "/" + drive + rooted + "/a.go", want: "a.go", wantOK: true},
+		{name: "WSL spelling of the clone", p: "/mnt/" + drive + rooted + "/a.go", want: "a.go", wantOK: true},
+		{name: "rooted on the working directory's drive", p: rooted + "/a.go", want: "a.go", wantOK: true},
+		{name: "the same with backslashes", p: filepath.FromSlash(rooted) + `\a.go`, want: "a.go", wantOK: true},
+		{name: "rooted, elsewhere on the drive", p: "/Users/nobody/elsewhere/a.go"},
+		{name: "Git Bash spelling, elsewhere", p: "/" + drive + "/elsewhere/a.go"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, ok := r.Rel(r.Root, tt.p)
+			if ok != tt.wantOK || got != tt.want {
+				t.Fatalf("Rel(%q) = %q, %v; want %q, %v: a path outside the clone must never become a key inside it", tt.p, got, ok, tt.want, tt.wantOK)
+			}
+		})
+	}
+}
+
+// T-GITX-03
+func TestCanonicalFindsTheRootHoweverItIsSpelled(t *testing.T) {
+	r := newRepo(t)
+	link := otherSpelling(t, r.Root)
+
+	if got := Canonical(link); got != r.Root {
+		t.Fatalf("Canonical(%q) = %q, want the root %q", link, got, r.Root)
+	}
+	if got, want := Canonical(filepath.Join(link, "new", "x.go")), filepath.Join(r.Root, "new", "x.go"); got != want {
+		t.Fatalf("Canonical of a file that doesn't exist yet = %q, want %q", got, want)
+	}
+}
+
+// T-GITX-04
+func TestGitStopsAtItsTimeoutWhenAChildHoldsTheOutput(t *testing.T) {
+	r := newRepo(t)
+	start := time.Now()
+	_, err := runTimeout(r.Root, time.Second, "-c", "alias.linger=!sleep 8", "linger")
+	took := time.Since(start)
+	if took < 900*time.Millisecond {
+		t.Skipf("git's shell has no sleep here (%v)", err)
+	}
+	if err == nil || took > 4*time.Second {
+		t.Fatalf("returned after %s with %v; want an error soon after the 1 s timeout", took.Round(100*time.Millisecond), err)
+	}
+}
+
+// T-GITX-05
+func TestNonASCIINamesAreNotQuoted(t *testing.T) {
+	const ignored, tracked = "caf\xc3\xa9.log", "\xe6\x96\x87\xe6\xa1\xa3.txt"
+	r := newRepo(t)
+	write(t, r.Root, ".gitignore", "*.log\n")
+	write(t, r.Root, tracked, "one\n")
+	git(t, r.Root, "add", ".")
+	git(t, r.Root, "commit", "-q", "-m", "names")
+	write(t, r.Root, ignored, "x\n")
+	write(t, r.Root, tracked, "one\ntwo\n")
+
+	if ign := r.Ignored([]string{ignored, "a.go"}); !ign[ignored] || ign["a.go"] {
+		t.Fatalf("ignored = %v, want only %s", ign, ignored)
+	}
+	if got := r.Numstat([]string{tracked, "a.go"})[tracked]; got != "+1 -0" {
+		t.Fatalf("numstat = %q, want +1 -0", got)
 	}
 }
 

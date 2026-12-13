@@ -49,9 +49,10 @@ func (s *State) Release(now time.Time, req ReleaseRequest) (ReleaseResult, error
 	if !validInstanceID(req.Instance) {
 		return ReleaseResult{}, fmt.Errorf("%w: bad agent instance id", ErrInvalidRequest)
 	}
-	paths := req.Paths
+	var paths []pathkey.Ref
 	if req.All {
-		paths = nil
+		// The guest's own leases: already distinct, and bounded by the lease
+		// limit rather than the per-call cap on what a caller may send.
 		for _, l := range s.leasesOf(g.ID) {
 			if !heldByOtherAgent(l, req.Instance) {
 				paths = append(paths, l.Path)
@@ -60,9 +61,7 @@ func (s *State) Release(now time.Time, req ReleaseRequest) (ReleaseResult, error
 		if len(paths) == 0 {
 			return ReleaseResult{}, nil
 		}
-	}
-	paths, err = s.uniquePaths(paths)
-	if err != nil {
+	} else if paths, err = s.uniquePaths(req.Paths); err != nil {
 		return ReleaseResult{}, err
 	}
 	summary := s.clean(req.Summary)
@@ -310,22 +309,34 @@ func (s *State) MarkPushed(now time.Time, guest GuestID, shas []string) (int, er
 	return n, nil
 }
 
-// Settle marks a change record as reached the integration branch, so nobody
-// gets warned about it again. Any guest may report it; repeats are harmless.
-func (s *State) Settle(now time.Time, guest GuestID, recordID uint64) error {
+// Settle marks change records as having reached the integration branch, so
+// nobody gets warned about them again. Any guest may report it; repeats and
+// ids of records already pruned are harmless. It returns how many it settled.
+func (s *State) Settle(now time.Time, guest GuestID, recordIDs []uint64) (int, error) {
 	s.advance(now)
 	if _, err := s.guest(guest); err != nil {
-		return err
+		return 0, err
 	}
+	if len(recordIDs) > s.cfg.MaxPathsPerCall {
+		return 0, ErrTooManyPaths
+	}
+	n := 0
 	for _, rs := range s.records {
 		for _, r := range rs {
-			if r.ID == recordID {
+			if !r.Settled && slices.Contains(recordIDs, r.ID) {
 				r.Settled = true
-				return nil
+				n++
 			}
 		}
 	}
-	return ErrUnknownRecord
+	return n, nil
+}
+
+// OthersRecords returns other guests' unsettled change records on p, newest
+// first: what the guest should know before building on the file.
+func (s *State) OthersRecords(now time.Time, p pathkey.Ref, guest GuestID) []Record {
+	s.advance(now)
+	return s.othersRecords(p.Key(), guest)
 }
 
 // Snapshot is a guest's view of which files are modified relative to HEAD in

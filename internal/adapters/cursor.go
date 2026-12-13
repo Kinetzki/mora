@@ -3,6 +3,8 @@ package adapters
 import (
 	"encoding/json"
 	"fmt"
+	"net"
+	"net/url"
 	"path/filepath"
 	"strings"
 )
@@ -107,7 +109,11 @@ func (c Cursor) Install(env Env) ([]Change, error) {
 	if err != nil {
 		return nil, err
 	}
-	return append(append(changes, change), legacy...), nil
+	rules, err := writeRules(cursorRulesPath(env), cursorRules())
+	if err != nil {
+		return nil, err
+	}
+	return append(append(changes, change, rules), legacy...), nil
 }
 
 func (c Cursor) Uninstall(env Env) ([]Change, error) {
@@ -123,14 +129,20 @@ func (c Cursor) Uninstall(env Env) ([]Change, error) {
 	if err != nil {
 		return nil, err
 	}
-	return append(append(changes, change), legacy...), nil
+	rules, err := removeRules(cursorRulesPath(env))
+	if err != nil {
+		return nil, err
+	}
+	return append(append(changes, change, rules), legacy...), nil
 }
 
 func cursorMCPPath(env Env) string { return filepath.Join(env.UserHome, ".cursor", "mcp.json") }
 
 // removeLegacyCursorMCP drops the server vibe, mora's former name, added to
-// Cursor's mcp.json, recognised by the hub URL and bearer header it wrote.
-// Anything else named vibe stays, and nothing is reported when none is there.
+// Cursor's mcp.json, recognised by what it wrote: a hub on the LAN, addressed
+// as http://<IP>:<port>/mcp, with a bearer header. This file is the user's
+// for every project, so anything else named vibe stays (another product uses
+// the name), and nothing is reported when none is there.
 func removeLegacyCursorMCP(path string) ([]Change, error) {
 	root, _, err := readJSONObject(path)
 	if err != nil {
@@ -138,10 +150,12 @@ func removeLegacyCursorMCP(path string) ([]Change, error) {
 	}
 	servers, _ := root["mcpServers"].(map[string]any)
 	server, _ := servers[legacyName].(map[string]any)
-	url, _ := server["url"].(string)
+	raw, _ := server["url"].(string)
 	headers, _ := server["headers"].(map[string]any)
 	auth, _ := headers["Authorization"].(string)
-	if !strings.HasSuffix(url, "/mcp") || !strings.HasPrefix(auth, "Bearer ") {
+	u, err := url.Parse(raw)
+	if err != nil || u.Scheme != "http" || u.Path != "/mcp" || u.Port() == "" || net.ParseIP(u.Hostname()) == nil ||
+		!strings.HasPrefix(auth, "Bearer ") {
 		return nil, nil
 	}
 	change, err := setJSONKey(path, []string{"mcpServers", legacyName}, nil)

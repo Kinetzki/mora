@@ -71,7 +71,7 @@ func TestMCPTools(t *testing.T) {
 		names = append(names, tool.Name)
 	}
 	slices.Sort(names)
-	if want := []string{"broadcast_plan", "check_workspace_intents", "claim_scope", "release_scope"}; !slices.Equal(names, want) {
+	if want := []string{"broadcast_plan", "check_workspace_intents", "claim_scope", "release_scope", "start_task"}; !slices.Equal(names, want) {
 		t.Fatalf("tools = %v, want %v", names, want)
 	}
 

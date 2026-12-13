@@ -124,6 +124,14 @@ func toPlans(ps []state.Plan, now time.Time) []api.Plan {
 	return out
 }
 
+func toTasks(ts []state.TaskInfo) []api.Task {
+	out := make([]api.Task, 0, len(ts))
+	for _, t := range ts {
+		out = append(out, api.Task{Name: t.Name, Instance: t.Instance, Task: t.Text, ForSecs: secs(t.For)})
+	}
+	return out
+}
+
 func displays(refs []pathkey.Ref) []string {
 	out := make([]string, len(refs))
 	for i, r := range refs {

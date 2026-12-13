@@ -35,9 +35,20 @@ func TestParse(t *testing.T) {
 			want:    Input{Session: "s", Cwd: "/repo", ToolUseID: "tu9"},
 		},
 		{
-			name: "claude session start ignores unknown fields", adapter: Claude{}, event: SessionStart,
+			// agent_type alone is no subagent: claude --agent sets it in the main conversation.
+			name: "claude session start says why it started", adapter: Claude{}, event: SessionStart,
 			payload: `{"session_id":"s","cwd":"/repo","source":"resume","model":"x","agent_type":"y"}`,
-			want:    Input{Session: "s", Cwd: "/repo"},
+			want:    Input{Session: "s", Cwd: "/repo", Source: "resume"},
+		},
+		{
+			name: "claude edit from a subagent", adapter: Claude{}, event: PreEdit,
+			payload: `{"session_id":"s","cwd":"/repo","tool_name":"Edit","agent_id":"a1b2","agent_type":"general-purpose","tool_input":{"file_path":"a.go"}}`,
+			want:    Input{Session: "s", Cwd: "/repo", Paths: []string{"a.go"}, Subagent: true},
+		},
+		{
+			name: "codex is never taken for a subagent", adapter: Codex{}, event: PreEdit,
+			payload: `{"session_id":"thr_1","cwd":"/repo","tool_name":"Write","agent_id":"main","tool_input":{"file_path":"a.go"}}`,
+			want:    Input{Session: "thr_1", Cwd: "/repo", Paths: []string{"a.go"}},
 		},
 		{
 			name: "codex apply_patch", adapter: Codex{}, event: PreEdit,
@@ -66,7 +77,7 @@ func TestParse(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if got.Session != tt.want.Session || got.Cwd != tt.want.Cwd || got.ToolUseID != tt.want.ToolUseID || !slices.Equal(got.Paths, tt.want.Paths) {
+			if !reflect.DeepEqual(got, tt.want) {
 				t.Fatalf("Parse = %+v, want %+v", got, tt.want)
 			}
 		})

@@ -40,7 +40,7 @@ func (s *State) AddGuest(now time.Time, id GuestID, name string, admin bool) (Gu
 
 // RemoveGuest handles leave and kick: every lease the guest holds ends, with
 // a change record for files that had uncommitted changes, and their sessions,
-// plan, waits and notice cursors are dropped.
+// plan, tasks, waits and notice cursors are dropped.
 func (s *State) RemoveGuest(now time.Time, id GuestID, reason string) error {
 	s.advance(now)
 	g, err := s.guest(id)
@@ -56,6 +56,7 @@ func (s *State) RemoveGuest(now time.Time, id GuestID, reason string) error {
 	}
 	maps.DeleteFunc(s.sessions, func(k sessionKey, _ *Session) bool { return k.guest == id })
 	maps.DeleteFunc(s.instances, func(k instanceKey, _ string) bool { return k.guest == id })
+	maps.DeleteFunc(s.tasks, func(k instanceKey, _ *Task) bool { return k.guest == id })
 	maps.DeleteFunc(s.cursors, func(k cursorKey, _ uint64) bool { return k.guest == id })
 	delete(s.plans, id)
 	for key, ws := range s.waiters {
@@ -111,10 +112,13 @@ func (s *State) StartSession(now time.Time, guest GuestID, id SessionID, inst In
 // AgentActive renews every lease one running agent holds whenever it shows
 // a sign of work, so a long task keeps all of its files rather than only the
 // one it touched last. The agent is named by inst; when its process couldn't
-// be told, by its hook session sid. Parked leases stay parked: the agent
+// be told, by its hook session sid. A lease no agent is named on, such as one
+// a shell diff took, also follows the session attached to it: otherwise it
+// would idle out under an agent that is working. Parked leases stay parked: the agent
 // picks each one up again by touching it, so the lease age limit still holds.
 // Hooks and claims count as work; check_workspace_intents doesn't, so an
-// agent stuck polling the board still lets its files go.
+// agent stuck polling the board still lets its files go. The agent's declared
+// task lives on the same signs of work.
 func (s *State) AgentActive(now time.Time, guest GuestID, inst InstanceID, sid SessionID) error {
 	s.advance(now)
 	if _, err := s.guest(guest); err != nil {
@@ -123,12 +127,15 @@ func (s *State) AgentActive(now time.Time, guest GuestID, inst InstanceID, sid S
 	if !validInstanceID(inst) || (sid != "" && !validSessionID(sid)) {
 		return fmt.Errorf("%w: bad agent instance or session id", ErrInvalidRequest)
 	}
+	if t := s.tasks[instanceKey{guest, inst}]; t != nil {
+		t.Deadline = now.Add(s.cfg.MaxAge)
+	}
 	for _, l := range s.leasesOf(guest) {
 		if l.Parked || l.Source != SourceAgent {
 			continue
 		}
 		_, attached := l.Sessions[sid]
-		if (inst != "" && l.Instance == inst) || (inst == "" && sid != "" && attached) {
+		if (inst != "" && l.Instance == inst) || (sid != "" && attached && (inst == "" || l.Instance == "")) {
 			s.renew(now, l)
 		}
 	}

@@ -3,7 +3,6 @@ package adapters
 import (
 	"encoding/json"
 	"fmt"
-	"os"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -21,7 +20,9 @@ func (Codex) Parse(e Event, payload []byte) (Input, error) {
 	if err := json.Unmarshal(payload, &p); err != nil {
 		return Input{}, fmt.Errorf("codex hook payload: %w", err)
 	}
-	in := Input{Session: p.SessionID, Cwd: p.Cwd, ToolUseID: p.ToolUseID}
+	// Subagent stays false: what Codex sends from a subagent isn't documented,
+	// and a field it sent for every call would block every edit.
+	in := Input{Session: p.SessionID, Cwd: p.Cwd, ToolUseID: p.ToolUseID, Source: p.Source}
 	if e == PreEdit || e == PostEdit {
 		if patch := patchText(p.ToolInput); patch != "" {
 			in.Paths = patchPaths(patch)
@@ -77,27 +78,17 @@ const (
 	tomlEnd           = "# <<< mora"
 )
 
-// tomlSections are the markers of mora's section, then of the one vibe,
-// mora's former name, wrote; those must match what vibe wrote exactly.
-var tomlSections = [][2]string{
-	{tomlBegin, tomlEnd},
-	{"# >>> vibe-team (managed by vibe; remove with: vibe uninstall codex)", "# <<< vibe-team"},
+// codexMCP is mora's section of Codex's config.toml. Its second pair of
+// markers is what vibe, mora's former name, wrote; they must match exactly.
+var codexMCP = managedBlock{
+	sections: [][2]string{
+		{tomlBegin, tomlEnd},
+		{"# >>> vibe-team (managed by vibe; remove with: vibe uninstall codex)", "# <<< vibe-team"},
+	},
+	what: "MCP server " + mcpServerName,
 }
 
-// findSection locates mora's (or vibe's) marked section: text[start:end] is
-// all of it, markers included.
-func findSection(text string) (start, end int, found bool) {
-	for _, markers := range tomlSections {
-		begin := strings.Index(text, markers[0])
-		if begin < 0 {
-			continue
-		}
-		if n := strings.Index(text[begin:], markers[1]); n >= 0 {
-			return begin, begin + n + len(markers[1]), true
-		}
-	}
-	return 0, 0, false
-}
+func (c Codex) configPath(env Env) string { return filepath.Join(c.codexHome(env), "config.toml") }
 
 func (c Codex) codexHome(env Env) string {
 	if env.CodexHome != "" {
@@ -113,11 +104,23 @@ func (c Codex) Install(env Env) ([]Change, error) {
 	}
 	block := fmt.Sprintf("[mcp_servers.%s]\nurl = %q\nhttp_headers = { \"Authorization\" = %q }\n",
 		mcpServerName, strings.TrimSuffix(env.HubURL, "/")+"/mcp", "Bearer "+env.Token)
-	change, err := writeManagedBlock(filepath.Join(c.codexHome(env), "config.toml"), block)
+	change, err := codexMCP.write(c.configPath(env), block, func(outside string) error {
+		if strings.Contains(outside, "[mcp_servers."+mcpServerName+"]") {
+			return fmt.Errorf("already defines [mcp_servers.%s] outside mora's section; remove it and run mora install codex again", mcpServerName)
+		}
+		return nil
+	})
 	if err != nil {
 		return nil, err
 	}
-	changes = append(changes, change, Change{Path: "codex", Action: "in Codex, run /hooks and trust the mora hooks, or they won't run"})
+	rules, err := agentsRules.write(codexRulesPath(env), ruleText, nil)
+	if err != nil {
+		return nil, err
+	}
+	if rules.Action != "unchanged" {
+		rules.Action += " (no secrets, safe to commit)"
+	}
+	changes = append(changes, change, rules, Change{Path: "codex", Action: "in Codex, run /hooks and trust the mora hooks, or they won't run"})
 	return changes, nil
 }
 
@@ -126,55 +129,13 @@ func (c Codex) Uninstall(env Env) ([]Change, error) {
 	if err != nil {
 		return nil, err
 	}
-	change, err := writeManagedBlock(filepath.Join(c.codexHome(env), "config.toml"), "")
+	change, err := codexMCP.write(c.configPath(env), "", nil)
 	if err != nil {
 		return nil, err
 	}
-	return append(changes, change), nil
-}
-
-// writeManagedBlock replaces mora's marked section of a TOML file (or appends
-// it), leaving everything else untouched. An empty block removes the section.
-func writeManagedBlock(path, block string) (Change, error) {
-	data, err := os.ReadFile(path)
-	if err != nil && !os.IsNotExist(err) {
-		return Change{}, err
+	rules, err := agentsRules.write(codexRulesPath(env), "", nil)
+	if err != nil {
+		return nil, err
 	}
-	text := string(data)
-	start, end, found := findSection(text)
-	outside := text
-	if found {
-		outside = text[:start] + text[end:]
-	}
-	if block != "" && strings.Contains(outside, "[mcp_servers."+mcpServerName+"]") {
-		return Change{}, fmt.Errorf("%s already defines [mcp_servers.%s] outside mora's section; remove it and run mora install codex again", path, mcpServerName)
-	}
-	var next string
-	switch {
-	case found && block == "":
-		next = strings.TrimRight(text[:start], "\n") + "\n" + strings.TrimLeft(text[end:], "\n")
-		if strings.TrimSpace(next) == "" {
-			next = ""
-		}
-	case found:
-		next = text[:start] + tomlBegin + "\n" + block + tomlEnd + text[end:]
-	case block == "":
-		return Change{Path: path, Action: "nothing to remove"}, nil
-	default:
-		sep := ""
-		if text != "" && !strings.HasSuffix(text, "\n") {
-			sep = "\n"
-		}
-		next = text + sep + "\n" + tomlBegin + "\n" + block + tomlEnd + "\n"
-	}
-	if next == text {
-		return Change{Path: path, Action: "unchanged"}, nil
-	}
-	if err := writeFile(path, []byte(next), len(data) > 0); err != nil {
-		return Change{}, err
-	}
-	if block == "" {
-		return Change{Path: path, Action: "removed MCP server " + mcpServerName}, nil
-	}
-	return Change{Path: path, Action: "set MCP server " + mcpServerName}, nil
+	return append(changes, change, rules), nil
 }

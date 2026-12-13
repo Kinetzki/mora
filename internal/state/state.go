@@ -48,6 +48,7 @@ type State struct {
 	leases     map[string][]*Lease    // by path key; several only in warn mode, one per owner
 	records    map[string][]*Record   // by path key, oldest first
 	plans      map[GuestID]*Plan
+	tasks      map[instanceKey]*Task           // what each running agent says it is working on
 	waiters    map[string]map[waiter]time.Time // path key -> agents denied it, and when
 	stalemates map[string]time.Time            // reported cycles, so each is reported once
 	cursors    map[cursorKey]uint64
@@ -66,6 +67,7 @@ func New(cfg Config) *State {
 		leases:     map[string][]*Lease{},
 		records:    map[string][]*Record{},
 		plans:      map[GuestID]*Plan{},
+		tasks:      map[instanceKey]*Task{},
 		waiters:    map[string]map[waiter]time.Time{},
 		stalemates: map[string]time.Time{},
 		cursors:    map[cursorKey]uint64{},
@@ -98,6 +100,9 @@ func (s *State) expireSessions(now time.Time) {
 		}
 		delete(s.sessions, k)
 		agentGone := sess.Instance != "" && !s.instanceActive(k.guest, sess.Instance)
+		if agentGone {
+			delete(s.tasks, instanceKey{k.guest, sess.Instance})
+		}
 		for _, l := range s.leasesOf(k.guest) {
 			_, attached := l.Sessions[k.id]
 			delete(l.Sessions, k.id)
@@ -157,6 +162,7 @@ func shortDur(d time.Duration) string {
 
 func (s *State) expireSoftState(now time.Time) {
 	maps.DeleteFunc(s.plans, func(_ GuestID, p *Plan) bool { return !now.Before(p.Deadline) })
+	maps.DeleteFunc(s.tasks, func(_ instanceKey, t *Task) bool { return !now.Before(t.Deadline) })
 	for key, ws := range s.waiters {
 		maps.DeleteFunc(ws, func(_ waiter, at time.Time) bool { return !now.Before(at.Add(s.cfg.WaiterTTL)) })
 		if len(ws) == 0 {
@@ -384,12 +390,7 @@ func (s *State) name(id GuestID) string {
 
 // who names a lease's holder in event messages: "Ada", or "Ada (claude 2)"
 // when one of her running agents holds it.
-func (s *State) who(l *Lease) string {
-	if label := s.instances[instanceKey{l.Owner, l.Instance}]; label != "" {
-		return s.name(l.Owner) + " (" + label + ")"
-	}
-	return s.name(l.Owner)
-}
+func (s *State) who(l *Lease) string { return s.agentName(l.Owner, l.Instance) }
 
 // ensureInstance labels a guest's running agent the first time it calls in:
 // its program and a number, such as "claude 2".

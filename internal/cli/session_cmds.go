@@ -11,9 +11,11 @@ import (
 	"os"
 	"os/user"
 	"runtime"
+	"slices"
 	"strconv"
 	"time"
 
+	"mora/internal/adapters"
 	"mora/internal/api"
 	"mora/internal/client"
 	"mora/internal/gitx"
@@ -366,6 +368,9 @@ func rehydrate(ctx context.Context, env *Env, sess *client.Session, repo *gitx.R
 		warnf(env, "couldn't list modified files: %v\n", err)
 		return
 	}
+	// What mora install wrote shows up as modified too; it isn't the
+	// developer's work, and every teammate's clone has the same files.
+	dirty = slices.DeleteFunc(dirty, adapters.Managed)
 	paths := append(dirty, extra...)
 	if len(paths) == 0 {
 		return
@@ -433,10 +438,14 @@ func runKick(ctx context.Context, env *Env, args []string) error {
 	if err != nil {
 		return err
 	}
-	if err := sess.Client(requestTimeout).Do(ctx, http.MethodPost, "/v1/admin/kick", api.KickRequest{Name: pos[0]}, nil); err != nil {
+	var resp api.KickResponse
+	if err := sess.Client(requestTimeout).Do(ctx, http.MethodPost, "/v1/admin/kick", api.KickRequest{Name: pos[0]}, &resp); err != nil {
 		return err
 	}
 	printf(env, "Removed %s; their files were released.\n", pos[0])
+	if resp.InvitesRevoked > 0 {
+		printf(env, "Open invite links were revoked, so the one they joined with no longer works. Make a new one with: %s\n", env.out().cyan("mora invite"))
+	}
 	return nil
 }
 
@@ -506,7 +515,7 @@ func runInvite(ctx context.Context, env *Env, args []string) error {
 	if err := c.Do(ctx, http.MethodPost, "/v1/admin/invite", api.InviteRequest{ExpiresSecs: int64(expires.Seconds()), Uses: *uses}, &resp); err != nil {
 		return err
 	}
-	printf(env, "%s\n(works until %s; revoke with: mora invite --revoke %s)\n", resp.URL, resp.ExpiresAt.Local().Format("Jan 2 15:04"), resp.Code[:6])
+	printf(env, "%s\n(works until %s; revoke with: mora invite --revoke %s)\n", resp.URL, resp.ExpiresAt.Local().Format("Jan 2 15:04"), resp.Code[:min(len(resp.Code), 6)])
 	return nil
 }
 

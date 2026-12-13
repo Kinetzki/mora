@@ -45,7 +45,7 @@ func TestEveryMethodRejectsBadInput(t *testing.T) {
 		}, ErrInvalidRequest},
 		{"MarkPushed unknown guest", func() error { _, err := f.s.MarkPushed(f.now, "mallory", []string{"abc1234"}); return err }, ErrUnknownGuest},
 		{"MarkPushed bad sha", func() error { _, err := f.s.MarkPushed(f.now, "alice", []string{"ABC"}); return err }, ErrBadObjectID},
-		{"Settle unknown guest", func() error { return f.s.Settle(f.now, "mallory", 1) }, ErrUnknownGuest},
+		{"Settle unknown guest", func() error { _, err := f.s.Settle(f.now, "mallory", []uint64{1}); return err }, ErrUnknownGuest},
 		{"ReportSnapshot unknown guest", func() error { return f.s.ReportSnapshot(f.now, Snapshot{Guest: "mallory"}) }, ErrUnknownGuest},
 		{"ReportSnapshot too many", func() error { return f.s.ReportSnapshot(f.now, Snapshot{Guest: "alice", Dirty: three}) }, ErrTooManyPaths},
 		{"StartSession unknown guest", func() error { return f.s.StartSession(f.now, "mallory", "s1", "", "", "") }, ErrUnknownGuest},

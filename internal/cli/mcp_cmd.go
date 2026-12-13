@@ -76,6 +76,7 @@ func serveMCP(ctx context.Context, env *Env, t mcp.Transport) error {
 		Release: forwardTool[hub.ReleaseInput](f),
 		Check:   forwardTool[hub.CheckInput](f),
 		Plan:    forwardTool[hub.PlanInput](f),
+		Task:    forwardTool[hub.StartTaskInput](f),
 	}).Run(ctx, t)
 }
 

@@ -137,6 +137,24 @@ func (s *Session) Save() error {
 	return os.Rename(tmp.Name(), s.path)
 }
 
+// Update saves s unless its file was removed or belongs to another membership
+// by now. Hooks use it: one can run for seconds, and must not bring back a
+// session that mora leave or mora end removed meanwhile, or overwrite the
+// token of a new join.
+func (s *Session) Update() error {
+	cur, err := loadFile(s.path)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if cur.Token != s.Token {
+		return nil
+	}
+	return s.Save()
+}
+
 // Remove deletes the session file.
 func (s *Session) Remove() error {
 	if err := os.Remove(s.path); err != nil && !errors.Is(err, os.ErrNotExist) {

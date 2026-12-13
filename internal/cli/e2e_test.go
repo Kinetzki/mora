@@ -407,6 +407,9 @@ func TestEndToEnd(t *testing.T) {
 		if st.You != "carol" || len(st.Guests) != 3 {
 			t.Fatalf("status after init: %+v", st)
 		}
+		if rules := readFile(t, carol.root, ".claude/rules/mora.md"); !strings.Contains(rules, "One session, one task") {
+			t.Fatalf(".claude/rules/mora.md = %s", rules)
+		}
 		mcpJSON := readFile(t, carol.root, ".mcp.json")
 		if !strings.Contains(mcpJSON, `"command": "mora"`) || strings.Contains(mcpJSON, "127.0.0.1") {
 			t.Fatalf(".mcp.json = %s; want the mora mcp command and no hub address", mcpJSON)
@@ -423,8 +426,18 @@ func TestEndToEnd(t *testing.T) {
 		for _, tool := range tools.Tools {
 			names = append(names, tool.Name)
 		}
-		if !slices.Equal(names, []string{"broadcast_plan", "check_workspace_intents", "claim_scope", "release_scope"}) {
+		if !slices.Equal(names, []string{"broadcast_plan", "check_workspace_intents", "claim_scope", "release_scope", "start_task"}) {
 			t.Fatalf("tools = %v", names)
+		}
+		if got := callText(t, cs, "claim_scope", map[string]any{"paths": []string{"docs/c.md"}, "intent": "before saying what the task is"}); !strings.Contains(got, "start_task") {
+			t.Fatalf("a claim with no task = %q, want a reminder to call start_task", got)
+		}
+		callText(t, cs, "release_scope", map[string]any{"paths": []string{"docs/c.md"}, "summary": "nothing"})
+		if got := callText(t, cs, "start_task", map[string]any{"description": "search box on the listings page"}); !strings.Contains(got, "Task recorded") {
+			t.Fatalf("start_task = %q", got)
+		}
+		if out := alice.mustRun("status"); !strings.Contains(out, "Working on:") || !strings.Contains(out, "search box on the listings page") {
+			t.Fatalf("alice's status doesn't show carol's task:\n%s", out)
 		}
 		if got := callText(t, cs, "claim_scope", map[string]any{"paths": []string{"src/c.go"}, "intent": "try the proxy"}); !strings.Contains(got, "Claimed: src/c.go") {
 			t.Fatalf("claim = %q", got)
@@ -474,9 +487,22 @@ func TestEndToEnd(t *testing.T) {
 		if code, _, _ := bob.run("", "kick", "carol"); code == ExitOK {
 			t.Fatal("a guest kicked someone")
 		}
-		alice.mustRun("kick", "bob")
+		if out := alice.mustRun("kick", "bob"); !strings.Contains(out, "mora invite") {
+			t.Fatalf("kick didn't say the invite links are gone: %s", out)
+		}
 		if code, _, _ := bob.run("", "status"); code != ExitNotJoined {
 			t.Fatalf("kicked bob's status: exit %d", code)
+		}
+		// The link bob joined with would let him straight back in.
+		if code, out, _ := bob.run("", "join", link, "--agents", "none", "--name", "bob"); code == ExitOK {
+			t.Fatalf("kicked bob rejoined with the old link: %s", out)
+		}
+		fresh := inviteRE.FindString(alice.mustRun("invite"))
+		if fresh == "" || fresh == link {
+			t.Fatalf("mora invite after a kick gave %q, want a new link", fresh)
+		}
+		if out := bob.mustRun("join", fresh, "--agents", "none", "--name", "bob"); !strings.Contains(out, "Joined session") {
+			t.Fatalf("join with the new link: %s", out)
 		}
 		alice.mustRun("end")
 		select {
@@ -544,6 +570,20 @@ func TestTwoAgentWindowsInOneClone(t *testing.T) {
 	}
 	if out := alice.mustRun("status"); !strings.Contains(out, "alice (claude 1)") {
 		t.Fatalf("status doesn't say which window holds the file:\n%s", out)
+	}
+
+	callText(t, cs1, "start_task", map[string]any{"description": "bid validation"})
+	callText(t, cs2, "start_task", map[string]any{"description": "listing page"})
+	json.Unmarshal([]byte(alice.mustRun("status", "--json")), &st)
+	want := []api.Task{{Name: "alice", Instance: "claude 1", Task: "bid validation"}, {Name: "alice", Instance: "claude 2", Task: "listing page"}}
+	for i := range st.Tasks {
+		st.Tasks[i].ForSecs = 0
+	}
+	if !slices.Equal(st.Tasks, want) {
+		t.Fatalf("tasks = %+v, want one per window: %+v", st.Tasks, want)
+	}
+	if got := callText(t, cs2, "check_workspace_intents", nil); !strings.Contains(got, "bid validation") {
+		t.Fatalf("window 2 can't see what window 1 is working on:\n%s", got)
 	}
 
 	callText(t, cs1, "release_scope", map[string]any{"paths": []string{"src/a.go"}, "summary": "done"})

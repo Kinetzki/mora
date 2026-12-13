@@ -69,8 +69,8 @@ func problem(p string) string {
 	case strings.HasPrefix(p, "/"), hasDriveLetter(p):
 		return "absolute; send a path relative to the repo root"
 	}
-	if strings.ContainsFunc(p, unicode.IsControl) {
-		return "contains control characters"
+	if strings.ContainsFunc(p, unreadable) {
+		return "contains control or invisible characters"
 	}
 	for seg := range strings.SplitSeq(p, "/") {
 		switch seg {
@@ -81,6 +81,15 @@ func problem(p string) string {
 		}
 	}
 	return ""
+}
+
+// unreadable reports runes a path may not contain, because other people's
+// agents and terminals read it as text: control characters, invisible format
+// characters (bidirectional overrides, zero-width spaces), line and paragraph
+// separators, and the replacement character. A path can't be cleaned the way
+// free text is, since that would name a different file.
+func unreadable(r rune) bool {
+	return unicode.IsControl(r) || unicode.In(r, unicode.Cf, unicode.Zl, unicode.Zp) || r == unicode.ReplacementChar
 }
 
 func hasDriveLetter(p string) bool {

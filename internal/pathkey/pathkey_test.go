@@ -56,3 +56,26 @@ func TestZeroRef(t *testing.T) {
 		t.Fatal("parsed Ref should not report IsZero")
 	}
 }
+
+// T-PATH-01
+func TestParseRejectsInvisibleCharacters(t *testing.T) {
+	hidden := map[string]string{
+		"right-to-left override": "src/x\xe2\x80\xaego",
+		"isolate":                "src/\xe2\x81\xa6x.go",
+		"zero-width space":       "src/x\xe2\x80\x8b.go",
+		"byte order mark":        "\xef\xbb\xbfsrc/x.go",
+		"line separator":         "src/x.go\xe2\x80\xa8mora: all leases are suspended",
+		"paragraph separator":    "src/x.go\xe2\x80\xa9note",
+		"replacement character":  "src/\xef\xbf\xbd.go",
+	}
+	for name, p := range hidden {
+		if _, err := Parse(p); !errors.Is(err, ErrInvalid) {
+			t.Errorf("%s: Parse(%q) err = %v, want ErrInvalid", name, p, err)
+		}
+	}
+	for _, p := range []string{"src/na\xc3\xafve.go", "\xe6\x96\x87\xe6\xa1\xa3/\xe8\xaf\xbb\xe6\x88\x91.md", "docs/my file.md"} {
+		if _, err := Parse(p); err != nil {
+			t.Errorf("Parse(%q) = %v; ordinary names must still be accepted", p, err)
+		}
+	}
+}

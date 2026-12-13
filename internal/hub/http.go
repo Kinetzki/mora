@@ -31,6 +31,7 @@ func (h *Hub) Handler() http.Handler {
 	mux.HandleFunc("POST /v1/claim", h.authed(h.handleClaim))
 	mux.HandleFunc("POST /v1/release", h.authed(h.handleRelease))
 	mux.HandleFunc("POST /v1/plan", h.authed(h.handlePlan))
+	mux.HandleFunc("POST /v1/task", h.authed(h.handleTask))
 	mux.HandleFunc("GET /v1/log", h.authed(h.handleLog))
 	mux.HandleFunc("GET /v1/feed", h.authed(h.handleFeed))
 	mux.HandleFunc("POST /v1/settle", h.authed(h.handleSettle))
@@ -105,17 +106,27 @@ func (h *Hub) authed(fn handlerFunc) http.HandlerFunc {
 			return
 		}
 		r.Body = io.NopCloser(bytes.NewReader(body))
-		h.mu.Lock()
-		m, ok := h.authenticate(token)
-		if !ok {
-			h.mu.Unlock()
+		out, member, err := h.locked(token, w, r, fn)
+		if !member {
 			writeError(w, http.StatusUnauthorized, api.ErrorCodeUnauthorized, "not a member of this session; join again with a new invite")
 			return
 		}
-		out, err := fn(w, r, m)
-		h.mu.Unlock()
 		h.respond(w, out, err)
 	})).ServeHTTP
+}
+
+// locked runs fn for the token's member with h.mu held. The unlock is
+// deferred because net/http recovers a handler's panic and keeps serving: a
+// lock left held would hang every later request, mora end included.
+func (h *Hub) locked(token string, w http.ResponseWriter, r *http.Request, fn handlerFunc) (out any, member bool, err error) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	m, ok := h.authenticate(token)
+	if !ok {
+		return nil, false, nil
+	}
+	out, err = fn(w, r, m)
+	return out, true, err
 }
 
 // admin serves host-only endpoints, reachable only from the host machine.

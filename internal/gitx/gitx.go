@@ -143,12 +143,14 @@ func (r *Repo) Numstat(paths []string) map[string]string {
 	if len(paths) == 0 {
 		return out
 	}
-	text, err := r.Git(append([]string{"diff", "--numstat", "HEAD", "--"}, paths...)...)
+	// -z keeps names as they are: without it git quotes non-ASCII ones.
+	// Renames would add a second name per entry, and mora reports per path.
+	text, err := r.Git(append([]string{"diff", "--numstat", "-z", "--no-renames", "HEAD", "--"}, paths...)...)
 	if err != nil {
 		return out
 	}
-	for line := range strings.Lines(text) {
-		f := strings.SplitN(strings.TrimRight(line, "\r\n"), "\t", 3)
+	for entry := range strings.SplitSeq(text, "\x00") {
+		f := strings.SplitN(entry, "\t", 3)
 		if len(f) != 3 {
 			continue
 		}
@@ -188,7 +190,9 @@ func (r *Repo) Ignored(paths []string) map[string]bool {
 	if len(paths) == 0 {
 		return out
 	}
-	text, _ := r.Git(append([]string{"check-ignore", "--"}, paths...)...) // exit 1 just means none are ignored
+	// check-ignore takes -z only with --stdin, so quoting of non-ASCII names
+	// is turned off instead. Exit 1 just means none are ignored.
+	text, _ := r.Git(append([]string{"-c", "core.quotePath=false", "check-ignore", "--"}, paths...)...)
 	for line := range strings.Lines(text) {
 		out[strings.TrimRight(line, "\r\n")] = true
 	}
@@ -331,19 +335,25 @@ func (r *Repo) HooksPath() string {
 	return strings.TrimSpace(out)
 }
 
-// GitDir returns the absolute path of the repository's .git directory.
-func (r *Repo) GitDir() (string, error) {
-	out, err := r.Git("rev-parse", "--absolute-git-dir")
+// HooksDir returns the directory git runs this work tree's hooks from. A
+// linked worktree has a git directory of its own but shares the main
+// repository's hooks, so this asks git rather than joining ".git/hooks".
+func (r *Repo) HooksDir() (string, error) {
+	out, err := r.Git("rev-parse", "--git-path", "hooks")
 	if err != nil {
 		return "", err
 	}
-	return filepath.FromSlash(strings.TrimSpace(out)), nil
+	dir := filepath.FromSlash(strings.TrimSpace(out))
+	if !filepath.IsAbs(dir) {
+		dir = filepath.Join(r.Root, dir)
+	}
+	return dir, nil
 }
 
 // Rel converts an OS path (absolute, or relative to cwd) to a repo-relative
 // slash path. ok is false for paths outside the work tree or inside .git.
 func (r *Repo) Rel(cwd, p string) (rel string, ok bool) {
-	p = fromWSL(p)
+	p = native(p, cwd)
 	if !filepath.IsAbs(p) {
 		p = filepath.Join(cwd, p)
 	}
@@ -358,6 +368,12 @@ func (r *Repo) Rel(cwd, p string) (rel string, ok bool) {
 	}
 	return rel, true
 }
+
+// Canonical spells a directory the way Repo.Root is spelled, so the path an
+// agent reports as its working directory (through a symlink, an 8.3 name, or
+// in WSL or Git Bash form) finds the clone it is in. It only reads file
+// metadata. Windows junctions are not resolved, here or in Root.
+func Canonical(dir string) string { return canonical(native(dir, "")) }
 
 // canonical resolves symlinks and short names on the longest existing prefix
 // of p, so a file that doesn't exist yet still maps to its real directory.
@@ -390,17 +406,23 @@ func samePath(a, b string) bool {
 	return a == b
 }
 
-// fromWSL maps /mnt/c/... to C:\... when a Windows build gets a WSL path.
-func fromWSL(p string) string {
-	if runtime.GOOS != "windows" || len(p) < 7 || !strings.HasPrefix(p, "/mnt/") || p[6] != '/' {
-		return p
+// native turns the POSIX spellings a Windows build can be handed into a
+// Windows path: /mnt/c/... from WSL and /c/... from Git Bash become C:\...,
+// and any other rooted path with no drive letter lands on cwd's drive, as
+// Windows itself reads it. Go doesn't count such a path as absolute, so
+// without this it would be joined to cwd and look like a file in the clone.
+func native(p, cwd string) string {
+	if runtime.GOOS != "windows" || p == "" || !os.IsPathSeparator(p[0]) || (len(p) > 1 && os.IsPathSeparator(p[1])) {
+		return p // not Windows, relative, has a drive letter, or UNC
 	}
-	drive := p[5]
-	if !('a' <= drive && drive <= 'z' || 'A' <= drive && drive <= 'Z') {
-		return p
+	rest := strings.TrimPrefix(filepath.ToSlash(p), "/mnt")
+	if len(rest) >= 2 && isDriveLetter(rest[1]) && (len(rest) == 2 || rest[2] == '/') {
+		return strings.ToUpper(rest[1:2]) + `:\` + filepath.FromSlash(strings.TrimPrefix(rest[2:], "/"))
 	}
-	return strings.ToUpper(string(drive)) + `:\` + filepath.FromSlash(p[7:])
+	return filepath.VolumeName(cwd) + filepath.FromSlash(p)
 }
+
+func isDriveLetter(c byte) bool { return 'a' <= c && c <= 'z' || 'A' <= c && c <= 'Z' }
 
 func run(dir string, args ...string) (string, error) { return runTimeout(dir, Timeout, args...) }
 
@@ -410,6 +432,9 @@ func runTimeout(dir string, timeout time.Duration, args ...string) (string, erro
 	cmd := exec.CommandContext(ctx, "git", args...)
 	cmd.Dir = dir
 	cmd.Env = append(os.Environ(), "GIT_TERMINAL_PROMPT=0", "LC_ALL=C")
+	// Killing git at the timeout isn't enough: a helper it started (ssh, a
+	// credential manager) can hold the output pipes open, and Run would wait.
+	cmd.WaitDelay = time.Second
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &stdout, &stderr
 	if err := cmd.Run(); err != nil {

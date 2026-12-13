@@ -17,7 +17,9 @@ func (h *Hub) handleHook(_ http.ResponseWriter, r *http.Request, m *member) (any
 	if err := decode(r, &req); err != nil {
 		return nil, err
 	}
-	m.hooksSeen = true
+	if req.Session != "" { // an agent's hook; mora join's own report of modified files carries no session
+		m.hooksSeen = true
+	}
 	now := h.cfg.Now()
 	sid := state.SessionID(req.Session)
 	channel := sessionChannel(req.Session)
@@ -32,8 +34,14 @@ func (h *Hub) handleHook(_ http.ResponseWriter, r *http.Request, m *member) (any
 
 	switch event {
 	case "session-start":
+		// A conversation the hub hasn't seen, unless it carries an earlier one
+		// on, starts with no task: what the agent did before is over.
+		fresh := !h.st.KnownSession(m.id, sid) && req.Source != "resume" && req.Source != "compact"
 		if err := h.st.StartSession(now, m.id, sid, inst, req.Agent, req.Branch); err != nil {
 			return nil, err
+		}
+		if fresh {
+			h.st.EndTask(now, m.id, inst)
 		}
 		h.notices(m, channel, inst, nil, false, 0) // opens the channel at the current end of the feed
 		return api.HookResponse{Context: briefing(h.status(m, 0), h.othersRecordsFor(m, req.Dirty), h.st.InstanceLabel(m.id, inst))}, nil
@@ -163,13 +171,7 @@ func (h *Hub) othersRecordsFor(m *member, dirty []string) map[string][]api.Recor
 		if err != nil {
 			continue
 		}
-		var theirs []state.Record
-		for _, r := range h.st.Records(h.cfg.Now(), refs[0], 3) {
-			if r.Guest != m.id && !r.Settled {
-				theirs = append(theirs, r)
-			}
-		}
-		if len(theirs) > 0 {
+		if theirs := h.st.OthersRecords(h.cfg.Now(), refs[0], m.id); len(theirs) > 0 {
 			out[refs[0].Display()] = toRecords(theirs)
 		}
 	}

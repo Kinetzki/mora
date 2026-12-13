@@ -34,7 +34,8 @@ func FuzzParse(f *testing.F) {
 			t.Fatalf("display %q != input %q", r.Display(), p)
 		case r.Key() != strings.ToLower(p):
 			t.Fatalf("key %q is not the lowercase input", r.Key())
-		case strings.HasPrefix(p, "/"), strings.Contains(p, `\`), strings.ContainsFunc(p, unicode.IsControl):
+		case strings.HasPrefix(p, "/"), strings.Contains(p, `\`), strings.ContainsFunc(p, unicode.IsControl),
+			strings.ContainsFunc(p, func(r rune) bool { return unicode.In(r, unicode.Cf, unicode.Zl, unicode.Zp) }):
 			t.Fatalf("accepted unsafe path %q", p)
 		}
 		for seg := range strings.SplitSeq(p, "/") {

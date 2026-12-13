@@ -23,6 +23,7 @@ type ToolHandlers struct {
 	Release mcp.ToolHandlerFor[ReleaseInput, any]
 	Check   mcp.ToolHandlerFor[CheckInput, any]
 	Plan    mcp.ToolHandlerFor[PlanInput, any]
+	Task    mcp.ToolHandlerFor[StartTaskInput, any]
 }
 
 // NewMCPServer declares the MCP tools with handlers h. The hub serves it over
@@ -49,11 +50,16 @@ func NewMCPServer(h ToolHandlers) *mcp.Server {
 		Name:        "broadcast_plan",
 		Description: "Announce the files you expect to touch for an upcoming task without claiming them. Teammates see the plan, and you learn about overlaps with their claims and plans.",
 	}, h.Plan)
+	mcp.AddTool(s, &mcp.Tool{
+		Name: "start_task",
+		Description: "Say in one line what this session is working on, when you begin a task and whenever the task changes. " +
+			"A session works on one task at a time; teammates and the user's other agents see it on the board.",
+	}, h.Task)
 	return s
 }
 
 func (h *Hub) newMCPServer() *mcp.Server {
-	return NewMCPServer(ToolHandlers{Claim: h.toolClaim, Release: h.toolRelease, Check: h.toolCheck, Plan: h.toolPlan})
+	return NewMCPServer(ToolHandlers{Claim: h.toolClaim, Release: h.toolRelease, Check: h.toolCheck, Plan: h.toolPlan, Task: h.toolTask})
 }
 
 type ClaimInput struct {
@@ -72,6 +78,10 @@ type CheckInput struct{}
 type PlanInput struct {
 	Paths   []string `json:"paths" jsonschema:"files you expect to touch, relative to the repository root"`
 	Summary string   `json:"summary" jsonschema:"one line on the planned task"`
+}
+
+type StartTaskInput struct {
+	Description string `json:"description" jsonschema:"one line on the task this session is working on"`
 }
 
 func (h *Hub) toolClaim(_ context.Context, req *mcp.CallToolRequest, in ClaimInput) (*mcp.CallToolResult, any, error) {
@@ -112,6 +122,9 @@ func (h *Hub) toolClaim(_ context.Context, req *mcp.CallToolRequest, in ClaimInp
 		if len(changed) > 0 {
 			text += "\n\nTeammates changed these files recently. If your clone doesn't have those changes yet, pull or merge before editing:\n" +
 				strings.Join(changed, "\n")
+		}
+		if h.st.TaskOf(m.id, mcpInstance(req)) == "" {
+			text += "\n\n" + noTaskText
 		}
 		return joinText(text, warningsText(results)), nil
 	})
@@ -174,6 +187,16 @@ func (h *Hub) toolPlan(_ context.Context, req *mcp.CallToolRequest, in PlanInput
 			}
 		}
 		return "Plan announced. Overlaps with teammates:\n" + strings.Join(lines, "\n"), nil
+	})
+}
+
+func (h *Hub) toolTask(_ context.Context, req *mcp.CallToolRequest, in StartTaskInput) (*mcp.CallToolResult, any, error) {
+	return h.tool(req, func(m *member) (string, error) {
+		res, err := h.task(m, mcpInstance(req), in.Description)
+		if err != nil {
+			return "", err
+		}
+		return taskText(res), nil
 	})
 }
 

@@ -61,6 +61,8 @@ func (s *State) emit(now time.Time, e Event) {
 
 // feed is a fixed-size ring of events. Each guest may only occupy a share of
 // it, so one noisy or hostile guest can't push everyone else's events out.
+// A guest at its share loses its own oldest event to each new one: dropping
+// the new one instead would silence a busy guest for the rest of the session.
 type feed struct {
 	buf      []Event
 	start    int // index of the oldest event
@@ -86,7 +88,7 @@ func (f *feed) firstSeq() uint64 {
 
 func (f *feed) push(e Event) {
 	if e.Actor != "" && f.quota > 0 && f.perActor[e.Actor] >= f.quota {
-		return
+		f.dropOldestOf(e.Actor)
 	}
 	if f.n == len(f.buf) {
 		f.forget(f.buf[f.start].Actor)
@@ -100,6 +102,24 @@ func (f *feed) push(e Event) {
 	f.n++
 	if e.Actor != "" {
 		f.perActor[e.Actor]++
+	}
+}
+
+// dropOldestOf removes actor's oldest buffered event and closes the gap, so
+// the events left keep their order.
+func (f *feed) dropOldestOf(actor GuestID) {
+	at := func(i int) *Event { return &f.buf[(f.start+i)%len(f.buf)] }
+	for i := range f.n {
+		if at(i).Actor != actor {
+			continue
+		}
+		for j := i; j < f.n-1; j++ {
+			*at(j) = *at(j + 1)
+		}
+		*at(f.n - 1) = Event{}
+		f.n--
+		f.forget(actor)
+		return
 	}
 }
 

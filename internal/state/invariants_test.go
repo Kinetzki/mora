@@ -88,7 +88,7 @@ func runSimulation(t *testing.T, data []byte) {
 	}
 	for step := 0; !r.done() && step < 400; step++ {
 		g := simGuests[r.pick(len(simGuests))]
-		op := r.pick(14)
+		op := r.pick(15)
 		var err error
 		switch op {
 		case 0: // claim_scope or mora claim
@@ -139,12 +139,18 @@ func runSimulation(t *testing.T, data []byte) {
 			}
 		case 12:
 			if r.flag() {
-				err = s.Settle(now, g, uint64(r.pick(12)))
+				_, err = s.Settle(now, g, []uint64{uint64(r.pick(12)), uint64(r.pick(12))})
 			} else {
 				_, err = s.MarkPushed(now, g, []string{fmt.Sprintf("%07x", r.pick(step+1)+1)})
 			}
 		case 13: // any hook or tool call from a running agent
 			err = s.AgentActive(now, g, r.instance(), r.session())
+		case 14: // start_task, or a new conversation dropping the last one
+			if r.flag() {
+				_, err = s.StartTask(now, g, r.instance(), []string{"api", "ui"}[r.pick(2)])
+			} else {
+				s.EndTask(now, g, r.instance())
+			}
 		}
 		if err != nil && !isAllowed(err) {
 			t.Fatalf("step %d, op %d, guest %s: unexpected error %v", step, op, g, err)
@@ -236,6 +242,20 @@ func invariantViolation(s *State, now time.Time) string {
 			if r.Path.Key() != key || r.Name == "" || (i > 0 && rs[i-1].ID >= r.ID) {
 				return fmt.Sprintf("malformed record list for %s", key)
 			}
+		}
+	}
+	for k, t := range s.tasks {
+		switch {
+		case s.guests[k.guest] == nil:
+			return fmt.Sprintf("unknown guest %s has a task", k.guest)
+		case t.Guest != k.guest || t.Instance != k.id:
+			return fmt.Sprintf("task of %s (agent %q) filed under %s (agent %q)", t.Guest, t.Instance, k.guest, k.id)
+		case t.Text == "" || len([]rune(t.Text)) > s.cfg.MaxTextLen:
+			return fmt.Sprintf("%s has a task of %d characters", k.guest, len([]rune(t.Text)))
+		case !t.Deadline.After(now):
+			return fmt.Sprintf("expired task of %s survived", k.guest)
+		case k.id != "" && s.instances[k] == "":
+			return fmt.Sprintf("task of %s belongs to unlabelled agent %s", k.guest, k.id)
 		}
 	}
 	counts := map[GuestID]int{}

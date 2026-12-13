@@ -87,6 +87,22 @@ func renderStatus(env *Env, st api.StatusResponse) {
 		people = append(people, p)
 	}
 	printf(env, "%s %s\n\n", s.bold("People:"), strings.Join(people, ", "))
+	if len(st.Tasks) > 0 {
+		printf(env, "%s\n", s.bold("Working on:"))
+		var rows [][]cell
+		for _, t := range st.Tasks {
+			who := cell{"  " + t.Name, nil}
+			if t.Name == st.You {
+				who.paint = s.cyan
+			}
+			if t.Instance != "" {
+				who.text += " (" + t.Instance + ")"
+			}
+			rows = append(rows, []cell{who, {t.Task, nil}, {dur(t.ForSecs), s.dim}})
+		}
+		printTable(env.Stdout, rows)
+		printf(env, "\n")
+	}
 	if len(st.Leases) == 0 {
 		printf(env, "Nobody holds any file.\n")
 	} else {
@@ -365,6 +381,38 @@ func runPlan(ctx context.Context, env *Env, args []string) error {
 		for _, p := range o.Planners {
 			printf(env, "  %s is also in %s's plan\n", o.Path, p)
 		}
+	}
+	return nil
+}
+
+func runTask(ctx context.Context, env *Env, args []string) error {
+	fs := newFlags(env, "agent task", "\"one line on the task\" [--json]")
+	asJSON := fs.Bool("json", false, "print JSON")
+	pos, err := parseFlags(fs, args)
+	if err != nil {
+		return err
+	}
+	description := strings.TrimSpace(strings.Join(pos, " "))
+	if description == "" {
+		return usagef("say what the task is: mora agent task \"one line\"")
+	}
+	sess, _, _, err := joined(env)
+	if err != nil {
+		return err
+	}
+	c := sess.Client(requestTimeout)
+	c.Agent = env.agentID() // the agent whose shell ran this, so the task is that agent's when the hub knows it
+	var resp api.TaskResponse
+	if err := c.Do(ctx, http.MethodPost, "/v1/task", api.TaskRequest{Description: description}, &resp); err != nil {
+		return err
+	}
+	if *asJSON {
+		return printJSON(env, resp)
+	}
+	printf(env, "Task recorded.\n")
+	if len(resp.Holding) > 0 {
+		warnf(env, "mora: you still hold files from your last task (%q): %s. Release the ones that task is done with before you go on.\n",
+			resp.Previous, strings.Join(resp.Holding, ", "))
 	}
 	return nil
 }

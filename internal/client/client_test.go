@@ -160,3 +160,47 @@ func TestHomeOverride(t *testing.T) {
 		t.Fatalf("Home = %q, %v", h, err)
 	}
 }
+
+// T-HOOK-04
+func TestUpdateLeavesARemovedOrReplacedSessionAlone(t *testing.T) {
+	home, root := t.TempDir(), t.TempDir()
+	s := ForRoot(home, root)
+	s.Name, s.Token = "bob", "first"
+	if err := s.Save(); err != nil {
+		t.Fatal(err)
+	}
+	held, err := Find(home, root) // what a running hook holds
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	held.AddOffline("a.go")
+	if err := held.Update(); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := Find(home, root); got == nil || len(got.Offline) != 1 {
+		t.Fatalf("Update on an unchanged session didn't save: %+v", got)
+	}
+
+	rejoined := ForRoot(home, root)
+	rejoined.Name, rejoined.Token = "bob", "second"
+	if err := rejoined.Save(); err != nil {
+		t.Fatal(err)
+	}
+	if err := held.Update(); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := Find(home, root); got == nil || got.Token != "second" || len(got.Offline) != 0 {
+		t.Fatalf("Update overwrote a new join: %+v", got)
+	}
+
+	if err := rejoined.Remove(); err != nil {
+		t.Fatal(err)
+	}
+	if err := held.Update(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Find(home, root); !errors.Is(err, ErrNoSession) {
+		t.Fatalf("Update brought back a removed session: %v", err)
+	}
+}

@@ -164,6 +164,17 @@ type PlanResponse struct {
 	Notices  Notices       `json:"notices"`
 }
 
+// TaskRequest declares what the calling agent is working on.
+type TaskRequest struct {
+	Description string `json:"description"`
+}
+
+type TaskResponse struct {
+	Previous string   `json:"previous,omitempty"` // the task this one replaced
+	Holding  []string `json:"holding,omitempty"`  // files still held from that task
+	Notices  Notices  `json:"notices"`
+}
+
 // Lease is one row of the board.
 type Lease struct {
 	Path     string `json:"path"`
@@ -188,6 +199,14 @@ type Plan struct {
 	LeftSecs int64    `json:"leftSecs"`
 }
 
+// Task is what one running agent says it is working on.
+type Task struct {
+	Name     string `json:"name"`
+	Instance string `json:"instance,omitempty"` // which of their running agents, such as "claude 2"
+	Task     string `json:"task"`
+	ForSecs  int64  `json:"forSecs"`
+}
+
 type Guest struct {
 	Name      string `json:"name"`
 	Host      bool   `json:"host,omitempty"`
@@ -204,6 +223,7 @@ type StatusResponse struct {
 	Guests            []Guest  `json:"guests"`
 	Leases            []Lease  `json:"leases"`
 	Plans             []Plan   `json:"plans"`
+	Tasks             []Task   `json:"tasks"`
 	Records           []Record `json:"records"`
 	Notices           Notices  `json:"notices"`
 }
@@ -223,6 +243,7 @@ type FeedResponse struct {
 type HookRequest struct {
 	Session  string            `json:"session"`
 	Agent    string            `json:"agent"`
+	Source   string            `json:"source,omitempty"` // session-start: how the conversation began, such as startup or resume
 	Branch   string            `json:"branch,omitempty"`
 	Paths    []string          `json:"paths,omitempty"`
 	Dirty    []string          `json:"dirty,omitempty"`    // stop, session-start: files modified vs HEAD
@@ -289,6 +310,12 @@ type InviteResponse struct {
 
 type KickRequest struct {
 	Name string `json:"name"`
+}
+
+// KickResponse says how many invite links the kick revoked: every open one,
+// since the removed guest holds a link that would let them rejoin.
+type KickResponse struct {
+	InvitesRevoked int `json:"invitesRevoked"`
 }
 
 // Empty is the body of responses that carry nothing.

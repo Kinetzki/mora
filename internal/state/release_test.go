@@ -255,14 +255,56 @@ func TestMarkPushedAndSettle(t *testing.T) {
 		t.Fatal("record not marked pushed")
 	}
 
-	if err := f.s.Settle(f.now, "bob", rec.ID); err != nil {
-		t.Fatal(err)
+	if n, err := f.s.Settle(f.now, "bob", []uint64{rec.ID}); err != nil || n != 1 {
+		t.Fatalf("Settle = %d, %v; want 1 record", n, err)
 	}
 	if res := f.take("bob", "main", "a.go"); len(res.Paths[0].Records) != 0 {
 		t.Fatal("a settled record still drives stale-base warnings")
 	}
-	if err := f.s.Settle(f.now, "bob", 9999); !errors.Is(err, ErrUnknownRecord) {
-		t.Fatalf("err = %v, want ErrUnknownRecord", err)
+}
+
+// T-STATE-06
+func TestSettleTakesManyRecordsInOneCall(t *testing.T) {
+	f := newFixture(t, func(c *Config) { c.MaxPathsPerCall = 3 })
+	f.edit("alice", "s1", "main", "a.go", "b.go")
+	f.release("alice", "done", "a.go", "b.go")
+	recs := f.s.Records(f.now, pathkey.Ref{}, 0)
+	if len(recs) != 2 {
+		t.Fatalf("records = %d, want 2", len(recs))
+	}
+
+	if n, err := f.s.Settle(f.now, "bob", nil); err != nil || n != 0 {
+		t.Fatalf("Settle(nothing) = %d, %v", n, err)
+	}
+	if _, err := f.s.Settle(f.now, "bob", []uint64{recs[0].ID, recs[1].ID, 9998, 9999}); !errors.Is(err, ErrTooManyPaths) {
+		t.Fatalf("err = %v, want ErrTooManyPaths for more ids than one call may carry", err)
+	}
+	if left := f.s.OthersRecords(f.now, pathkey.MustParse("a.go"), "bob"); len(left) != 1 {
+		t.Fatal("a refused call settled something")
+	}
+	// A repeated id and one whose record is long gone are both harmless.
+	if n, err := f.s.Settle(f.now, "bob", []uint64{recs[0].ID, recs[0].ID, 9999}); err != nil || n != 1 {
+		t.Fatalf("Settle = %d, %v; want exactly the one known record", n, err)
+	}
+	if n, _ := f.s.Settle(f.now, "bob", []uint64{recs[0].ID}); n != 0 {
+		t.Fatal("settling twice counted twice")
+	}
+}
+
+// T-STATE-01
+func TestReleaseAllIsNotBoundByThePerCallLimit(t *testing.T) {
+	f := newFixture(t, func(c *Config) { c.MaxPathsPerCall, c.MaxLeasesPerGuest = 2, 5 })
+	f.take("alice", "main", "a.go", "b.go")
+	f.take("alice", "main", "c.go", "d.go")
+	f.take("alice", "main", "e.go")
+
+	res, err := f.s.Release(f.now, ReleaseRequest{Guest: "alice", All: true})
+
+	if err != nil || len(res.Released) != 5 {
+		t.Fatalf("released %d of 5, %v; --all must free every lease up to the lease limit", len(res.Released), err)
+	}
+	if _, err := f.s.Release(f.now, ReleaseRequest{Guest: "alice", Paths: refs("a.go", "b.go", "c.go")}); !errors.Is(err, ErrTooManyPaths) {
+		t.Fatalf("err = %v; a caller's own list is still capped", err)
 	}
 }
 

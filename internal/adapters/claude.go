@@ -23,6 +23,11 @@ type claudePayload struct {
 	ToolName  string         `json:"tool_name"`
 	ToolUseID string         `json:"tool_use_id"`
 	ToolInput map[string]any `json:"tool_input"`
+	Source    string         `json:"source"`
+	// AgentID is there only when the hook fires inside a subagent (or an
+	// in-process teammate). agent_type is no such sign: claude --agent sets
+	// it in the main conversation too.
+	AgentID string `json:"agent_id"`
 }
 
 func (Claude) Parse(e Event, payload []byte) (Input, error) {
@@ -30,7 +35,7 @@ func (Claude) Parse(e Event, payload []byte) (Input, error) {
 	if err := json.Unmarshal(payload, &p); err != nil {
 		return Input{}, fmt.Errorf("claude hook payload: %w", err)
 	}
-	in := Input{Session: p.SessionID, Cwd: p.Cwd, ToolUseID: p.ToolUseID}
+	in := Input{Session: p.SessionID, Cwd: p.Cwd, ToolUseID: p.ToolUseID, Source: p.Source, Subagent: p.AgentID != ""}
 	if e == PreEdit || e == PostEdit {
 		in.Paths = pathsFromToolInput(p.ToolInput)
 	}
@@ -71,8 +76,10 @@ func renderHookSpecific(e Event, out Output) ([]byte, int) {
 }
 
 const (
-	claudeEditMatcher  = "Edit|Write|MultiEdit|NotebookEdit"
-	claudeShellMatcher = "Bash"
+	claudeEditMatcher = "Edit|Write|MultiEdit|NotebookEdit"
+	// On Windows Claude Code also has a PowerShell tool, and a formatter or
+	// Set-Content run through it edits files just as Bash does.
+	claudeShellMatcher = "Bash|PowerShell"
 	mcpServerName      = "mora"
 )
 
@@ -100,7 +107,11 @@ func (c Claude) Install(env Env) ([]Change, error) {
 	if err != nil {
 		return nil, err
 	}
-	changes = append(legacy, changes...)
+	rules, err := writeRules(claudeRulesPath(env), claudeRules())
+	if err != nil {
+		return nil, err
+	}
+	changes = append(append(legacy, changes...), rules)
 	if mode == MCPLocal {
 		// A local registration takes precedence over .mcp.json, which may be
 		// the team's, so that file stays; only this developer's approval goes.
@@ -131,7 +142,11 @@ func (c Claude) Uninstall(env Env) ([]Change, error) {
 	if err != nil {
 		return nil, err
 	}
-	changes = append(append(legacy, changes...), approval, project)
+	rules, err := removeRules(claudeRulesPath(env))
+	if err != nil {
+		return nil, err
+	}
+	changes = append(append(legacy, changes...), approval, project, rules)
 	if env.RunClaude != nil {
 		if _, err := env.RunClaude("mcp", "remove", "--scope", "local", mcpServerName); err == nil {
 			changes = append(changes, Change{Path: "claude mcp (local scope)", Action: "removed MCP server " + mcpServerName})

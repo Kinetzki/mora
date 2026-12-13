@@ -211,8 +211,11 @@ func (s *State) take(now time.Time, g *Guest, p pathkey.Ref, branch string, own 
 		}
 		s.leases[p.Key()] = append(s.leases[p.Key()], l)
 	case l.Parked:
+		// Its agent is gone: the lease now belongs to whoever picked it up,
+		// the developer when no agent did.
 		l.Parked = false
 		l.GrantedAt = now
+		l.Instance = o.instance
 	}
 	l.Branch = branch
 	if o.agent != "" {

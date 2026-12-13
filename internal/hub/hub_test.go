@@ -524,3 +524,127 @@ func TestConcurrentClaims(t *testing.T) {
 }
 
 func itoa(n uint64) string { return strconv.FormatUint(n, 10) }
+
+// T-HUB-01
+func TestHandlerPanicReleasesTheLock(t *testing.T) {
+	th := newTestHub(t)
+	boom := th.h.authed(func(http.ResponseWriter, *http.Request, *member) (any, error) { panic("boom") })
+	req := httptest.NewRequest(http.MethodPost, "/v1/claim", strings.NewReader("{}"))
+	req.Header.Set(api.VersionHeader, api.Version)
+	req.Header.Set("Authorization", "Bearer "+th.alice.token)
+
+	func() {
+		defer func() { _ = recover() }() // net/http recovers a handler's panic the same way
+		boom(httptest.NewRecorder(), req)
+	}()
+
+	if !th.h.mu.TryLock() {
+		t.Fatal("the hub's lock is still held after a handler panicked: every later request would hang")
+	}
+	th.h.mu.Unlock()
+	if got := th.alice.status(); got.SessionID == "" {
+		t.Fatal("the hub stopped answering")
+	}
+}
+
+// T-HUB-02
+func TestSettleRefusesAnOversizedList(t *testing.T) {
+	th := newTestHub(t)
+	ids := make([]uint64, state.DefaultConfig().MaxPathsPerCall+1)
+	for i := range ids {
+		ids[i] = uint64(i + 1)
+	}
+	if got, code := errorCode(t, th, th.alice.token, http.MethodPost, "/v1/settle", api.SettleRequest{Records: ids}); got != http.StatusConflict || code != api.ErrorCodeLimit {
+		t.Fatalf("status %d, code %q; want 409 limit", got, code)
+	}
+	if s := th.alice.do(http.MethodPost, "/v1/settle", api.SettleRequest{Records: ids[:3]}, nil); s != http.StatusOK {
+		t.Fatalf("settling unknown records: status %d, want 200 (they were pruned already)", s)
+	}
+}
+
+// T-HUB-03
+func TestOnlyAnAgentHookMarksAGuestProtected(t *testing.T) {
+	th := newTestHub(t)
+	bob := th.join("bob", "/home/bob/repo")
+	hooks := func() bool {
+		for _, g := range th.alice.status().Guests {
+			if g.Name == "bob" {
+				return g.Hooks
+			}
+		}
+		t.Fatal("bob isn't in the session")
+		return false
+	}
+
+	bob.hook("post-edit", api.HookRequest{Agent: "rehydrate", Branch: "main", Paths: []string{"wip.go"}}) // what mora join sends
+	if hooks() {
+		t.Fatal("mora join's own report made bob look protected, though no agent hook has run")
+	}
+	bob.hook("prompt", api.HookRequest{Session: "conv-1", Agent: "claude", Branch: "main"})
+	if !hooks() {
+		t.Fatal("an agent's hook called in, but bob still shows as unprotected")
+	}
+}
+
+// T-HUB-04
+func TestBriefingKeepsATeammatesChangeBehindNewerRecords(t *testing.T) {
+	th := newTestHub(t)
+	bob := th.join("bob", "/home/bob/repo")
+	bob.hook("post-edit", api.HookRequest{Session: "b1", Agent: "claude", Branch: "main", Paths: []string{"f.go"}})
+	if s := bob.do(http.MethodPost, "/v1/release", api.ReleaseRequest{Paths: []string{"f.go"}, Summary: "renamed Load to Open"}, nil); s != http.StatusOK {
+		t.Fatalf("release: status %d", s)
+	}
+	for _, sha := range []string{"aaaa111", "bbbb222", "cccc333"} {
+		th.tick(time.Minute)
+		commit := api.CommitRequest{Sha: sha, Branch: "main", Files: []api.CommitFile{{Path: "f.go", Blob: "b10b"}}}
+		if s := th.alice.do(http.MethodPost, "/v1/git/commit", commit, nil); s != http.StatusOK {
+			t.Fatalf("commit: status %d", s)
+		}
+	}
+
+	brief := th.alice.hook("session-start", api.HookRequest{Session: "a1", Agent: "claude", Branch: "main", Dirty: []string{"f.go"}}).Context
+
+	if !strings.Contains(brief, "renamed Load to Open") {
+		t.Fatalf("alice's own three commits pushed bob's change out of her briefing:\n%s", brief)
+	}
+}
+
+// T-HUB-05
+func TestBriefingDoesNotMistakeAGuestNamedYouForTheReader(t *testing.T) {
+	th := newTestHub(t)
+	you := th.join("you", "/home/you/repo")
+	you.claim("src/auth.go")
+
+	brief := th.alice.hook("session-start", api.HookRequest{Session: "a1", Agent: "claude", Branch: "main"}).Context
+
+	if strings.Contains(brief, "No teammate holds any file") || strings.Contains(brief, "Files you hold") {
+		t.Fatalf("a teammate's file is listed as alice's own:\n%s", brief)
+	}
+}
+
+// T-HUB-06
+func TestKickRevokesInvites(t *testing.T) {
+	th := newTestHub(t)
+	code, _ := th.h.NewInvite(time.Hour, 0)
+	joinBob := api.JoinRequest{Invite: code, Name: "bob", RepoFingerprint: "fp-1", RepoRoot: "/home/bob/repo"}
+	if s := th.do("", http.MethodPost, "/v1/join", joinBob, nil); s != http.StatusOK {
+		t.Fatalf("join: status %d", s)
+	}
+
+	var kicked api.KickResponse
+	if s := th.alice.do(http.MethodPost, "/v1/admin/kick", api.KickRequest{Name: "bob"}, &kicked); s != http.StatusOK || kicked.InvitesRevoked != 1 {
+		t.Fatalf("kick: status %d, %+v; want the one open invite revoked", s, kicked)
+	}
+
+	if got, _ := errorCode(t, th, "", http.MethodPost, "/v1/join", joinBob); got != http.StatusForbidden {
+		t.Fatalf("rejoining with the old link: status %d, want 403", got)
+	}
+	var inv api.InviteResponse
+	if s := th.alice.do(http.MethodPost, "/v1/admin/invite", api.InviteRequest{}, &inv); s != http.StatusOK {
+		t.Fatalf("new invite: status %d", s)
+	}
+	joinBob.Invite = inv.Code
+	if s := th.do("", http.MethodPost, "/v1/join", joinBob, nil); s != http.StatusOK {
+		t.Fatalf("joining with a link made after the kick: status %d", s)
+	}
+}
