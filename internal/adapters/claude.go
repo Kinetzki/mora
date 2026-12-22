@@ -50,6 +50,8 @@ var claudeEventNames = map[Event]string{
 	PostEdit:     "PostToolUse",
 	PreShell:     "PreToolUse",
 	PostShell:    "PostToolUse",
+
+	PostShellFailed: "PostToolUseFailure",
 }
 
 func (Claude) Render(e Event, out Output) ([]byte, int) { return renderHookSpecific(e, out) }
@@ -103,7 +105,8 @@ func (c Claude) Install(env Env) ([]Change, error) {
 	if err != nil {
 		return nil, err
 	}
-	changes, err := writeHooks(claudeSettings(env), claudeStyleHooks(c.Name(), claudeEditMatcher, claudeShellMatcher, true), c.Name())
+	path, hooks := c.hookConfig(env)
+	changes, err := writeHooks(path, hooks, c.Name())
 	if err != nil {
 		return nil, err
 	}
@@ -153,6 +156,14 @@ func (c Claude) Uninstall(env Env) ([]Change, error) {
 		}
 	}
 	return changes, nil
+}
+
+func (c Claude) hookConfig(env Env) (string, map[string][]any) {
+	hooks := claudeStyleHooks(c.Name(), claudeEditMatcher, claudeShellMatcher)
+	// A command that exits non-zero fires this instead of PostToolUse. Codex
+	// runs PostToolUse either way.
+	hooks["PostToolUseFailure"] = []any{claudeStyleHook(c.Name(), PostShellFailed, claudeShellMatcher, 10)}
+	return claudeSettings(env), hooks
 }
 
 func claudeSettings(env Env) string {
@@ -325,27 +336,25 @@ func redact(args []string) []string {
 	return out
 }
 
-// claudeStyleHooks builds the hooks section Claude Code and Codex share.
-// withShell adds the shell before/after hooks that catch formatter and codegen edits.
-func claudeStyleHooks(agent, editMatcher, shellMatcher string, withShell bool) map[string][]any {
-	entry := func(e Event, matcher string, timeout int) any {
-		group := map[string]any{"hooks": []any{map[string]any{"type": "command", "command": hookCommand(agent, e), "timeout": timeout}}}
-		if matcher != "" {
-			group["matcher"] = matcher
-		}
-		return group
+// claudeStyleHook is one hook group in the shape Claude Code and Codex share.
+func claudeStyleHook(agent string, e Event, matcher string, timeout int) any {
+	group := map[string]any{"hooks": []any{map[string]any{"type": "command", "command": hookCommand(agent, e), "timeout": timeout}}}
+	if matcher != "" {
+		group["matcher"] = matcher
 	}
-	hooks := map[string][]any{
+	return group
+}
+
+// claudeStyleHooks builds the hooks section Claude Code and Codex share. The
+// shell hooks catch formatter and codegen edits.
+func claudeStyleHooks(agent, editMatcher, shellMatcher string) map[string][]any {
+	entry := func(e Event, matcher string, timeout int) any { return claudeStyleHook(agent, e, matcher, timeout) }
+	return map[string][]any{
 		"SessionStart":     {entry(SessionStart, "", 10)},
 		"UserPromptSubmit": {entry(Prompt, "", 5)},
-		"PreToolUse":       {entry(PreEdit, editMatcher, 5)},
-		"PostToolUse":      {entry(PostEdit, editMatcher, 5)},
+		"PreToolUse":       {entry(PreEdit, editMatcher, 5), entry(PreShell, shellMatcher, 5)},
+		"PostToolUse":      {entry(PostEdit, editMatcher, 5), entry(PostShell, shellMatcher, 10)},
 		"Stop":             {entry(Stop, "", 10)},
 		"SessionEnd":       {entry(SessionEnd, "", 3)},
 	}
-	if withShell {
-		hooks["PreToolUse"] = append(hooks["PreToolUse"], entry(PreShell, shellMatcher, 5))
-		hooks["PostToolUse"] = append(hooks["PostToolUse"], entry(PostShell, shellMatcher, 10))
-	}
-	return hooks
 }

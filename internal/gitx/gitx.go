@@ -109,7 +109,9 @@ func (r *Repo) Head() (string, error) {
 }
 
 // Dirty lists files modified relative to HEAD, including new untracked files
-// but not ignored ones, as repo-relative slash paths.
+// but not ignored ones, as repo-relative slash paths. A repository inside the
+// clone, which git lists as a directory ("vendored/"), is left out: it is no
+// file, and its own files aren't this repository's.
 func (r *Repo) Dirty() ([]string, error) {
 	out, err := r.Git("status", "--porcelain=v1", "-z", "--untracked-files=all")
 	if err != nil {
@@ -126,7 +128,9 @@ func parseStatus(out string) []string {
 		if len(entry) < 4 {
 			continue
 		}
-		paths = append(paths, entry[3:])
+		if !strings.HasSuffix(entry, "/") {
+			paths = append(paths, entry[3:])
+		}
 		if entry[0] == 'R' || entry[0] == 'C' {
 			i++ // the next field is the rename's source path
 			if i < len(fields) && fields[i] != "" {
@@ -303,9 +307,9 @@ func (r *Repo) UserName() string {
 	return strings.TrimSpace(out)
 }
 
-// Staged lists the files staged for the next commit.
+// Staged lists the files staged for the next commit; for a rename, both names.
 func (r *Repo) Staged() ([]string, error) {
-	out, err := r.Git("diff", "--cached", "--name-only", "-z")
+	out, err := r.Git("diff", "--cached", "--name-only", "--no-renames", "-z")
 	if err != nil {
 		return nil, err
 	}
@@ -431,7 +435,10 @@ func runTimeout(dir string, timeout time.Duration, args ...string) (string, erro
 	defer cancel()
 	cmd := exec.CommandContext(ctx, "git", args...)
 	cmd.Dir = dir
-	cmd.Env = append(os.Environ(), "GIT_TERMINAL_PROMPT=0", "LC_ALL=C")
+	// mora runs git on its own account while the user or an agent works in the
+	// clone. It must not hold the index lock they need (git status takes it to
+	// save refreshed file times), or ask for a password in a window of its own.
+	cmd.Env = append(os.Environ(), "GIT_OPTIONAL_LOCKS=0", "GIT_TERMINAL_PROMPT=0", "GCM_INTERACTIVE=0", "LC_ALL=C")
 	// Killing git at the timeout isn't enough: a helper it started (ssh, a
 	// credential manager) can hold the output pipes open, and Run would wait.
 	cmd.WaitDelay = time.Second

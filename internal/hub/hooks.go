@@ -25,6 +25,12 @@ func (h *Hub) handleHook(_ http.ResponseWriter, r *http.Request, m *member) (any
 	channel := sessionChannel(req.Session)
 	inst := instanceOf(r.Header)
 	event := r.PathValue("event")
+	if event == "session-start" {
+		// Before anything records the process this conversation runs in now.
+		if err := h.st.ResumeSession(now, m.id, sid, inst); err != nil {
+			return nil, err
+		}
+	}
 	if event != "session-end" {
 		// Any hook call shows the agent is working, which keeps all its files.
 		if err := h.st.AgentActive(now, m.id, inst, sid); err != nil {
@@ -43,20 +49,29 @@ func (h *Hub) handleHook(_ http.ResponseWriter, r *http.Request, m *member) (any
 		if fresh {
 			h.st.EndTask(now, m.id, inst)
 		}
-		h.notices(m, channel, inst, nil, false, 0) // opens the channel at the current end of the feed
-		return api.HookResponse{Context: briefing(h.status(m, 0), h.othersRecordsFor(m, req.Dirty), h.st.InstanceLabel(m.id, inst))}, nil
+		// A conversation that goes on (resumed, compacted) gets what it hasn't
+		// read yet; for a new one this opens its channel, with nothing unread.
+		unread := noticesText(h.notices(m, channel, inst, nil, false, 10))
+		brief := briefing(h.status(m, 0), h.othersRecordsFor(m, req.Dirty), h.st.InstanceLabel(m.id, inst))
+		return api.HookResponse{Context: joinText(brief, unread, h.wanted(m, inst))}, nil
 	case "prompt":
 		if err := h.st.StartSession(now, m.id, sid, inst, req.Agent, req.Branch); err != nil {
 			return nil, err
 		}
-		return api.HookResponse{Context: noticesText(h.notices(m, channel, inst, nil, false, 10))}, nil
+		return api.HookResponse{Context: joinText(noticesText(h.notices(m, channel, inst, nil, false, 10)), h.wanted(m, inst))}, nil
 	case "pre-edit":
 		return h.preEdit(m, req, inst)
 	case "post-edit":
-		return h.reportEdits(m, req, inst)
+		resp, err := h.reportEdits(m, req, inst)
+		if err == nil && req.Session != "" { // mora join's own report has no agent reading it
+			resp.Context = joinText(resp.Context, h.wanted(m, inst))
+		}
+		return resp, err
 	case "shell-diff":
 		// A shell diff sees the whole clone, other agents' edits included, so
-		// it reports for the developer rather than for this agent.
+		// it reports for the developer rather than for this agent. It may also
+		// come from a subagent, so who waits for files isn't said here: it is
+		// said once, and has to reach the main conversation.
 		return h.reportEdits(m, req, "")
 	case "stop":
 		return api.HookResponse{}, h.snapshot(m, req)
@@ -78,9 +93,9 @@ func instanceOf(header http.Header) state.InstanceID {
 }
 
 func (h *Hub) preEdit(m *member, req api.HookRequest, inst state.InstanceID) (api.HookResponse, error) {
-	paths, err := m.parsePaths(req.Paths)
-	if err != nil || len(paths) == 0 {
-		return api.HookResponse{}, err
+	paths, unusable := m.usablePaths(req.Paths)
+	if len(paths) == 0 {
+		return api.HookResponse{Context: unusable}, nil
 	}
 	res, err := h.st.Claim(h.cfg.Now(), state.ClaimRequest{
 		Guest:    m.id,
@@ -96,16 +111,22 @@ func (h *Hub) preEdit(m *member, req api.HookRequest, inst state.InstanceID) (ap
 	}
 	results := toPathResults(res.Paths)
 	if !res.Granted {
-		return api.HookResponse{Deny: true, Reason: denyReason(results), Paths: results}, nil
+		return api.HookResponse{Deny: true, Reason: joinText(denyReason(results), unusable, h.wanted(m, inst)), Paths: results}, nil
 	}
 	notices := h.notices(m, sessionChannel(req.Session), inst, paths, true, 5)
-	return api.HookResponse{Context: joinText(warningsText(results), noticesText(notices)), Paths: results}, nil
+	return api.HookResponse{Context: joinText(warningsText(results), unusable, noticesText(notices), h.wanted(m, inst)), Paths: results}, nil
+}
+
+// wanted tells the agent inst which files it holds that others wait for, each
+// wait once. Call it only for a reply that agent's main conversation reads.
+func (h *Hub) wanted(m *member, inst state.InstanceID) string {
+	return wantedText(h.st.TakeWanted(h.cfg.Now(), m.id, inst))
 }
 
 func (h *Hub) reportEdits(m *member, req api.HookRequest, inst state.InstanceID) (api.HookResponse, error) {
-	paths, err := m.parsePaths(req.Paths)
-	if err != nil || len(paths) == 0 {
-		return api.HookResponse{}, err
+	paths, unusable := m.usablePaths(req.Paths)
+	if len(paths) == 0 {
+		return api.HookResponse{Context: unusable}, nil
 	}
 	res, err := h.st.ReportEdits(h.cfg.Now(), state.EditReport{
 		Guest:    m.id,
@@ -133,7 +154,7 @@ func (h *Hub) reportEdits(m *member, req api.HookRequest, inst state.InstanceID)
 		text = joinText("mora CONFLICT: you modified files that a teammate, or another agent working in this clone, holds. Revert your changes to them, or stop and tell the user so they can coordinate:\n"+
 			strings.Join(conflicts, "\n"), text)
 	}
-	return api.HookResponse{Context: text, Paths: results}, nil
+	return api.HookResponse{Context: joinText(text, unusable), Paths: results}, nil
 }
 
 // snapshot reports which files are modified in the guest's clone. Paths the

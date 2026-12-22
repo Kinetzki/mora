@@ -111,14 +111,24 @@ func (h *Hub) toolClaim(_ context.Context, req *mcp.CallToolRequest, in ClaimInp
 			}
 			return text, nil
 		}
-		var claimed, changed []string
+		var claimed, shared, changed []string
 		for _, pr := range results {
-			claimed = append(claimed, pr.Path)
+			if pr.Outcome == "shared" {
+				shared = append(shared, pr.Path)
+			} else {
+				claimed = append(claimed, pr.Path)
+			}
 			for _, line := range recordLines(pr.Path, pr.Records) {
 				changed = append(changed, "- "+line)
 			}
 		}
-		text := "Claimed: " + strings.Join(claimed, ", ") + ". Go ahead."
+		var text string
+		if len(claimed) > 0 {
+			text = "Claimed: " + strings.Join(claimed, ", ") + ". Go ahead."
+		}
+		if len(shared) > 0 {
+			text = joinText(text, "Shared files need no claim, so nobody holds them and you can edit them: "+strings.Join(shared, ", ")+".")
+		}
 		if len(changed) > 0 {
 			text += "\n\nTeammates changed these files recently. If your clone doesn't have those changes yet, pull or merge before editing:\n" +
 				strings.Join(changed, "\n")
@@ -143,7 +153,7 @@ func (h *Hub) toolRelease(_ context.Context, req *mcp.CallToolRequest, in Releas
 		case len(res.Released) > 0:
 			return joinText("Released: "+strings.Join(res.Released, ", ")+".", shareNudge(res)), nil
 		case len(res.Recorded) > 0:
-			return "Your leases had already ended; the summary was recorded for: " + strings.Join(res.Recorded, ", ") + ".", nil
+			return "You held no lease on these, but the summary was recorded for: " + strings.Join(res.Recorded, ", ") + ".", nil
 		default:
 			return "You held none of those files; nothing to release.", nil
 		}
@@ -252,6 +262,6 @@ func (h *Hub) tool(req *mcp.CallToolRequest, fn func(m *member) (string, error))
 	if inst != "" {
 		channel += ":" + string(inst)
 	}
-	text = joinText(text, noticesText(h.notices(m, channel, inst, nil, false, 10)))
+	text = joinText(text, noticesText(h.notices(m, channel, inst, nil, false, 10)), h.wanted(m, inst))
 	return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: text}}}, nil, nil
 }

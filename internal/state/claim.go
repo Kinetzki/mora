@@ -25,6 +25,7 @@ type ClaimRequest struct {
 	Hold     time.Duration // SourceCLI: how long each claim holds; capped at MaxAge
 	Edit     bool          // the caller is about to modify these files
 	DryRun   bool          // report what would happen without changing anything
+	Wait     bool          // with DryRun: the caller goes on waiting for what blocks it
 }
 
 // ClaimResult reports a claim. Claims are all-or-nothing: Granted is false
@@ -64,6 +65,8 @@ func (s *State) Claim(now time.Time, req ClaimRequest) (ClaimResult, error) {
 		own, blocking, overlapping := s.holdersOf(p.Key(), g.ID, req.Instance, branch)
 		pr := PathResult{Path: p, Records: s.othersRecords(p.Key(), g.ID)}
 		switch {
+		case s.shared(p):
+			pr.Outcome = OutcomeShared
 		case len(blocking) > 0:
 			pr.Outcome, pr.Holders = OutcomeDenied, s.describe(now, blocking, g.ID)
 			res.Granted = false
@@ -80,12 +83,13 @@ func (s *State) Claim(now time.Time, req ClaimRequest) (ClaimResult, error) {
 	}
 	if !res.Granted {
 		for i := range res.Paths {
-			if pr := &res.Paths[i]; pr.Outcome != OutcomeDenied {
+			if pr := &res.Paths[i]; pr.Outcome != OutcomeDenied && pr.Outcome != OutcomeShared {
 				pr.Outcome, pr.LeaseID, pr.Holders = OutcomeSkipped, 0, nil
 			}
 		}
-		if !req.DryRun {
-			s.recordDenials(now, g, req.Instance, res.Paths)
+		if !req.DryRun || req.Wait {
+			why := cmp.Or(s.clean(req.Intent), s.TaskOf(g.ID, req.Instance))
+			s.recordDenials(now, g, req.Instance, why, res.Paths)
 		}
 		return res, nil
 	}
@@ -106,6 +110,9 @@ func (s *State) Claim(now time.Time, req ClaimRequest) (ClaimResult, error) {
 	}
 	for i := range res.Paths {
 		pr := &res.Paths[i]
+		if pr.Outcome == OutcomeShared {
+			continue
+		}
 		own, _, overlapping := s.holdersOf(pr.Path.Key(), g.ID, req.Instance, branch)
 		l, warnings := s.take(now, g, pr.Path, branch, own, overlapping, opts)
 		pr.LeaseID = l.ID
@@ -129,7 +136,8 @@ type EditReport struct {
 }
 
 // ReportEdits renews the guest's leases on edited files, auto-claims free
-// ones, and raises a conflict for files someone else holds.
+// ones, raises a conflict for files someone else holds, and tells teammates of
+// changes to shared ones.
 func (s *State) ReportEdits(now time.Time, rep EditReport) ([]PathResult, error) {
 	s.advance(now)
 	g, err := s.guest(rep.Guest)
@@ -151,7 +159,7 @@ func (s *State) ReportEdits(now time.Time, rep EditReport) ([]PathResult, error)
 
 	added := 0
 	for _, p := range paths {
-		if own, blocking, _ := s.holdersOf(p.Key(), g.ID, rep.Instance, branch); own == nil && len(blocking) == 0 {
+		if own, blocking, _ := s.holdersOf(p.Key(), g.ID, rep.Instance, branch); own == nil && len(blocking) == 0 && !s.shared(p) {
 			added++
 		}
 	}
@@ -162,6 +170,10 @@ func (s *State) ReportEdits(now time.Time, rep EditReport) ([]PathResult, error)
 	opts := takeOpts{session: rep.Session, instance: rep.Instance, agent: s.clean(rep.Agent), edit: true, source: SourceAgent}
 	out := make([]PathResult, 0, len(paths))
 	for _, p := range paths {
+		if s.shared(p) {
+			out = append(out, s.editShared(now, g, rep.Instance, branch, p))
+			continue
+		}
 		own, blocking, overlapping := s.holdersOf(p.Key(), g.ID, rep.Instance, branch)
 		pr := PathResult{Path: p, Records: s.othersRecords(p.Key(), g.ID)}
 		switch {
@@ -269,7 +281,7 @@ func (s *State) attachSession(g *Guest, l *Lease, sid SessionID, inst InstanceID
 	if sid == "" {
 		return nil
 	}
-	s.ensureSession(g, sid, inst, agent)
+	own := s.ensureSession(g, sid, inst, agent)
 	var warnings []string
 	for other := range l.Sessions {
 		if sess, ok := s.sessions[sessionKey{g.ID, other}]; other != sid && ok && sess.live() {
@@ -277,7 +289,12 @@ func (s *State) attachSession(g *Guest, l *Lease, sid SessionID, inst InstanceID
 			break
 		}
 	}
-	l.Sessions[sid] = struct{}{}
+	// A shell diff also lists what another agent in the clone edited meanwhile.
+	// Attached to that agent's lease, this session would keep it held after
+	// its agent is gone.
+	if !heldByOtherAgent(l, own.Instance) {
+		l.Sessions[sid] = struct{}{}
+	}
 	return warnings
 }
 
@@ -299,9 +316,11 @@ func (s *State) emitConflict(now time.Time, g *Guest, inst InstanceID, p pathkey
 	})
 }
 
-// recordDenials makes the denied agent a waiter on each denied path and
-// reports any hold-and-want cycle that the denial completes.
-func (s *State) recordDenials(now time.Time, g *Guest, inst InstanceID, results []PathResult) {
+// recordDenials makes the denied agent a waiter on each denied path, says so
+// when it wasn't one, and reports any hold-and-want cycle that the denial
+// completes.
+func (s *State) recordDenials(now time.Time, g *Guest, inst InstanceID, why string, results []PathResult) {
+	var keys, paths []string
 	for i := range results {
 		pr := &results[i]
 		if pr.Outcome != OutcomeDenied {
@@ -309,19 +328,37 @@ func (s *State) recordDenials(now time.Time, g *Guest, inst InstanceID, results 
 		}
 		ws := s.waiters[pr.Path.Key()]
 		if ws == nil {
-			ws = map[waiter]time.Time{}
+			ws = map[waiter]wait{}
 			s.waiters[pr.Path.Key()] = ws
 		}
-		ws[waiter{g.ID, inst}] = now
+		before, waiting := ws[waiter{g.ID, inst}]
+		ws[waiter{g.ID, inst}] = wait{at: now, why: cmp.Or(why, before.why), told: before.told}
+		if !waiting {
+			keys, paths = append(keys, pr.Path.Key()), append(paths, pr.Path.Display())
+		}
 		for _, h := range pr.Holders {
 			if h.Self {
 				continue // the guest's own agents: cycles between them are for the developer to sort out
 			}
-			if w := s.stalemate(now, g, inst, pr.Path, h.Guest); w != "" {
+			if w, yield := s.stalemate(now, g, inst, pr.Path, h.Guest); w != "" {
 				pr.Warnings = append(pr.Warnings, w)
+				pr.Yield = pr.Yield || yield
 			}
 		}
 	}
+	if len(paths) == 0 {
+		return
+	}
+	const show = 5
+	files := strings.Join(paths[:min(len(paths), show)], ", ")
+	if more := len(paths) - show; more > 0 {
+		files += fmt.Sprintf(" and %d more", more)
+	}
+	msg := fmt.Sprintf("%s is waiting for %s", s.agentName(g.ID, inst), files)
+	if why != "" {
+		msg += ": " + why
+	}
+	s.emit(now, Event{Type: EventFileWanted, Actor: g.ID, ActorInstance: inst, Keys: keys, Paths: paths, Message: msg})
 }
 
 // stalemate checks whether the agent holding p for holder, which just denied
@@ -329,10 +366,10 @@ func (s *State) recordDenials(now time.Time, g *Guest, inst InstanceID, results 
 // blocks, so this is not a deadlock, but neither side will make progress
 // until one yields: the newer lease does. It takes the same two agents: one
 // agent of a developer waiting while another holds is no cycle.
-func (s *State) stalemate(now time.Time, g *Guest, inst InstanceID, p pathkey.Ref, holder GuestID) string {
+func (s *State) stalemate(now time.Time, g *Guest, inst InstanceID, p pathkey.Ref, holder GuestID) (warning string, yield bool) {
 	theirs := s.ownLease(p.Key(), holder)
 	if theirs == nil {
-		return ""
+		return "", false
 	}
 	for _, key := range slices.Sorted(maps.Keys(s.waiters)) {
 		if !s.waitsFor(key, theirs) {
@@ -361,9 +398,9 @@ func (s *State) stalemate(now time.Time, g *Guest, inst InstanceID, p pathkey.Re
 				Message:       msg,
 			})
 		}
-		return msg
+		return msg, yielder == mine
 	}
-	return ""
+	return "", false
 }
 
 func newer(a, b *Lease) bool {

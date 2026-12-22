@@ -1,6 +1,10 @@
 package state
 
-import "time"
+import (
+	"time"
+
+	"mora/internal/pathkey"
+)
 
 // CrossBranchMode decides what happens when a file is held on a branch other
 // than the caller's. A holder on the caller's own branch always blocks.
@@ -33,6 +37,7 @@ type Config struct {
 	WaiterTTL time.Duration // how long a denial counts for waiter and stalemate tracking
 
 	CrossBranch CrossBranchMode
+	Shared      pathkey.Patterns // files nobody can hold; teammates are told of changes instead
 
 	MaxGuests          int
 	MaxLeasesPerGuest  int
@@ -56,6 +61,7 @@ func DefaultConfig() Config {
 		WaiterTTL: 15 * time.Minute,
 
 		CrossBranch: CrossBranchDeny,
+		Shared:      pathkey.MustParsePatterns(DefaultShared...),
 
 		MaxGuests:          32,
 		MaxLeasesPerGuest:  500,

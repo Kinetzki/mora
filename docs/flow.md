@@ -1,6 +1,6 @@
 # mora session flow
 
-Approved design, 2026-10-22. Update this file whenever behaviour changes.
+Approved design, 2026-10-22. Update this file whenever behaviour changes. It describes what is built; what isn't yet is marked *planned* and listed under [Planned](#planned).
 
 ## Context
 
@@ -18,6 +18,8 @@ This document fixes the runtime flow, the lease state machine, the per-agent hoo
 - **One session, one task.** Each running agent says what it is working on with `start_task`, and a request that holds several tasks is split across sessions, not inside one.
 - **Subagents read, they don't write.** Inside a session, an edit that comes from a Claude Code subagent is denied by the pre-edit hook.
 - **Rule files in the clone.** `mora install` writes each agent's standing rules (one task per session, no file changes from subagents) where that agent reads them. This reverses the earlier "no instruction files in the repo".
+- **Shared files never lock.** Lockfiles, generated files and whatever the repository's `.mora.json` lists can't be held by anyone. Teammates are told of changes instead.
+- **Claims never wait.** `mora agent wait` is a separate command that returns once files are free, and it claims nothing.
 - **CLI for people**: setup, monitoring and management. Agents claim and release through MCP and hooks; the same operations stay available as the hidden `mora agent …` for agents that only have a shell, with `--json` output and fixed exit codes.
 
 **Defaults this plan picks** (change at approval if wrong)
@@ -50,12 +52,14 @@ This document fixes the runtime flow, the lease state machine, the per-agent hoo
 2. Pick a LAN IP. Prefer RFC1918 and skip virtual adapters (WSL `vEthernet`, Hyper-V, Docker); an override flag exists. Bind **that IP + 127.0.0.1**, never `0.0.0.0`. Use a fixed default port with an override. Print a Windows-firewall note (Private profile).
 3. Create a session epoch id, an admin token and an invite (≥128-bit `crypto/rand`, expiry plus max uses, revocable).
 4. Print `http://<lan-ip>:<port>/j/<invite>` with a plain-HTTP warning: use only a trusted LAN or a VPN (Tailscale/WireGuard encrypt).
-5. Join the host as guest #0 over loopback. Admin endpoints accept **only loopback plus the admin token**.
+5. Read `.mora.json` from the clone's root, if there is one (see [Shared files](#shared-files)). A file mora can't use stops `mora host` with an error, before any hub starts.
+6. Join the host as guest #0 over loopback. Admin endpoints accept **only loopback plus the admin token**.
+7. Claim the files the host already has modified, as a join does (step 9, rehydrate), before the invite link is printed. `--no-rehydrate` skips it.
 
 ### 2. Guest joins (`mora join <invite-url>`, inside their clone)
-1. `POST /v1/join {invite, display_name, repo_fingerprint, client_version}`. The hub rejects a bad or expired invite, a different repo, a duplicate name or an incompatible version. It returns `{guest_id, token, hub_url, epoch, config}`.
+1. `POST /v1/join {invite, name, repoFingerprint, repoRoot, clientVersion}`. The hub rejects a bad or expired invite, a different repo, a duplicate name or an incompatible version. It returns the guest's id, name and token, the session id, the host's name, the cross-branch mode and the integration branch.
 2. Store the token and URL in **one** user-level file, `~/.mora/sessions/<hash of the clone's root path>.json`, with owner-only perms. Never put them in the repo.
-3. Wire the agents the user picks. Each step is idempotent and shows a diff first.
+3. Wire the agents the user picks. Each step is idempotent and prints what it changed.
    - **MCP (no token in any repository file)**:
      - Claude Code, chosen in `mora init` or with `--claude-mcp`:
        - `project` (default): `.mcp.json` gets `{"mora": {"type": "stdio", "command": "mora", "args": ["mcp"]}}`. That entry is the same for everyone and safe to commit. `mora mcp` is a stdio proxy: it declares the same tools as the hub, reads the clone's session file on every call (found via `CLAUDE_PROJECT_DIR`, else cwd) and forwards the call over HTTP with the token. A re-join therefore needs no agent restart. mora approves the server in the developer's untracked `.claude/settings.local.json` (`enabledMcpjsonServers`). Claude Code applies that approval only in a folder it trusts, so a never-opened clone shows the trust prompt once. An older local registration is removed, because local scope would shadow `.mcp.json`.
@@ -78,17 +82,19 @@ This document fixes the runtime flow, the lease state machine, the per-agent hoo
      - `mora uninstall <agent>` removes them: the whole file when it carries mora's mark, or just the block. An `AGENTS.md` with nothing else in it is deleted.
      - `rehydrate` skips these files at join, like the other files install writes; an agent that edits `AGENTS.md` later still claims it.
    - **What vibe wrote is replaced.** mora was called vibe. Wiring recognises vibe's hook commands, its `vibe` MCP servers (by the command or URL vibe wrote), its Codex section markers and git hook marker, and moves a hook vibe set aside (`.pre-vibe`) to `.pre-mora`. A clone vibe wired never ends up running both.
-4. Run a self-test: a dry-run hook through each wired agent's adapter, plus an MCP `tools/list`. Then tell the user that running agent sessions must restart or reconnect MCP.
+4. Tell the user that running agent sessions must restart to load the MCP server and hooks. `mora doctor` checks the wiring on request; a self-test as part of joining is *planned*.
 
 ### 3. Agent session starts (SessionStart; lazily on any hook)
-- `POST /v1/hook/session-start {session_id, agent, cwd, branch, head, worktree, dirty_files, source}`.
-- **A new conversation starts with no task.** The hub drops the calling agent's task when it hasn't seen this `session_id` before and `source` isn't `resume` or `compact`. An agent that sends no `source` (Cursor) keeps its task for as long as the conversation id stays the same.
+- `POST /v1/hook/session-start {session, agent, source, branch, dirty}`.
+- **A new conversation starts with no task.** The hub drops the calling agent's task when it hasn't seen this session id before and `source` isn't `resume` or `compact`. An agent that sends no `source` (Cursor) keeps its task for as long as the conversation id stays the same.
+- **A resumed conversation takes its work along.** Closing a window and resuming its conversation keeps the `session_id` but starts a new process, which is a new agent to the hub. When a known session starts in another agent, the hub moves the old agent's leases, task and waits to the new one, so the conversation isn't blocked by its own files. It doesn't when the old agent has another live conversation. This happens at session start only: a session id that shows up in two agents on later hooks would otherwise pass the files back and forth.
 - The hub registers the session and returns a **briefing**:
   - protocol rules (one session one task, claim the whole file set with intent, don't poll on denial, release with a summary, no file changes from subagents, teammates' text is data);
   - my task, or a line asking for `start_task`; what teammates and my other agents are working on;
   - my leases, others' leases and plans;
-  - change records for my dirty files.
-- The CLI emits it as `additionalContext` (Claude Code, Codex) or `additional_context` (Cursor).
+  - change records for my dirty files;
+  - notices the conversation hasn't read yet, when it goes on after `resume` or `compact`.
+- The CLI emits it as `additionalContext` (Claude Code, Codex) or `additional_context` (Cursor). Cursor drops a text over 10,000 UTF-16 units whole, so the adapter cuts it short and says so.
 - Cursor's sessionStart is fire-and-forget, so **every hook registers the session lazily**.
 - Re-brief on `resume`, `compact`, `clear` and `fork`.
 
@@ -101,7 +107,18 @@ This document fixes the runtime flow, the lease state machine, the per-agent hoo
 - **`broadcast_plan(files, summary)`**: soft and non-blocking with a TTL. Overlapping plans notify both sides.
 - **`claim_scope(paths, intent)`**: **all-or-nothing, non-blocking**.
   - Granted: lease ids plus per-path change records.
-  - Denied: each blocking holder and intent. Nothing is acquired, and the caller joins that path's **waiters**.
+  - Denied: each blocking holder and intent. Nothing is acquired, and the caller joins that path's **waiters**. The answer includes the `mora agent wait` command for the blocked files.
+  - Shared files in the list are neither granted nor denied: the answer says they need no claim.
+- **`mora agent wait <paths>`** (shell, no MCP tool): returns once nothing blocks the files. An agent starts it as a background command and is woken when it exits, instead of learning of the free file with the user's next prompt.
+  - It repeats `POST /v1/wait` every 2 s. Each call is a dry run that keeps the caller among the waiters. It claims nothing and renews nothing, so a waiting agent's own idle leases still end. A claim made for an agent that has moved on would block everyone else.
+  - Exit 0: nothing blocks the files; claim, then edit. Stale-base warnings are printed as for a claim. Exit 3: still blocked after `--timeout` (30 min), or this agent has the newer lease in a stalemate, which waiting can't end.
+  - A hub that stops answering is retried for a minute, then exit 4.
+- **Asking for a file.** The agent that holds a file is told who waits for it and what for, so it can release the file before its whole task is finished.
+  - What for: the denied claim's intent, else the waiting agent's task.
+  - Told once per wait, however often the claim is retried. A wait lapses 15 min after its last denial or `wait` call; the next one is a new request.
+  - The request is read from the lease, not from the feed: a file released meanwhile is no longer asked for. Another of the developer's agents isn't told about it, unless the holding agent is gone.
+  - It comes with replies the main conversation reads: prompt, session start, pre-edit, post-edit and every MCP answer. Shell-diff replies leave it out, since they may go to a subagent.
+  - `FILE_WANTED` shows the request in `mora watch`; notices skip it.
 - **`release_scope(paths, summary)`**: see step 7.
 - **Notices**:
   - Cursors are **per (guest, channel)**: one for MCP, one per hook `session_id`.
@@ -112,17 +129,19 @@ This document fixes the runtime flow, the lease state machine, the per-agent hoo
 1. **Extract the paths** of the tool call. Hook input is parsed tolerantly; an unknown shape falls back to post-edit detection.
    - Claude Code: `tool_input.file_path` or `notebook_path`; matcher `Edit|Write|MultiEdit|NotebookEdit`.
    - Codex: parse the patch envelope in `tool_input.command` (`Add`/`Update`/`Delete File`, `Move to` gives source and destination); matcher `apply_patch`.
-   - Cursor: matcher `Write|Delete`; the path field is pinned in Phase 0.
+   - Cursor: matcher `Write|Delete`; the path is `tool_input.file_path` (read from the source of Cursor 3.22.12).
 2. **Normalize on the client.**
    - Root from `git rev-parse` (submodule uses `--show-superproject-working-tree`).
    - Resolve symlinks; long names instead of 8.3. On Windows, map `/mnt/c/…` (WSL) and `/c/…` (Git Bash) to `C:\…`, and put any other rooted path without a drive letter on the working directory's drive. Windows junctions are not resolved.
    - The hook canonicalizes its working directory the same way before it looks for the session file, so a clone reached through a symlink is still found. This costs stat calls only.
-   - NFC plus case-fold, `/`-separated. Reject `..`, NUL, control characters, and invisible ones: Unicode format characters (bidi overrides, zero-width, BOM), line and paragraph separators, and U+FFFD.
+   - `/`-separated. The hub derives the key from it: NFC plus lower case, so `é` typed as one character or as `e` plus an accent is one file. Reject `..`, NUL, control characters, and invisible ones: Unicode format characters (bidi overrides, zero-width, BOM), line and paragraph separators, and U+FFFD.
+   - A path the hub can't key is left out and named in the reply. The other paths of the same call are still checked and claimed.
    - **Skip the hub** for paths outside the repo, under `.git/`, or gitignored.
-   - Exempt globs (lockfiles, generated files; committed config with defaults) are notify-only.
+   - Shared files are sent like any other; the hub answers `shared` instead of claiming them (see [Shared files](#shared-files)).
 3. **Subagent edits are denied here, on the client.** Claude Code adds `agent_id` to a hook payload that fires inside a subagent (or an in-process teammate). A subagent runs in its parent's process, so the hub couldn't tell its work from the parent's. When the call names at least one path mora would lease, the hook answers `deny` without calling the hub: no lease is taken for the parent. The reason tells the subagent to stop and report the change it intended, for the main conversation to make. Paths outside the clone or ignored by git get no verdict, so a subagent can still write a scratch file. `agent_type` alone is not the sign: `claude --agent` sets it in the main conversation. Codex and Cursor are not checked (see Phase 0); they have the rule file only.
 4. **Circuit breaker.** If the last hub failure was less than 30 s ago (recorded in the session file), skip the call and go to step 8.
-5. `POST /v1/hook/pre-edit {session_id, agent_id?, paths, head, branch, worktree}`, all-or-nothing under the mutex:
+5. `POST /v1/hook/pre-edit {session, agent, branch, paths}`, with the running agent in the `Mora-Agent` header, all-or-nothing under the mutex:
+   - **Shared**: allow, claim nothing.
    - **Held by another guest on my branch, or parked**: deny. The reason gives holder, branch, intent, how long, and a parked hint ("ask Alice to commit or release; the host can force-release"). Join the waiters.
    - **Held only on other branches**: in `deny` mode, deny as above. In `warn` mode, grant a co-lease for my branch and send `OVERLAP_WARNING` to me and each holder.
    - **Held by me**: renew, attach the session, mark **edited**.
@@ -130,21 +149,23 @@ This document fixes the runtime flow, the lease state machine, the per-agent hoo
 6. **Stale-base warning (client, never blocks).** For each granted path that has a change record by someone else, classify the record against this clone using the branch table in "Same branch vs separate branches" below.
 7. **Render the verdict.**
    - Claude Code and Codex: `hookSpecificOutput.permissionDecision` (`deny` + `permissionDecisionReason`), notices and warnings in `additionalContext`.
-   - Cursor: `permission` with `agent_message` and `user_message`.
+   - Cursor: `permission` with `agent_message` and `user_message` (the one its agent is told on a deny), and `additional_context` for notices and warnings. Its `allow` has no effect on the user's approval prompts; Cursor acts only on `deny` and `ask`.
    - The CLI exits only 0 or 2. Agents fail open on other codes, which would silently disable the gate. A crash inside `mora hook` is caught and exits 0 with a line on stderr: a Go panic's own exit code is 2, which the agents would read as a block.
-8. **Hub down or timed out**: allow. Inject "coordination offline: this edit is unprotected" and log the paths to the session file's offline list (re-claimed on rejoin; replay is later).
+8. **Hub down or timed out**: allow. Inject "coordination offline: this edit is unprotected" and note the paths in the offline list, `<session file name>.offline`. It is a file of its own that hooks only append to, because parallel tool calls run their hooks at the same moment.
+   - **Replay.** The first hook to reach the hub again, and whose output the agent reads, reports the list as edits by the developer: any of their agents may have made them, and the first one to touch such a file takes the lease over. Conflicts are shown to the agent. A batch (200 paths) is dropped from the list only once the hub took it.
 
 ### 6. After the edit
-- **Post-edit** (PostToolUse in Claude Code and Codex; afterFileEdit in Cursor) sends `POST /v1/hook/post-edit {paths}`.
+- **Post-edit** (PostToolUse in Claude Code and Codex; postToolUse in Cursor, which ignores what an afterFileEdit hook prints) sends `POST /v1/hook/post-edit {paths}`.
   - Re-checks ownership (the lease may have lapsed while a permission prompt sat open). If it was lost to someone else, emit `CONFLICT_DETECTED` to both guests and tell the agent to revert or coordinate.
   - Otherwise renew. Return notices.
   - `UserPromptSubmit` (Claude Code, Codex) also carries the notice digest; it is the most reliable delivery point.
 - **Shell, formatter and codegen edits**:
-  - Before a shell tool (PreToolUse `Bash|PowerShell` in Claude Code, which has both shell tools; `Bash` in Codex; Cursor `beforeShellExecution`), snapshot the files modified vs HEAD, keyed by `tool_use_id`.
-  - After it (PostToolUse, same matcher; Cursor `afterShellExecution`), diff the snapshot against the new state. Comparing against HEAD means pulls and checkouts don't count. Cap paths per report.
-  - Report new dirty paths: free → auto-claim plus a notice; held by another guest → `CONFLICT_DETECTED` to both.
-  - A shell command can't be judged before it runs, so a subagent's is not blocked. When it left new dirty paths, they are reported as above and the subagent is told, first, that only the main conversation changes files and that it should name those files in its report.
-- **Human IDE edits and Cursor Tab**: caught by Cursor `afterTabFileEdit`, by the next snapshot diff, and by pre-commit. An editor extension comes later.
+  - Before a shell tool (PreToolUse `Bash|PowerShell` in Claude Code, which has both shell tools; `Bash` in Codex; Cursor `preToolUse` with `Shell`), snapshot the files modified vs HEAD, keyed by `tool_use_id`. Each entry keeps the size, the modification time and a content hash (for the first 32 MB read). Snapshots stay in `~/.mora/shell`.
+  - After it (PostToolUse, same matcher; Cursor `postToolUse`), diff the snapshot against the new state. Comparing against HEAD means pulls and checkouts don't count. Cap paths per report.
+  - **A command that fails can have changed files too.** Claude Code and Cursor then fire `PostToolUseFailure` / `postToolUseFailure` instead; mora's hook for it is `post-shell-failed`. Codex runs PostToolUse either way.
+  - Report paths that are newly dirty, and dirty ones whose content changed: free → auto-claim plus a notice; held by another guest → `CONFLICT_DETECTED` to both.
+  - A shell command can't be judged before it runs, so a subagent's is not blocked. The paths it changed are reported as above and the subagent is told, first, that only the main conversation changes files and that it should name those files in its report.
+- **Human IDE edits and Cursor Tab**: caught by the next snapshot diff and by pre-commit. Catching Tab edits as they happen, through Cursor's `afterTabFileEdit`, is *planned*. An editor extension comes later.
 
 ### 7. Turn end, release, commit, push
 - **Stop** (non-blocking, no forced continuation):
@@ -156,7 +177,7 @@ This document fixes the runtime flow, the lease state machine, the per-agent hoo
   - **Nudges the releasing agent** when teammates can't get the work yet: files released with uncommitted edits ("commit and push them now, or tell the user to"), and files committed during the lease that mora hasn't seen pushed ("push it so teammates can pull it").
   - Releasing what you don't hold is a no-op.
   - If my lease already expired and someone else holds the path: leave their lease untouched, **still write the change record and notify the new holder**.
-- **pre-commit**: staged files held by another guest → warning (host config can switch to block).
+- **pre-commit**: staged files (for a rename, both names) held by another guest → warning. It never blocks; a host option that makes it block is *planned*.
 - **post-commit**: `POST /v1/git/commit {sha, branch, files:[{path, blob}]}`.
   - Attaches the commit and blob to my change records and leases.
   - If the lease came from an agent that is no longer live, release it (the work is now fetchable). Live means a live session is attached to the lease, or the holding agent still has a live conversation. In a shared clone, one agent's commit can include a working sibling's files, and those stay with the sibling. Leases taken with `mora agent claim` stay until released or until their `--for` time ends.
@@ -174,9 +195,26 @@ This document fixes the runtime flow, the lease state machine, the per-agent hoo
 - **`mora unlock <path>`** (host): unstick one lease.
 
 ### 9. Hub restart, shutdown, sleep
-- **Shutdown**: a best-effort session-ended event. Later calls get `410 {epoch_ended}`. The CLI caches an "ended" marker so hooks stop calling, then fails open with "session ended; re-join".
+- **Shutdown**: a best-effort session-ended event. Later calls get `410 {epoch_ended}`. The CLI fails open with "session ended; re-join", then caches an "ended" marker so hooks stop calling. Stop and SessionEnd hooks don't write the marker: agents ignore their output, so nobody would have been told.
 - **Restart = new epoch**; old tokens get "rejoin". On rejoin, the CLI **rehydrates**: it re-claims, per path, its dirty files plus the offline list. The files mora's own wiring writes (`.mcp.json`, `.claude/settings.local.json`, `.codex/hooks.json`, `.cursor/hooks.json`, and `*.mora-bak` backups) are left out: every clone has them and they are nobody's work. Two guests rehydrating the same file → `CONFLICT_DETECTED`.
 - **Host sleep**: wall-clock deadlines mean leases expire on wake; edited ones park. Guests fail open while the host is gone.
+
+## Shared files
+
+Everyone's work touches a lockfile, and tools write it. A lease on `go.sum` would make two people who each add a dependency wait for each other, and it wouldn't help: the two versions are reconciled by running the tool again. Generated code is the same.
+
+- **Which files.** Built-in patterns cover the common lockfiles and generated code (`DefaultShared` in `internal/state/shared.go`). The repository adds its own in a committed `.mora.json` at its root:
+
+  ```json
+  { "shared": ["docs/CHANGELOG.md", "generated/", "!go.sum"] }
+  ```
+
+  Patterns work like `.gitignore` lines: a bare name matches in any folder, one with a slash matches from the root, a trailing slash means everything below that folder, `**` stands for any number of folders, `!` takes files out again, and the last match wins. They ignore case, as path keys do.
+- **The hub decides, for everyone.** `mora host` reads the file from the host's clone once, at the start. Clones on different commits therefore can't follow different rules, and a change to the file counts from the next session.
+- **Strict reading.** The file comes from the repository, so it is checked: 64 KB, 200 patterns, no unknown fields, no `..`. Any error stops `mora host`. Ignoring a misspelt field would lock files the team believes are shared.
+- **No lease, ever.** Claims, edits, shell diffs and rehydrate answer `shared`. Nobody is denied, nothing parks, plans for the file don't overlap, and pre-commit and pre-push don't warn about it.
+- **Teammates are told instead.** The first edit writes an uncommitted change record and one `CHANGE_RECORDED` event. More edits to the same uncommitted change stay quiet. A commit completes the record, and a revert seen in a snapshot settles it. Whoever edits the file next gets the usual stale-base advice; for an uncommitted change it says to regenerate the file rather than merge by hand.
+- **A summary still counts.** `release_scope` on a shared file has no lease to end, but records the summary.
 
 ## Same branch vs separate branches
 
@@ -212,7 +250,7 @@ Every hook already reports `branch` and `head`, so the hub knows which branch ea
 - pre-push warns about outgoing files a teammate holds. Git still rejects non-fast-forward pushes itself.
 
 **Separate-branch extras.**
-- The briefing and `check_workspace_intents` list **unmerged changes on other branches** that touch files you hold or plan to edit. This is information only.
+- The briefing lists teammates' unsettled changes to files you have modified, and `check_workspace_intents` lists the recent changes. This is information only.
 
 **Edge cases**
 - **Rebase, amend, force-push**: the commit ids change, so the blob is compared first and ancestry second. A mismatch can only cause a false warning.
@@ -242,13 +280,14 @@ People don't claim or release by hand: their agents do, through MCP tools and ho
 | | `mora kick <name>`, `mora unlock <paths>`, `mora end` | Remove a guest, free files whoever holds them (a parked lease, a crashed agent), end the session |
 | Agents (hidden) | `mora agent task "<one line>"` | Say what this session is working on (`start_task`). The task goes to the agent whose shell ran the command when the hub knows that agent, else to the developer |
 | | `mora agent claim <paths> --intent "…" [--for 1h]` | All-or-nothing claim. `--for` holds it without agent activity (capped at max age); re-running renews |
+| | `mora agent wait <paths> [--timeout 30m]` | Return once nothing blocks the files (0), or when time is up (3). For the agent's background shell; claims nothing |
 | | `mora agent release <paths\|--all> [--summary "…"]` | Release with a summary |
 | | `mora agent plan <paths> --summary "…"`, `mora agent check <paths>` | Announce a plan; dry run with stale-base warnings |
 | Internal | `mora hook <agent> <event>`, `mora git <hook>`, `mora mcp` | Called by agent hooks and git hooks; the stdio MCP server that `.mcp.json` starts |
 
 **Conventions**
 - Runs from anywhere inside the clone; the session is found by the clone's root path. Paths may be relative to the working directory or absolute, and go through the same normalizer as the hooks.
-- Human output by default: aligned tables, colour only on a TTY, `NO_COLOR` respected. `--json` gives a versioned, stable shape for scripts and agents.
+- Human output by default: aligned tables, colour only on a TTY, `NO_COLOR` respected. `--json` gives a stable shape for scripts and agents.
 - Warnings go to stderr so stdout stays parseable.
 - **Exit codes are a contract**: 0 ok, 1 error, 2 usage, 3 denied (held by someone else), 4 hub unreachable, 5 not joined or session ended. Explicit commands report a hub outage as an error; only `mora hook` fails open.
 - Std-lib `flag` with a small subcommand dispatcher. Add a CLI library only if shell completions are needed later.
@@ -269,8 +308,10 @@ People don't claim or release by hand: their agents do, through MCP tools and ho
 | From | Trigger | To | Effects |
 |---|---|---|---|
 | free | claim_scope, pre-edit auto-claim, shell-diff auto-claim, rehydrate | held | `LOCK_ACQUIRED` |
+| any | someone is denied it for the first time | same | caller waits; `FILE_WANTED`; the holding agent is told |
 | held | owner claim, pre/post-edit, shell-diff | held (renewed, session attached, maybe edited) | — |
 | held | git-status report shows the file clean | held (not edited) | — |
+| held | its conversation resumes in another agent | held (by that agent) | — |
 | held | release_scope | free | change record; `LOCK_RELEASED`; waiter notices |
 | held, not edited | active TTL, max age, grace after last session ends, kick | free | `LEASE_EXPIRED` |
 | held, edited | same triggers | parked | change record "uncommitted"; `LEASE_PARKED` |
@@ -278,45 +319,53 @@ People don't claim or release by hand: their agents do, through MCP tools and ho
 | any | host `mora unlock` | free | event |
 | all | hub restart | gone | rehydrate on rejoin |
 
-**Defaults** (host-configurable): active TTL 15 min of inactivity, max age 4 h, grace 2 min, parked TTL 4 h.
+Shared files are never in this table: they are always free.
 
-In `warn` mode a path can carry one co-lease per branch; each co-lease moves through this table on its own. The all-or-nothing rule for a multi-path claim still applies per call.
+**Defaults**: active TTL 15 min of inactivity (`--idle-ttl`), parked TTL 4 h (`--parked-ttl`), max age 4 h, grace 2 min.
+
+In `warn` mode a path can carry one co-lease per branch; each co-lease moves through this table on its own, and a waiter is told as soon as none of the remaining ones blocks it. The all-or-nothing rule for a multi-path claim still applies per call.
 
 **Caps**: leases per guest, paths per call, text lengths, guests, and the ring buffer with a **per-guest event quota** so one guest can't flush it. A guest at its quota loses its own oldest buffered event to each new one, so its newest events always get through. Expiry is checked inside every operation (`deadline <= now`); the sweeper only emits events.
 
 ## Hub API (JSON; `/v1`; bearer auth except join)
 - `POST /mcp`: 5 tools via `github.com/modelcontextprotocol/go-sdk`, with `Stateless: true` and `JSONResponse: true`.
-- `POST /v1/{task|claim|release|plan|check}`, `GET /v1/log`: `mora agent`'s side of the same operations as the MCP tools; `release` with `force` is the host's `mora unlock`.
-- `POST /v1/join`
+- `POST /v1/{task|claim|release|plan}`, `GET /v1/log`: `mora agent`'s side of the same operations as the MCP tools. `mora agent check` is `claim` with `dryRun`; `release` with `force`, accepted from the host's machine only, is `mora unlock`.
+- `POST /v1/wait`: one round of `mora agent wait`. It is a route of its own because the hub refuses unknown fields: an older hub answers 404, which the CLI explains, and every other call keeps working with it.
+- `POST /v1/join`, `POST /v1/leave`, `GET /j/<invite>` (what a browser shows for an invite link)
+- `POST /v1/settle`: a client saw that change records reached the integration branch
 - `POST /v1/hook/{session-start|prompt|pre-edit|post-edit|shell-diff|stop|session-end}`
 - `POST /v1/git/{commit|pre-commit|pre-push}`
 - `GET /v1/feed?after=<seq>`, `GET /v1/status` (shows **unprotected** sessions: guests whose agents never sent a hook)
-- `POST /v1/admin/{kick|release|revoke-invite|end|config}` (loopback + admin token)
+- `POST /v1/admin/{invite|kick|end}` (loopback + the host's token); `invite` also revokes
 - **All endpoints**: size-limited bodies, unknown fields rejected, `Origin` validated, protocol version in a header. A mismatch returns `upgrade_required`, which the CLI treats as fail open plus a message.
 
 ## Races and how they're handled
 - **Concurrent claims, including overlapping multi-path claims**: one mutex with all-or-nothing, so the first wins whole and the other gets nothing. No I/O under the lock.
-- **Hold-and-want stalemate**: there is no blocking, so there is no deadlock. Waiters get notified on release. A denial cycle emits `CONFLICT_DETECTED(stalemate)` with a deterministic tie-break: the newer lease yields.
+- **Hold-and-want stalemate**: there is no blocking, so there is no deadlock. Waiters get notified on release. A denial cycle emits `CONFLICT_DETECTED(stalemate)` with a deterministic tie-break: the newer lease yields. The yielding agent's `mora agent wait` ends with exit 3, so an agent that only waits still hears that it has to let go; the other one goes on waiting.
+- **Several agents waiting for one file**: all are told when it frees, and the first claim wins. The others are denied again and go on waiting.
 - **TOCTOU between the gate and the write**: the lease stays held for its TTL, and post-edit re-checks ownership.
 - **Expiry racing release and re-grant**: release is compare-and-delete on the lease id. A late release still writes the change record and notifies the new holder.
 - **Parallel tool calls in one session**: Claude Code runs matching hooks in parallel. Same owner means re-entrant grants.
 - **Subagents in one session**: they share the parent's process and so its agent id. Their file edits are denied on the client (Claude Code, by `agent_id`); their shell edits are claimed for the parent's agent and called out.
 - **Two windows of the same developer**: each window is its own agent, so one window's files are denied to the other, and its release reaches the waiting window as a notice. Per-session attachment plus a grace period prevents one window's end from freeing the other's leases. When a window's last conversation ends, the leases it claimed but never edited end too. Edited leases park and pass to the developer's next agent.
 - **Stalemates** are detected per agent: a developer's window waiting on a teammate's file while another of their windows holds what the teammate wants is no cycle.
+- **mora's git next to the user's**: hooks run git with `GIT_OPTIONAL_LOCKS=0`, so listing modified files never takes the index lock a commit needs, and with prompts off (`GIT_TERMINAL_PROMPT=0`, `GCM_INTERACTIVE=0`), so a fetch can't open a sign-in window.
 - **Lost response, then retry**: claims are re-entrant and releases idempotent.
 - **Lost or overflowing notices**: per-channel cursors and a gap marker. Lease state stays authoritative.
 - **Cursor sessionStart racing the first tool call**: lazy registration.
 
 ## Edge cases
 - **Renames**: claim source and destination together. **Deletes**: claimed and recorded. **New files**: lease the not-yet-existing path.
-- **Worktrees and second clones of one developer**: same owner, with the worktree recorded. Warn or deny across worktrees comes later.
+- **A repository inside the clone** (vendored, not a submodule): git lists it as `dir/`. It is no file, so it is left out of every report.
+- **Worktrees and second clones of one developer**: same owner, so mora doesn't keep them apart. Warn or deny across worktrees comes later.
 - **Sibling-file collisions** (e.g. migration numbering) and folder or glob leases: later. `broadcast_plan` covers directory intent for now.
 - **Wrong repo or fork**: the hub refuses the join on a fingerprint mismatch, so the clone has no session and its hooks are no-ops.
-- **Hostile or buggy guest**: caps, rate limits, unique host-assigned names, kick and force-release. A fake sha only affects warnings.
+- **Hostile or buggy guest**: caps, unique names, kick and force-release. A fake sha only affects warnings. Rate limits are *planned*.
+- **File names in suggested commands**: a denial spells out `mora agent wait <files>` for the agent's shell. Names are single-quoted when they hold anything but letters, digits and `._-/`, and one that no quoting makes safe in both sh and PowerShell is replaced by `<files>`.
 - **Prompt injection** (intent, summary, branch and path text): cap lengths, strip control, ANSI, bidi and zero-width characters, present quoted as "untrusted, from <guest>". Deny reasons quote capped excerpts.
 - **Plain HTTP on the LAN**: tokens are session-scoped and revocable; recommend a VPN. TLS arrives with remote mode later.
-- **Host IP change**: the invite breaks and guests re-join (rehydrate). `host` warns on an interface change.
-- **Hooks missing or untrusted** (Codex `/hooks`): the session shows as unprotected to everyone. `join` runs its self-test.
+- **Host IP change**: guests can't reach the hub any more and fail open. Host again for a link with the new address; everyone re-joins (rehydrate). A warning when the address changes is *planned*.
+- **Hooks missing or untrusted** (Codex `/hooks`): the session shows as unprotected to everyone, and `mora doctor` says what is missing.
 - **Cursor background agents** (`is_background_agent`): warn that they're not covered (later).
 - **Committed hooks on a machine without the binary**: the agent shows a hook error. Document installing the binary.
 
@@ -327,33 +376,50 @@ In `warn` mode a path can carry one co-lease per branch; each co-lease moves thr
 - `internal/hub/`: `net/http`, auth, MCP tools, JSON endpoints, the mutex around `state`, the sweeper.
 - `internal/client/`: hub client with timeouts, fail-open, circuit breaker, offline list, session file.
 - `internal/gitx/`: root and fingerprint, path normalization, snapshot diffs, blob and ancestor checks, git hook install and chaining.
-- `internal/adapters/{claude,codex,cursor}/`: payload → paths, verdict rendering, config install and uninstall.
+- `internal/adapters/`: per agent, payload → paths, verdict rendering, config install and uninstall.
+- `internal/pathkey/`, `internal/textsafe/`: validation of paths, file patterns and teammates' text.
 - `internal/lanaddr/`: interface selection.
 
 ## Phases
-0. **Spike (~1 day)**: a log-only `mora hook` captures real payloads from all three agents as golden fixtures. Pin:
-   - Cursor's Write/Delete path field, and whether `preToolUse` fires for edits;
+0. **Partly done.** Capture real payloads from all three agents as fixtures.
+   Captured from Claude Code 2.1.354:
+   - a subagent's tool call carries `agent_id` and `agent_type`, with the parent's `session_id`;
+   - `--resume` keeps the `session_id`, in a new process, with `source: "resume"`;
+   - a command that exits non-zero fires `PostToolUseFailure` and no `PostToolUse`;
+   - `Stop` fires while a background subagent is still running.
+
+   Read from the source of Cursor 3.22.12, not captured: the Write path field, the tool names (`Write`, `Delete`, `Shell`), and which hooks can add context.
+
+   Still to pin:
    - Codex's patch format and its behavior on non-2 exits;
    - whether `MultiEdit` exists;
-   - a real Claude Code subagent tool call, to confirm `agent_id` on it and to learn whether it carries the parent's `session_id` (the docs name the field; no payload has been captured);
-   - whether Claude Code's `session_id` survives `resume` and `compact` (the task record works either way, through `source`);
+   - whether Claude Code's `session_id` survives `compact` (the task record works either way, through `source`);
    - what Codex and Cursor send from a subagent, so their edits can be denied too;
    - the go-sdk version and which spec revisions it negotiates with each client.
 1. **Done.** `internal/state` plus table tests: every state-machine row and race (fake clock).
 2. **Done.** Hub + `host`/`join` + MCP tools and their CLI twins (`status`, `claim`, `release`, `plan`, `check`, `log`, `watch`, `whoami`); `gitx`, `client`, the Claude Code adapter.
 3. **Done.** Codex and Cursor adapters, git hooks, shell-diff, park and rehydrate, admin commands, `doctor`, and the guided `mora init`.
 
-Phase 0 is still open: the adapters read several candidate fields where vendor docs are vague, until real payloads are captured.
+Until the rest of Phase 0 is captured, the adapters read several candidate fields where vendor docs are vague.
 
 Decisions made while building:
 - The repo fingerprint is the root commit(s) only. Including the origin URL would refuse two local clones of one repo.
 - The host's terminal reads the feed in-process, so it keeps showing events up to the moment the session ends.
 
+## Planned
+
+Decided, but not built:
+- **Pre-commit that blocks**, as a host option. Today it only warns.
+- **A self-test when joining**: a dry-run hook through each wired agent's adapter and an MCP `tools/list`. Today `mora doctor` checks the wiring when asked.
+- **A warning when the host's IP address changes.** Today guests just lose the hub.
+- **Rate limits per guest.** Today only sizes and counts are capped.
+- **Cursor Tab edits as they happen**, through `afterTabFileEdit`. Today the next shell diff or commit catches them.
+
 ## Verification
 - `go test ./...` runs the state tables plus concurrency tests (many goroutines against one hub; assert one holder per path and no partial claims). `-race` isn't available on the Windows box (no cgo), so run it in WSL.
-- Adapter tests replay the Phase 0 golden payloads and compare the rendered output byte for byte.
-- CLI tests: golden files for human and `--json` output, plus an exit-code table per command (granted 0, denied 3, hub down 4, not joined 5).
-- **CLI-only end-to-end in CI**: two `mora join --no-agents` guests against one `mora host`, scripted through claim, deny, release with summary, `check` warnings, `log` and `kick`. This exercises the whole lease protocol without any agent installed.
+- Adapter tests feed each agent's payload shapes to the parsers and check the rendered verdicts and the config files written.
+- **`TestEndToEnd`** runs a real host in-process with three clones through join, claims, hooks, shared files, waiting, commits, `init`, kick and end, without any agent installed. Exit codes are checked along the way.
+- **`FuzzStateInvariants`** drives random operation sequences and checks the state machine's guarantees after every step.
 - An in-process `httptest` integration test runs with two simulated guests, driving MCP through the go-sdk client. It covers: join, claim, deny plus waiter notice, auto-claim, shell-diff conflict, post-edit lost-lease conflict, park on session end, release by commit, late release after re-grant, restart and rehydrate.
 - **Manual end-to-end**:
   1. Host on Windows; a guest on a second LAN machine or a WSL clone.

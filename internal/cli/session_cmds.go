@@ -47,6 +47,7 @@ func runHost(ctx context.Context, env *Env, args []string) error {
 	idleTTL := fs.Duration("idle-ttl", state.DefaultConfig().ActiveTTL, "idle time before an agent's lease ends")
 	parkedTTL := fs.Duration("parked-ttl", state.DefaultConfig().ParkedTTL, "how long uncommitted work with no active agent stays held")
 	agents := fs.String("agents", "auto", "agents to wire on this machine: auto, none, or a list like claude,codex")
+	noRehydrate := fs.Bool("no-rehydrate", false, "don't claim the files you already have modified")
 	claudeMCP := claudeMCPFlag(fs)
 	foreground := fs.Bool("foreground", false, "run the hub in this terminal until Ctrl+C, instead of in the background")
 	readyFile := fs.String("ready-file", "", "internal: where a background hub reports that it is up")
@@ -77,6 +78,11 @@ func runHost(ctx context.Context, env *Env, args []string) error {
 	if err != nil {
 		return err
 	}
+	shared, ownShared, err := sharedFiles(repo.Root)
+	if err != nil {
+		return err
+	}
+	cfg.Shared = shared
 	if err := refuseIfJoined(ctx, env, repo); err != nil {
 		return err
 	}
@@ -91,7 +97,7 @@ func runHost(ctx context.Context, env *Env, args []string) error {
 		return err
 	}
 	if !*foreground {
-		return hostInBackground(ctx, env, repo, args, *agents, *claudeMCP)
+		return hostInBackground(ctx, env, repo, args, *agents, *claudeMCP, *noRehydrate)
 	}
 
 	lnLAN, err := net.Listen("tcp", net.JoinHostPort(ip.String(), strconv.Itoa(*port)))
@@ -135,18 +141,19 @@ func runHost(ctx context.Context, env *Env, args []string) error {
 	info := hostInfo{
 		SessionID: h.SessionID(), Name: *name, Root: repo.Root,
 		PublicURL: publicURL, LocalPort: actualPort, LAN: !ip.IsLoopback(),
-		CrossBranch: cfg.CrossBranch.String(), Integration: *integration,
+		CrossBranch: cfg.CrossBranch.String(), Integration: *integration, Shared: ownShared,
 		InviteURL: h.InviteURL(code), InviteExpires: expires,
 	}
 	if *readyFile != "" {
-		// A background hub: the mora host that started it shows the banner
-		// and wires agents, in the user's terminal.
+		// A background hub: the mora host that started it does the rest, in
+		// the user's terminal.
 		if err := writeReady(*readyFile, info); err != nil {
 			srv.Close()
 			sess.Remove()
 			return err
 		}
 	} else {
+		claimModified(ctx, env, sess, repo, *noRehydrate) // before anyone can have the invite link
 		printHostBanner(env, info)
 		installIntegrations(env, sess, repo, *agents, *claudeMCP, true)
 		printf(env, "\n%s\n", env.out().dim("Press Ctrl+C to end the session. Activity:"))
@@ -200,6 +207,7 @@ type hostInfo struct {
 	LAN           bool      `json:"lan"`
 	CrossBranch   string    `json:"crossBranch"`
 	Integration   string    `json:"integration"`
+	Shared        int       `json:"shared"` // how many patterns .mora.json added
 	InviteURL     string    `json:"inviteUrl"`
 	InviteExpires time.Time `json:"inviteExpires"`
 }
@@ -212,7 +220,12 @@ func printHostBanner(env *Env, info hostInfo) {
 	if info.LAN {
 		printf(env, " (LAN) and http://127.0.0.1:%d (this machine)", info.LocalPort)
 	}
-	printf(env, "\n  Cross-branch:  %s    Integration branch: %s\n\n", info.CrossBranch, info.Integration)
+	printf(env, "\n  Cross-branch:  %s    Integration branch: %s\n", info.CrossBranch, info.Integration)
+	printf(env, "  Never locked:  lockfiles and generated files")
+	if info.Shared > 0 {
+		printf(env, ", adjusted by %d pattern(s) in %s", info.Shared, repoConfigName)
+	}
+	printf(env, "\n\n")
 	printf(env, "Share this invite link with teammates (works until %s):\n  %s\n", info.InviteExpires.Local().Format("Jan 2 15:04"), s.bold(s.cyan(info.InviteURL)))
 	printf(env, "Each teammate runs this inside their clone of the repo:\n  %s\n\n", s.cyan("mora join "+info.InviteURL))
 	printf(env, "%s\n", s.yellow("This is plain HTTP: use it only on a network you trust, or over a VPN."))
@@ -327,10 +340,6 @@ func runJoin(ctx context.Context, env *Env, args []string) error {
 	if *name == "" {
 		*name = defaultName(repo)
 	}
-	var offline []string
-	if old, err := client.Find(env.Home, repo.Root); err == nil {
-		offline = old.Offline
-	}
 
 	var resp api.JoinResponse
 	req := api.JoinRequest{Invite: code, Name: *name, RepoFingerprint: fingerprint, RepoRoot: repo.Root, ClientVersion: Version}
@@ -351,54 +360,75 @@ func runJoin(ctx context.Context, env *Env, args []string) error {
 	printf(env, "%s hosted by %s as %s.\n", env.out().green("Joined session "+resp.SessionID), env.out().bold(resp.HostName), env.out().bold(resp.Name))
 	printf(env, "Cross-branch edits: %s. Integration branch: %s.\n", resp.CrossBranch, resp.IntegrationBranch)
 
-	if !*noRehydrate {
-		rehydrate(ctx, env, sess, repo, offline)
-	}
+	claimModified(ctx, env, sess, repo, *noRehydrate)
 	installIntegrations(env, sess, repo, *agents, *claudeMCP, true)
 	printf(env, "\nRestart any agent sessions that are already running so they load the new MCP server and hooks.\n")
 	return nil
 }
 
-// rehydrate claims the files this clone already has modified, so work in
-// progress is protected from the moment of joining (or rejoining after the
-// host restarted).
-func rehydrate(ctx context.Context, env *Env, sess *client.Session, repo *gitx.Repo, extra []string) {
+// claimModified claims the files this clone already has modified, and those
+// edited while an earlier hub was unreachable, so work in progress is protected
+// from the moment of hosting or joining (or rejoining after the host
+// restarted). With skip it claims nothing and forgets the offline edits, or
+// the first hook would claim them after all.
+func claimModified(ctx context.Context, env *Env, sess *client.Session, repo *gitx.Repo, skip bool) {
+	offline, err := sess.Offline(client.MaxOffline)
+	if err != nil {
+		warnf(env, "couldn't read the files edited while the hub was unreachable: %v\n", err)
+	}
+	if skip || rehydrate(ctx, env, sess, repo, offline.Paths) {
+		if err := sess.DropOffline(offline); err != nil {
+			warnf(env, "couldn't clear the files edited while the hub was unreachable: %v\n", err)
+		}
+	}
+}
+
+// rehydrate reports whether the hub took all of them.
+func rehydrate(ctx context.Context, env *Env, sess *client.Session, repo *gitx.Repo, extra []string) bool {
 	dirty, err := repo.Dirty()
 	if err != nil {
 		warnf(env, "couldn't list modified files: %v\n", err)
-		return
+		return false
 	}
 	// What mora install wrote shows up as modified too; it isn't the
 	// developer's work, and every teammate's clone has the same files.
 	dirty = slices.DeleteFunc(dirty, adapters.Managed)
 	paths := append(dirty, extra...)
 	if len(paths) == 0 {
-		return
+		return true
 	}
-	paths = paths[:min(len(paths), state.DefaultConfig().MaxPathsPerCall)]
-	var resp api.HookResponse
-	err = sess.Client(requestTimeout).Do(ctx, http.MethodPost, "/v1/hook/post-edit",
-		api.HookRequest{Agent: "rehydrate", Branch: repo.Branch(), Paths: paths}, &resp)
-	if err != nil {
-		warnf(env, "couldn't claim your modified files: %v\n", err)
-		return
-	}
+	branch := repo.Branch()
 	claimed, conflicts := 0, 0
-	for _, pr := range resp.Paths {
-		if pr.Outcome == "conflict" {
-			conflicts++
-			for _, h := range pr.Holders {
-				printf(env, "  %s %s is modified here but %s holds it on %s (%q)\n", env.out().red("CONFLICT:"), pr.Path, h.Name, h.Branch, h.Intent)
-			}
-		} else {
-			claimed++
+	for chunk := range slices.Chunk(paths, maxHookPaths) {
+		var resp api.HookResponse
+		err = sess.Client(requestTimeout).Do(ctx, http.MethodPost, "/v1/hook/post-edit",
+			api.HookRequest{Agent: "rehydrate", Branch: branch, Paths: chunk}, &resp)
+		if err != nil {
+			warnf(env, "couldn't claim all of your %d modified files: %v\n", len(paths), err)
+			break
 		}
+		for _, pr := range resp.Paths {
+			switch pr.Outcome {
+			case "conflict":
+				conflicts++
+				for _, h := range pr.Holders {
+					printf(env, "  %s %s is modified here but %s holds it on %s (%q)\n", env.out().red("CONFLICT:"), pr.Path, h.Name, h.Branch, h.Intent)
+				}
+			case "shared": // nobody can hold it
+			default:
+				claimed++
+			}
+		}
+	}
+	if err == nil && claimed+conflicts == 0 {
+		return true
 	}
 	printf(env, "Claimed %d file(s) you already have modified.", claimed)
 	if conflicts > 0 {
 		printf(env, " %d conflict(s) above: coordinate with the holder before continuing.", conflicts)
 	}
 	printf(env, "\n")
+	return err == nil
 }
 
 func runLeave(ctx context.Context, env *Env, args []string) error {

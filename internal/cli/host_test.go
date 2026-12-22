@@ -67,6 +67,7 @@ func TestHostRunsInTheBackground(t *testing.T) {
 		t.Skip("git not installed")
 	}
 	alice := newPerson(t, newOrigin(t), "alice")
+	writeFile(t, alice.root, "src/a.go", "package src // alice was in the middle of this\n")
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
 	stopped := make(chan struct{})
@@ -76,6 +77,9 @@ func TestHostRunsInTheBackground(t *testing.T) {
 
 	if code := Main(ctx, env, []string{"host", "--listen", "127.0.0.1", "--port", "0", "--agents", "none"}); code != ExitOK {
 		t.Fatalf("mora host: exit %d\n%s\n%s", code, out.String(), errOut.String())
+	}
+	if l := leaseOf(t, alice, "src/a.go"); l == nil {
+		t.Fatal("the host's modified file wasn't claimed")
 	}
 	if !inviteRE.MatchString(out.String()) || !strings.Contains(out.String(), "this terminal is free") || !strings.Contains(out.String(), "mora end") {
 		t.Fatalf("mora host returned without the invite and how to stop it:\n%s", out.String())

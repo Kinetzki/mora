@@ -38,6 +38,9 @@ func (s *State) BroadcastPlan(now time.Time, guest GuestID, files []pathkey.Ref,
 	paths := make([]string, 0, len(files))
 	for _, f := range files {
 		keys, paths = append(keys, f.Key()), append(paths, f.Display())
+		if s.shared(f) {
+			continue // everyone may change it, so two plans for it don't overlap
+		}
 		var others []*Lease
 		for _, l := range s.leases[f.Key()] {
 			if l.Owner != g.ID {

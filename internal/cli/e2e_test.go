@@ -459,6 +459,35 @@ func TestEndToEnd(t *testing.T) {
 		}
 	})
 
+	t.Run("shared files, asking and waiting", func(t *testing.T) {
+		for _, p := range []*person{bob, carol} {
+			if _, out, _ := p.run(hookPayload(t, p.root, "go.sum"), "hook", "claude", "pre-edit"); strings.Contains(out, "deny") {
+				t.Fatalf("%s was denied go.sum: %s", p.name, out)
+			}
+			writeFile(t, p.root, "go.sum", p.name+"'s dependency\n")
+			p.run(strings.Replace(hookPayload(t, p.root, "go.sum"), "PreToolUse", "PostToolUse", 1), "hook", "claude", "post-edit")
+		}
+		if out := alice.mustRun("log", "go.sum"); !strings.Contains(out, "by bob") || !strings.Contains(out, "by carol") {
+			t.Fatalf("log = %s; want both changes to the shared file", out)
+		}
+
+		writeFile(t, bob.root, "src/wanted.go", "package src\n")
+		bob.run(hookPayload(t, bob.root, "src/wanted.go"), "hook", "claude", "pre-edit")
+		_, out, _ := carol.run(hookPayload(t, carol.root, "src/wanted.go"), "hook", "claude", "pre-edit")
+		if !strings.Contains(out, `"permissionDecision":"deny"`) || !strings.Contains(out, "mora agent wait src/wanted.go") {
+			t.Fatalf("carol's denial = %s; want how to wait", out)
+		}
+		done := startWait(carol, "src/wanted.go")
+		_, out, _ = bob.run(hookPayload(t, bob.root, "src/b.go"), "hook", "claude", "pre-edit") // bob's agent is busy elsewhere
+		if !strings.Contains(out, "needs src/wanted.go") {
+			t.Fatalf("bob's agent isn't told that carol waits: %s", out)
+		}
+		bob.mustRun("agent", "release", "src/wanted.go", "--summary", "added it")
+		if r := waitFor(t, done); r.code != ExitOK {
+			t.Fatalf("carol's wait: exit %d, %s, %s", r.code, r.out, r.err)
+		}
+	})
+
 	t.Run("whoami and status text", func(t *testing.T) {
 		if out := bob.mustRun("whoami"); !strings.Contains(out, "bob (guest of alice)") {
 			t.Fatalf("whoami: %s", out)
@@ -639,9 +668,8 @@ func TestHookFailsOpenWhenTheHubIsDown(t *testing.T) {
 	if code != ExitOK || strings.Contains(out, "deny") || !strings.Contains(out, "unreachable") {
 		t.Fatalf("exit %d, %s; want the edit allowed with an unreachable note", code, out)
 	}
-	data, _ = os.ReadFile(files[0])
-	if !strings.Contains(string(data), `"offline"`) || !strings.Contains(string(data), "src/a.go") {
-		t.Fatalf("session file didn't remember the offline edit: %s", data)
+	if noted, err := sessionOf(t, p).Offline(10); err != nil || !slices.Equal(noted.Paths, []string{"src/a.go"}) {
+		t.Fatalf("offline edits noted = %q, %v", noted.Paths, err)
 	}
 	start := time.Now()
 	p.run(hookPayload(t, p.root, "src/b.go"), "hook", "claude", "pre-edit")

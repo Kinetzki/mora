@@ -60,7 +60,7 @@ func (s *State) RemoveGuest(now time.Time, id GuestID, reason string) error {
 	maps.DeleteFunc(s.cursors, func(k cursorKey, _ uint64) bool { return k.guest == id })
 	delete(s.plans, id)
 	for key, ws := range s.waiters {
-		maps.DeleteFunc(ws, func(w waiter, _ time.Time) bool { return w.guest == id })
+		maps.DeleteFunc(ws, func(w waiter, _ wait) bool { return w.guest == id })
 		if len(ws) == 0 {
 			delete(s.waiters, key)
 		}
@@ -106,6 +106,56 @@ func (s *State) StartSession(now time.Time, guest GuestID, id SessionID, inst In
 	}
 	s.useBranch(g, branch)
 	s.ensureSession(g, id, inst, s.clean(agent))
+	return nil
+}
+
+// ResumeSession hands the work of a conversation that moved to another process
+// over to that process. Closing a window and resuming its conversation keeps
+// the session id but makes a new running agent, which would otherwise be
+// blocked by its own files until they idled out. It moves the leases, the task
+// and the waits of the agent the session last ran in, unless that agent has
+// another live conversation: then it is still at work and keeps them. Call it
+// when a conversation starts, before StartSession records where it runs now.
+func (s *State) ResumeSession(now time.Time, guest GuestID, id SessionID, inst InstanceID) error {
+	s.advance(now)
+	if _, err := s.guest(guest); err != nil {
+		return err
+	}
+	if !validInstanceID(inst) {
+		return fmt.Errorf("%w: bad agent instance id", ErrInvalidRequest)
+	}
+	sess, ok := s.sessions[sessionKey{guest, id}]
+	if !ok || inst == "" || sess.Instance == "" || sess.Instance == inst {
+		return nil
+	}
+	for k, other := range s.sessions {
+		if k.guest == guest && k.id != id && other.Instance == sess.Instance && other.live() {
+			return nil
+		}
+	}
+	from, to := instanceKey{guest, sess.Instance}, instanceKey{guest, inst}
+	s.ensureInstance(guest, inst)
+	for _, l := range s.leasesOf(guest) {
+		if l.Instance == from.id && !l.Parked { // a parked lease passes to the next agent by itself
+			l.Instance = to.id
+			s.unwait(l.Path.Key(), waiter{guest, to.id})
+		}
+	}
+	if t := s.tasks[from]; t != nil {
+		delete(s.tasks, from)
+		t.Instance = to.id
+		s.tasks[to] = t
+	}
+	for key, ws := range s.waiters {
+		entry, waits := ws[waiter{guest, from.id}]
+		if !waits {
+			continue
+		}
+		if own := s.ownLease(key, guest); own == nil || own.Instance != to.id {
+			ws[waiter{guest, to.id}] = entry
+		}
+		s.unwait(key, waiter{guest, from.id})
+	}
 	return nil
 }
 

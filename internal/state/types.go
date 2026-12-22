@@ -136,6 +136,13 @@ type Holder struct {
 	Left    time.Duration
 }
 
+// Want is a file the guest holds that someone else is waiting for.
+type Want struct {
+	Path pathkey.Ref
+	By   string // who waits, such as "bob (claude 1)"
+	Why  string // what they want it for; "" when they didn't say
+}
+
 // Outcome is what happened to one path in a claim or edit report.
 type Outcome int
 
@@ -146,10 +153,11 @@ const (
 	OutcomeDenied                  // blocked; see Holders
 	OutcomeSkipped                 // not blocked, but not acquired because another path was denied
 	OutcomeConflict                // the caller already edited a file someone else holds
+	OutcomeShared                  // a file nobody can hold (Config.Shared); the caller may edit it
 )
 
 func (o Outcome) String() string {
-	return [...]string{"granted", "renewed", "co-leased", "denied", "skipped", "conflict"}[o]
+	return [...]string{"granted", "renewed", "co-leased", "denied", "skipped", "conflict", "shared"}[o]
 }
 
 // PathResult reports one path of a claim or edit report.
@@ -160,4 +168,5 @@ type PathResult struct {
 	Holders  []Holder // who blocks (denied, conflict) or overlaps (co-leased)
 	Records  []Record // others' unsettled change records, newest first, for stale-base checks
 	Warnings []string
+	Yield    bool // the caller has to release a file for this wait ever to end
 }

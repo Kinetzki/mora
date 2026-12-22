@@ -7,12 +7,14 @@ import (
 	"net/url"
 	"path/filepath"
 	"strings"
+	"unicode/utf16"
 )
 
 // Cursor is the Cursor editor's agent. Its hooks receive conversation_id and
-// workspace_roots; preToolUse answers with permission and agent_message.
-// The field naming the file in a Write tool call is undocumented (verify),
-// so several candidate fields are read.
+// workspace_roots; preToolUse answers with permission and user_message, which
+// is what the agent is told on a deny. Text for the agent goes in
+// additional_context, which Cursor reads from sessionStart,
+// beforeSubmitPrompt, preToolUse, postToolUse and postToolUseFailure only.
 type Cursor struct{}
 
 func (Cursor) Name() string { return "cursor" }
@@ -24,7 +26,7 @@ type cursorPayload struct {
 	ToolUseID      string         `json:"tool_use_id"`
 	GenerationID   string         `json:"generation_id"`
 	ToolInput      map[string]any `json:"tool_input"`
-	FilePath       string         `json:"file_path"` // afterFileEdit
+	FilePath       string         `json:"file_path"` // afterFileEdit, which clones wired by an older mora still use
 }
 
 func (Cursor) Parse(e Event, payload []byte) (Input, error) {
@@ -49,25 +51,49 @@ func (Cursor) Parse(e Event, payload []byte) (Input, error) {
 }
 
 func (Cursor) Render(e Event, out Output) ([]byte, int) {
+	resp := map[string]any{}
 	switch e {
-	case PreEdit:
+	case PreEdit, PreShell:
 		if out.Deny {
 			return mustJSON(map[string]any{"permission": "deny", "user_message": out.Reason, "agent_message": out.Reason}), 0
 		}
-		return mustJSON(map[string]any{"permission": "allow"}), 0
-	case PreShell:
-		return mustJSON(map[string]any{"permission": "allow"}), 0
-	case SessionStart:
-		if out.Context != "" {
-			return mustJSON(map[string]any{"additional_context": out.Context}), 0
-		}
+		resp["permission"] = "allow" // unlike in Claude Code this skips no approval: Cursor acts only on deny and ask
 	case Prompt:
-		return mustJSON(map[string]any{"continue": true}), 0
+		resp["continue"] = true
 	}
-	return []byte("{}"), 0
+	if out.Context != "" {
+		resp["additional_context"] = clipContext(out.Context)
+	}
+	return mustJSON(resp), 0
 }
 
-// cursorEvents maps mora events to Cursor hook names and tool matchers.
+// cursorContextLimit is the longest additional_context Cursor takes, in UTF-16
+// units. It drops a longer one whole.
+const cursorContextLimit = 10_000
+
+func clipContext(s string) string {
+	const note = "\n\n(mora cut this short: call check_workspace_intents for the rest)"
+	if len(s) <= cursorContextLimit { // bytes are never fewer than UTF-16 units
+		return s
+	}
+	left := cursorContextLimit - len(note)
+	total, cut := 0, 0
+	for i, r := range s {
+		if total <= left {
+			cut = i
+		}
+		total += utf16.RuneLen(r)
+	}
+	if total <= cursorContextLimit {
+		return s
+	}
+	return s[:cut] + note
+}
+
+// cursorEvents maps mora events to Cursor hook names and tool matchers. Edits
+// and commands are reported through the generic tool hooks, because Cursor
+// ignores what afterFileEdit and afterShellExecution print, and gives
+// beforeShellExecution no tool_use_id to pair it with what follows.
 var cursorEvents = []struct {
 	event   Event
 	name    string
@@ -77,14 +103,15 @@ var cursorEvents = []struct {
 	{SessionStart, "sessionStart", "", 10},
 	{Prompt, "beforeSubmitPrompt", "", 5},
 	{PreEdit, "preToolUse", "Write|Delete", 5},
-	{PostEdit, "afterFileEdit", "", 5},
-	{PreShell, "beforeShellExecution", "", 5},
-	{PostShell, "afterShellExecution", "", 10},
+	{PostEdit, "postToolUse", "Write|Delete", 5},
+	{PreShell, "preToolUse", "Shell", 5},
+	{PostShell, "postToolUse", "Shell", 10},
+	{PostShellFailed, "postToolUseFailure", "Shell", 10},
 	{Stop, "stop", "", 10},
 	{SessionEnd, "sessionEnd", "", 3},
 }
 
-func (c Cursor) Install(env Env) ([]Change, error) {
+func (c Cursor) hookConfig(env Env) (string, map[string][]any) {
 	hooks := map[string][]any{}
 	for _, ce := range cursorEvents {
 		entry := map[string]any{"command": hookCommand(c.Name(), ce.event), "timeout": ce.timeout}
@@ -93,7 +120,12 @@ func (c Cursor) Install(env Env) ([]Change, error) {
 		}
 		hooks[ce.name] = append(hooks[ce.name], entry)
 	}
-	changes, err := writeCursorHooks(filepath.Join(env.RepoRoot, ".cursor", "hooks.json"), hooks, c.Name())
+	return filepath.Join(env.RepoRoot, ".cursor", "hooks.json"), hooks
+}
+
+func (c Cursor) Install(env Env) ([]Change, error) {
+	path, hooks := c.hookConfig(env)
+	changes, err := writeCursorHooks(path, hooks, c.Name())
 	if err != nil {
 		return nil, err
 	}
@@ -117,7 +149,8 @@ func (c Cursor) Install(env Env) ([]Change, error) {
 }
 
 func (c Cursor) Uninstall(env Env) ([]Change, error) {
-	changes, err := writeCursorHooks(filepath.Join(env.RepoRoot, ".cursor", "hooks.json"), nil, c.Name())
+	path, _ := c.hookConfig(env)
+	changes, err := writeCursorHooks(path, nil, c.Name())
 	if err != nil {
 		return nil, err
 	}

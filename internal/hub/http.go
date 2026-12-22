@@ -29,6 +29,7 @@ func (h *Hub) Handler() http.Handler {
 
 	mux.HandleFunc("GET /v1/status", h.authed(h.handleStatus))
 	mux.HandleFunc("POST /v1/claim", h.authed(h.handleClaim))
+	mux.HandleFunc("POST /v1/wait", h.authed(h.handleWait))
 	mux.HandleFunc("POST /v1/release", h.authed(h.handleRelease))
 	mux.HandleFunc("POST /v1/plan", h.authed(h.handlePlan))
 	mux.HandleFunc("POST /v1/task", h.authed(h.handleTask))
@@ -259,6 +260,29 @@ func (m *member) parsePaths(raw []string) ([]pathkey.Ref, error) {
 		out = append(out, ref)
 	}
 	return out, nil
+}
+
+// usablePaths is parsePaths for reports of what a tool call or a clone holds:
+// one path the hub can't key must not leave the others uncoordinated. text
+// tells the agent which were left out, and is "" when none were.
+func (m *member) usablePaths(raw []string) (refs []pathkey.Ref, text string) {
+	const show = 5
+	var left []string
+	for _, p := range raw {
+		ref, err := m.parsePaths([]string{p})
+		if err != nil {
+			left = append(left, "- "+err.Error())
+			continue
+		}
+		refs = append(refs, ref...)
+	}
+	if len(left) == 0 {
+		return refs, ""
+	}
+	if over := len(left) - show; over > 0 {
+		left = append(left[:show], fmt.Sprintf("- and %d more", over))
+	}
+	return refs, "mora can't coordinate these files, so nobody is told about changes to them:\n" + strings.Join(left, "\n")
 }
 
 // relativize converts p to a slash-separated path relative to root when it is

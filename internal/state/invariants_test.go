@@ -66,6 +66,10 @@ func (r *opReader) paths(allowEmpty bool) []pathkey.Ref {
 func simConfig(mode byte) Config {
 	cfg := DefaultConfig()
 	cfg.CrossBranch = CrossBranchMode(mode % 2)
+	cfg.Shared = nil
+	if mode&2 != 0 {
+		cfg.Shared = pathkey.MustParsePatterns("d.go")
+	}
 	cfg.MaxLeasesPerGuest = 3
 	cfg.EventBuffer = 16
 	cfg.EventQuotaPerGuest = 6
@@ -88,7 +92,7 @@ func runSimulation(t *testing.T, data []byte) {
 	}
 	for step := 0; !r.done() && step < 400; step++ {
 		g := simGuests[r.pick(len(simGuests))]
-		op := r.pick(15)
+		op := r.pick(17)
 		var err error
 		switch op {
 		case 0: // claim_scope or mora claim
@@ -99,7 +103,7 @@ func runSimulation(t *testing.T, data []byte) {
 		case 2: // pre-edit hook
 			_, err = s.Claim(now, ClaimRequest{Guest: g, Session: r.session(), Instance: r.instance(), Agent: "claude-code", Branch: r.branch(), Paths: r.paths(false), Edit: true})
 		case 3: // mora check
-			_, err = s.Claim(now, ClaimRequest{Guest: g, Branch: r.branch(), Paths: r.paths(false), DryRun: true, Edit: r.flag()})
+			_, err = s.Claim(now, ClaimRequest{Guest: g, Branch: r.branch(), Paths: r.paths(false), DryRun: true, Edit: r.flag(), Wait: r.flag(), Instance: r.instance()})
 		case 4: // post-edit or shell-diff
 			_, err = s.ReportEdits(now, EditReport{Guest: g, Session: r.session(), Instance: r.instance(), Branch: r.branch(), Paths: r.paths(false)})
 		case 5:
@@ -151,6 +155,17 @@ func runSimulation(t *testing.T, data []byte) {
 			} else {
 				s.EndTask(now, g, r.instance())
 			}
+		case 16: // any answer an agent reads
+			for _, w := range s.TakeWanted(now, g, r.instance()) {
+				if s.ownLease(w.Path.Key(), g) == nil {
+					t.Fatalf("step %d: %s was asked for %s, which it doesn't hold", step, g, w.Path)
+				}
+			}
+		case 15: // a conversation starts, maybe one that ran in another process before
+			sid, inst := r.session(), r.instance()
+			if err = s.ResumeSession(now, g, sid, inst); err == nil {
+				err = s.StartSession(now, g, sid, inst, "claude", r.branch())
+			}
 		}
 		if err != nil && !isAllowed(err) {
 			t.Fatalf("step %d, op %d, guest %s: unexpected error %v", step, op, g, err)
@@ -184,6 +199,8 @@ func invariantViolation(s *State, now time.Time) string {
 		branches := map[string]bool{}
 		for _, l := range ls {
 			switch {
+			case s.shared(l.Path):
+				return fmt.Sprintf("%s holds the shared file %s", l.Owner, key)
 			case l.Path.Key() != key:
 				return fmt.Sprintf("lease for %s filed under %s", l.Path.Key(), key)
 			case s.guests[l.Owner] == nil:
@@ -222,6 +239,9 @@ func invariantViolation(s *State, now time.Time) string {
 	for key, ws := range s.waiters {
 		if len(ws) == 0 {
 			return "empty waiter set kept for " + key
+		}
+		if s.shared(pathkey.MustParse(key)) {
+			return "someone waits for the shared file " + key
 		}
 		for w := range ws {
 			if s.guests[w.guest] == nil {

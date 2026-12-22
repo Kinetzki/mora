@@ -95,7 +95,7 @@ func eventLine(s style, e api.Event) string {
 		msg = s.cyan(msg)
 	case "CONFLICT_DETECTED":
 		msg = s.red(msg)
-	case "OVERLAP_WARNING", "LEASE_PARKED":
+	case "OVERLAP_WARNING", "LEASE_PARKED", "FILE_WANTED":
 		msg = s.yellow(msg)
 	case "LEASE_EXPIRED":
 		msg = s.dim(msg)

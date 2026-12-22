@@ -44,6 +44,10 @@ func staleWarnings(repo *gitx.Repo, results []api.PathResult, myBranch, integrat
 		if r.Summary != "" {
 			who += fmt.Sprintf(" (%q)", r.Summary)
 		}
+		if r.Commit == "" && pr.Outcome == "shared" {
+			warnings = append(warnings, who+", but it isn't committed yet. It is a shared file: if the two versions clash, regenerate it instead of merging it by hand.")
+			continue
+		}
 		if r.Commit == "" {
 			warnings = append(warnings, who+", but it isn't committed yet; edits on both sides will conflict, so coordinate with "+r.Name+".")
 			continue

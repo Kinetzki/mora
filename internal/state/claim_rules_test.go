@@ -357,3 +357,26 @@ func TestAdvanceEmitsExpiryOnItsOwn(t *testing.T) {
 		t.Fatalf("feed = %v, %v; want the sweeper's LEASE_EXPIRED", types(events), err)
 	}
 }
+
+func TestAWaiterHearsAsSoonAsNothingBlocksIt(t *testing.T) {
+	f := newFixture(t, warnMode)
+	f.take("alice", "main", "a.go")
+	f.take("carol", "feat", "a.go") // co-leased on another branch
+	f.open("bob", "mcp")
+	if res := f.take("bob", "main", "a.go"); res.Granted {
+		t.Fatal("bob got a file alice holds on his branch")
+	}
+
+	f.release("carol", "", "a.go")
+	if got := types(f.notices("bob", "mcp")); slices.Contains(got, EventFileAvailable) {
+		t.Fatalf("notices = %v; alice still blocks bob", got)
+	}
+	f.take("carol", "feat", "a.go")
+	f.release("alice", "", "a.go")
+	if got := types(f.notices("bob", "mcp")); !slices.Contains(got, EventFileAvailable) {
+		t.Fatalf("notices = %v; only a co-lease on another branch is left, which doesn't block bob", got)
+	}
+	if res := f.take("bob", "main", "a.go"); !res.Granted {
+		t.Fatalf("bob's claim after the notice: %v", outcomes(res.Paths))
+	}
+}

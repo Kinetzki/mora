@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -117,7 +118,7 @@ func TestSessionFileIsPrivate(t *testing.T) {
 	}
 }
 
-func TestBreakerAndOffline(t *testing.T) {
+func TestBreaker(t *testing.T) {
 	s := &Session{}
 	now := time.Date(2026, 10, 22, 9, 0, 0, 0, time.UTC)
 	if s.Breaking(now) {
@@ -127,9 +128,62 @@ func TestBreakerAndOffline(t *testing.T) {
 	if !s.Breaking(now.Add(BreakerWindow-time.Second)) || s.Breaking(now.Add(BreakerWindow)) {
 		t.Fatal("breaker window is wrong")
 	}
-	s.AddOffline("a.go", "b.go", "a.go")
-	if len(s.Offline) != 2 {
-		t.Fatalf("offline = %v, want duplicates dropped", s.Offline)
+}
+
+func offlineOf(t *testing.T, s *Session, limit int) OfflineEdits {
+	t.Helper()
+	e, err := s.Offline(limit)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return e
+}
+
+func TestOfflineEditsStayNotedUntilReported(t *testing.T) {
+	s := ForRoot(t.TempDir(), t.TempDir())
+	add := func(paths ...string) {
+		t.Helper()
+		if err := s.AddOffline(paths...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	add("early.go")
+	if got := offlineOf(t, s, 10); len(got.Paths) != 0 {
+		t.Fatalf("noted %v for a clone that isn't in a session", got.Paths)
+	}
+	if err := s.Save(); err != nil {
+		t.Fatal(err)
+	}
+	add("a.go", "b.go", "a.go")
+	add("b.go", "new\nline.go", "c.go")
+
+	batch := offlineOf(t, s, 2)
+	if !slices.Equal(batch.Paths, []string{"a.go", "b.go"}) {
+		t.Fatalf("first batch = %q", batch.Paths)
+	}
+	add("d.go")   // another hook, while this batch is on its way to the hub
+	for range 2 { // two hooks that reported the same batch
+		if err := s.DropOffline(batch); err != nil {
+			t.Fatal(err)
+		}
+	}
+	rest := offlineOf(t, s, 10)
+	if !slices.Equal(rest.Paths, []string{"new\nline.go", "c.go", "d.go"}) {
+		t.Fatalf("after reporting the first batch = %q", rest.Paths)
+	}
+	if err := s.DropOffline(rest); err != nil {
+		t.Fatal(err)
+	}
+	if got := offlineOf(t, s, 10); len(got.Paths) != 0 {
+		t.Fatalf("still noted: %q", got.Paths)
+	}
+
+	add("e.go")
+	if err := s.Remove(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(s.offlineFile()); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("leaving the session kept its offline list: %v", err)
 	}
 }
 
@@ -174,11 +228,11 @@ func TestUpdateLeavesARemovedOrReplacedSessionAlone(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	held.AddOffline("a.go")
+	held.HubDownAt = time.Date(2026, 10, 22, 9, 0, 0, 0, time.UTC)
 	if err := held.Update(); err != nil {
 		t.Fatal(err)
 	}
-	if got, _ := Find(home, root); got == nil || len(got.Offline) != 1 {
+	if got, _ := Find(home, root); got == nil || got.HubDownAt.IsZero() {
 		t.Fatalf("Update on an unchanged session didn't save: %+v", got)
 	}
 
@@ -190,7 +244,7 @@ func TestUpdateLeavesARemovedOrReplacedSessionAlone(t *testing.T) {
 	if err := held.Update(); err != nil {
 		t.Fatal(err)
 	}
-	if got, _ := Find(home, root); got == nil || got.Token != "second" || len(got.Offline) != 0 {
+	if got, _ := Find(home, root); got == nil || got.Token != "second" || !got.HubDownAt.IsZero() {
 		t.Fatalf("Update overwrote a new join: %+v", got)
 	}
 

@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"unicode/utf16"
 )
 
 func TestParse(t *testing.T) {
@@ -46,6 +47,13 @@ func TestParse(t *testing.T) {
 			want:    Input{Session: "s", Cwd: "/repo", Paths: []string{"a.go"}, Subagent: true},
 		},
 		{
+			// Captured from Claude Code 2.1.354: a command that exits 3 fires
+			// PostToolUseFailure alone.
+			name: "claude failed command", adapter: Claude{}, event: PostShellFailed,
+			payload: `{"session_id":"s","transcript_path":"/t/s.jsonl","cwd":"/repo","permission_mode":"default","hook_event_name":"PostToolUseFailure","tool_name":"Bash","tool_input":{"command":"sh fail.sh","description":"Run it"},"tool_use_id":"toolu_01","error":"Exit code 3\nmade.txt written","is_interrupt":false,"duration_ms":412}`,
+			want:    Input{Session: "s", Cwd: "/repo", ToolUseID: "toolu_01"},
+		},
+		{
 			name: "codex is never taken for a subagent", adapter: Codex{}, event: PreEdit,
 			payload: `{"session_id":"thr_1","cwd":"/repo","tool_name":"Write","agent_id":"main","tool_input":{"file_path":"a.go"}}`,
 			want:    Input{Session: "thr_1", Cwd: "/repo", Paths: []string{"a.go"}},
@@ -64,6 +72,11 @@ func TestParse(t *testing.T) {
 			name: "cursor write", adapter: Cursor{}, event: PreEdit,
 			payload: `{"conversation_id":"conv-1","generation_id":"gen-1","hook_event_name":"preToolUse","workspace_roots":["/repo"],"tool_name":"Write","tool_input":{"target_file":"src/a.go"}}`,
 			want:    Input{Session: "conv-1", Cwd: "/repo", ToolUseID: "gen-1", Paths: []string{"src/a.go"}},
+		},
+		{
+			name: "cursor shell", adapter: Cursor{}, event: PreShell,
+			payload: `{"conversation_id":"conv-1","generation_id":"gen-1","hook_event_name":"preToolUse","workspace_roots":["/repo"],"tool_name":"Shell","tool_use_id":"call-7","tool_input":{"command":"make gen","cwd":"/repo"}}`,
+			want:    Input{Session: "conv-1", Cwd: "/repo", ToolUseID: "call-7"},
 		},
 		{
 			name: "cursor after file edit", adapter: Cursor{}, event: PostEdit,
@@ -116,7 +129,7 @@ func TestRenderClaudeAndCodex(t *testing.T) {
 			if out, code := a.Render(PreEdit, Output{}); len(out) != 0 || code != 0 {
 				t.Fatalf("plain allow = %q (exit %d), want no output", out, code)
 			}
-			for e, want := range map[Event]string{SessionStart: "SessionStart", Prompt: "UserPromptSubmit", PostEdit: "PostToolUse", PostShell: "PostToolUse"} {
+			for e, want := range map[Event]string{SessionStart: "SessionStart", Prompt: "UserPromptSubmit", PostEdit: "PostToolUse", PostShell: "PostToolUse", PostShellFailed: "PostToolUseFailure"} {
 				out, _ := a.Render(e, Output{Context: "x"})
 				if got := decodeOutput(t, out)["hookSpecificOutput"].(map[string]any)["hookEventName"]; got != want {
 					t.Errorf("%s hookEventName = %v, want %s", e, got, want)
@@ -140,11 +153,63 @@ func TestRenderCursor(t *testing.T) {
 	if m := decodeOutput(t, first(c.Render(SessionStart, Output{Context: "brief"}))); m["additional_context"] != "brief" {
 		t.Fatalf("session start = %v", m)
 	}
-	if m := decodeOutput(t, first(c.Render(Prompt, Output{}))); m["continue"] != true {
+	if m := decodeOutput(t, first(c.Render(Prompt, Output{Context: "news"}))); m["continue"] != true || m["additional_context"] != "news" {
 		t.Fatalf("prompt = %v", m)
+	}
+	if m := decodeOutput(t, first(c.Render(PreEdit, Output{Context: "pull first"}))); m["permission"] != "allow" || m["additional_context"] != "pull first" {
+		t.Fatalf("allow with a warning = %v", m)
+	}
+	for _, e := range []Event{PostEdit, PostShell, PostShellFailed} {
+		if m := decodeOutput(t, first(c.Render(e, Output{Context: "CONFLICT"}))); m["additional_context"] != "CONFLICT" {
+			t.Fatalf("%s = %v; the agent never hears of the conflict", e, m)
+		}
 	}
 	for _, e := range []Event{PostEdit, PostShell, Stop, SessionEnd} {
 		decodeOutput(t, first(c.Render(e, Output{})))
+	}
+}
+
+// Cursor drops an additional_context over 10,000 UTF-16 units whole.
+func TestCursorContextFitsItsLimit(t *testing.T) {
+	for name, text := range map[string]string{
+		"ascii":           strings.Repeat("x", 30_000),
+		"surrogate pairs": strings.Repeat("\xf0\x9f\x98\x80", 9_000),
+	} {
+		got := decodeOutput(t, first(Cursor{}.Render(SessionStart, Output{Context: text})))["additional_context"].(string)
+		if n := len(utf16.Encode([]rune(got))); n > 10_000 || n < 9_900 || !strings.Contains(got, "check_workspace_intents") {
+			t.Errorf("%s: %d units, ending %q", name, n, got[len(got)-80:])
+		}
+	}
+	fits := strings.Repeat("\xc3\xa9", 10_000) // 20,000 bytes, 10,000 units
+	if got := decodeOutput(t, first(Cursor{}.Render(SessionStart, Output{Context: fits})))["additional_context"]; got != fits {
+		t.Error("cut a text that fits")
+	}
+}
+
+func TestHooksCurrent(t *testing.T) {
+	for _, a := range All() {
+		env := testEnv(t)
+		if HooksCurrent(a, env) {
+			t.Errorf("%s: an unwired clone counts as current", a.Name())
+		}
+		if _, err := a.Install(env); err != nil {
+			t.Fatal(err)
+		}
+		if !HooksCurrent(a, env) {
+			t.Errorf("%s: not current right after installing", a.Name())
+		}
+		path := HookFile(a, env)
+		data, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		older := strings.Replace(string(data), hookCommand(a.Name(), PostShell), hookCommand(a.Name(), Stop), 1)
+		if err := os.WriteFile(path, []byte(older), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if HooksCurrent(a, env) {
+			t.Errorf("%s: a config without the post-shell hook counts as current", a.Name())
+		}
 	}
 }
 
@@ -410,7 +475,14 @@ func TestCursorInstall(t *testing.T) {
 		t.Fatalf("mcp.json servers = %v", servers)
 	}
 	hooks := readJSON(t, filepath.Join(env.RepoRoot, ".cursor", "hooks.json"))
-	if hooks["version"] != float64(1) || len(hooks["hooks"].(map[string]any)) != len(cursorEvents) {
+	entries := 0
+	for name, list := range hooks["hooks"].(map[string]any) {
+		if name == "afterFileEdit" || name == "beforeShellExecution" || name == "afterShellExecution" {
+			t.Errorf("wired %s, whose output Cursor doesn't pass to the agent", name)
+		}
+		entries += len(list.([]any))
+	}
+	if hooks["version"] != float64(1) || entries != len(cursorEvents) {
 		t.Fatalf("hooks.json = %v", hooks)
 	}
 

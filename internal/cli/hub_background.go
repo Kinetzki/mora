@@ -22,9 +22,9 @@ const hubStartTimeout = 30 * time.Second
 
 // hostInBackground runs the hub as a detached `mora host --foreground` and
 // returns once it is listening, so the terminal stays free for other mora
-// commands. The banner and agent wiring happen here, in the user's terminal;
-// the hub's own output goes to a log file.
-func hostInBackground(ctx context.Context, env *Env, repo *gitx.Repo, args []string, agents, claudeMCP string) error {
+// commands. Claiming the host's modified files, the banner and agent wiring
+// happen here, in the user's terminal; the hub's own output goes to a log file.
+func hostInBackground(ctx context.Context, env *Env, repo *gitx.Repo, args []string, agents, claudeMCP string, noRehydrate bool) error {
 	dir := filepath.Join(env.Home, "hubs")
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err
@@ -57,6 +57,7 @@ func hostInBackground(ctx context.Context, env *Env, repo *gitx.Repo, args []str
 	}
 
 	s := env.out()
+	claimModified(ctx, env, sess, repo, noRehydrate) // before anyone can have the invite link
 	printHostBanner(env, info)
 	installIntegrations(env, sess, repo, agents, claudeMCP, true)
 	printf(env, "\n%s\n", s.green("The hub runs in the background, so this terminal is free."))

@@ -1,9 +1,9 @@
 // Package pathkey turns repo-relative paths into the keys the hub compares.
 //
-// Clients do the OS-specific normalization (separators, symlinks, 8.3 names,
-// Unicode form) before sending a path. This package re-validates what arrives
-// at the hub boundary and derives the case-folded key, so every client folds
-// the same way no matter what it runs on.
+// Clients do the OS-specific normalization (separators, symlinks, 8.3 names)
+// before sending a path. This package re-validates what arrives at the hub
+// boundary and derives the key, folding case and Unicode form, so every client
+// folds the same way no matter what it runs on.
 package pathkey
 
 import (
@@ -12,6 +12,8 @@ import (
 	"strings"
 	"unicode"
 	"unicode/utf8"
+
+	"golang.org/x/text/unicode/norm"
 )
 
 // MaxLen is the longest path, in bytes, the hub accepts.
@@ -27,8 +29,10 @@ type Ref struct {
 	display string
 }
 
-// Key is the case-folded form used to compare paths. Windows and macOS clones
-// are case-insensitive, so src/Auth.ts and src/auth.ts must collide.
+// Key is the folded form used to compare paths. Windows and macOS clones are
+// case-insensitive, so src/Auth.ts and src/auth.ts must collide. macOS also
+// treats an accented letter and its letter-plus-accent spelling as one name,
+// and hands out either.
 func (r Ref) Key() string { return r.key }
 
 // Display is the path exactly as the client sent it.
@@ -44,8 +48,10 @@ func Parse(p string) (Ref, error) {
 	if reason := problem(p); reason != "" {
 		return Ref{}, fmt.Errorf("%w %q: %s", ErrInvalid, truncate(p), reason)
 	}
-	return Ref{key: strings.ToLower(p), display: p}, nil
+	return Ref{key: fold(p), display: p}, nil
 }
+
+func fold(s string) string { return norm.NFC.String(strings.ToLower(norm.NFC.String(s))) }
 
 // MustParse is Parse for paths known to be valid, such as test fixtures.
 func MustParse(p string) Ref {

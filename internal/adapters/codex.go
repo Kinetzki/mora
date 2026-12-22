@@ -97,8 +97,13 @@ func (c Codex) codexHome(env Env) string {
 	return filepath.Join(env.UserHome, ".codex")
 }
 
+func (c Codex) hookConfig(env Env) (string, map[string][]any) {
+	return filepath.Join(env.RepoRoot, ".codex", "hooks.json"), claudeStyleHooks(c.Name(), codexEditMatcher, codexShellMatcher)
+}
+
 func (c Codex) Install(env Env) ([]Change, error) {
-	changes, err := writeHooks(filepath.Join(env.RepoRoot, ".codex", "hooks.json"), claudeStyleHooks(c.Name(), codexEditMatcher, codexShellMatcher, true), c.Name())
+	path, hooks := c.hookConfig(env)
+	changes, err := writeHooks(path, hooks, c.Name())
 	if err != nil {
 		return nil, err
 	}
@@ -125,7 +130,8 @@ func (c Codex) Install(env Env) ([]Change, error) {
 }
 
 func (c Codex) Uninstall(env Env) ([]Change, error) {
-	changes, err := writeHooks(filepath.Join(env.RepoRoot, ".codex", "hooks.json"), nil, c.Name())
+	path, _ := c.hookConfig(env)
+	changes, err := writeHooks(path, nil, c.Name())
 	if err != nil {
 		return nil, err
 	}

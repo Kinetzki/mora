@@ -12,6 +12,7 @@ import (
 
 	"mora/internal/api"
 	"mora/internal/client"
+	"mora/internal/gitx"
 )
 
 func printJSON(env *Env, v any) error {
@@ -199,8 +200,14 @@ func claimOrCheck(ctx context.Context, env *Env, files []string, req api.ClaimRe
 	if err := sess.Client(requestTimeout).Do(ctx, http.MethodPost, "/v1/claim", req, &resp); err != nil {
 		return err
 	}
+	return reportClaim(ctx, env, sess, repo, resp, req.Branch, req.DryRun, asJSON)
+}
+
+// reportClaim prints what the hub said about the files, with what this clone
+// is missing of them, and returns errDenied when something blocks them.
+func reportClaim(ctx context.Context, env *Env, sess *client.Session, repo *gitx.Repo, resp api.ClaimResponse, branch string, dryRun, asJSON bool) error {
 	fetch := func(branch, _ string) bool { return fetchBranch(repo, branch, 10*time.Second) }
-	warnings, settled := staleWarnings(repo, resp.Paths, req.Branch, sess.IntegrationBranch, fetch)
+	warnings, settled := staleWarnings(repo, resp.Paths, branch, sess.IntegrationBranch, fetch)
 	settle(ctx, sess, settled)
 	if asJSON {
 		out := struct {
@@ -211,7 +218,7 @@ func claimOrCheck(ctx context.Context, env *Env, files []string, req api.ClaimRe
 			return err
 		}
 	} else {
-		renderClaim(env, resp, req.DryRun)
+		renderClaim(env, resp, dryRun)
 		for _, w := range warnings {
 			warnf(env, "%s %s\n", env.errs().yellow("warning:"), w)
 		}
@@ -235,7 +242,13 @@ func renderClaim(env *Env, resp api.ClaimResponse, dryRun bool) {
 				printf(env, "%s  %s is %s by %s on %s for %s: %q\n", s.red("denied:"), pr.Path, state, s.bold(h.Name), h.Branch, dur(h.HeldSecs), h.Intent)
 			}
 		case "skipped":
+			if dryRun {
+				printf(env, "%s %s\n", s.green("free:   "), pr.Path)
+				continue
+			}
 			printf(env, "%s %s (not claimed because another file was denied)\n", s.yellow("skipped:"), pr.Path)
+		case "shared":
+			printf(env, "%s %s (never locked, so edit it freely)\n", s.green("shared: "), pr.Path)
 		default:
 			verb := map[string]string{"granted": "claimed", "renewed": "renewed", "co-leased": "claimed (also held on another branch)"}[pr.Outcome]
 			if dryRun {
@@ -302,7 +315,7 @@ func runRelease(ctx context.Context, env *Env, args []string) error {
 			warnf(env, "%s %s: it's committed, but mora hasn't seen it pushed\n", e.yellow("push"), strings.Join(resp.Unpushed, ", "))
 		}
 	case len(resp.Recorded) > 0:
-		printf(env, "Your leases had already ended; recorded the summary for %s.\n", strings.Join(resp.Recorded, ", "))
+		printf(env, "You held no lease on %s, but the summary was recorded.\n", strings.Join(resp.Recorded, ", "))
 	default:
 		printf(env, "You held none of those files.\n")
 	}

@@ -79,3 +79,13 @@ func TestParseRejectsInvisibleCharacters(t *testing.T) {
 		}
 	}
 }
+
+func TestComposedAndDecomposedNamesCollide(t *testing.T) {
+	composed, decomposed := MustParse("docs/caf\xc3\xa9.md"), MustParse("docs/cafe\xcc\x81.md")
+	if composed.Key() != decomposed.Key() {
+		t.Fatalf("keys %q and %q differ; macOS and git spell one file both ways", composed.Key(), decomposed.Key())
+	}
+	if decomposed.Display() != "docs/cafe\xcc\x81.md" {
+		t.Fatalf("display = %q, want the path as sent", decomposed.Display())
+	}
+}

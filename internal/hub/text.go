@@ -6,8 +6,10 @@ import (
 	"slices"
 	"strings"
 	"time"
+	"unicode"
 
 	"mora/internal/api"
+	"mora/internal/state"
 )
 
 // Text in this file is read by coding agents. Teammates' words (intents,
@@ -16,7 +18,9 @@ import (
 
 const protocolText = `You are working in a shared repository coordinated by mora. Teammates' agents are editing other clones of this repo at the same time.
 - Before changing files, call the claim_scope tool with every file the task will create, edit, delete or rename, plus a one-line intent. Claims are all-or-nothing.
-- If a file is denied, do not edit it and do not keep retrying. Work on something else, or tell the user who holds it so they can coordinate. You will be told when it frees up.
+- If a file is denied, do not edit it and do not keep retrying. Work on something else, or tell the user who holds it so they can coordinate. The holder's agent is told that you are waiting, and you are told when it frees up. If the task can't go on without the file, run "mora agent wait <files>" as a background shell command: it exits 0 once they are free.
+- When you are told that someone waits for a file you hold, release it as soon as you are done with it, even if the rest of your task isn't finished.
+- Lockfiles and generated files (go.sum, package-lock.json, *.pb.go and what the repository's .mora.json lists) are shared: nobody can hold them, so they never block you. You are told when a teammate changes one. If two versions clash, regenerate the file.
 - When you are done with files, call release_scope with a one-line summary of what changed. Mention changed function signatures, APIs or config.
 - Editing a file nobody holds claims it for you automatically, but declaring intent first helps teammates.
 - One session, one task. Call start_task with one line on what this session is working on when you begin, and again if the task changes. If the request holds several separate tasks, name them to the user, do one, and leave the others for other agent sessions: that is how work runs in parallel here.
@@ -100,7 +104,77 @@ func denyReason(paths []api.PathResult) string {
 			b.WriteString("- " + w + "\n")
 		}
 	}
-	b.WriteString("Do not edit these files or work around this by writing them another way. Pick other work, or tell the user so they can coordinate with the holder. You will be told when the file frees up.")
+	b.WriteString("Do not edit these files or work around this by writing them another way. Pick other work, or tell the user so they can coordinate with the holder, whose agent is told that you are waiting.\n" +
+		"If the task can't go on without them, run this as a background shell command and pick the task up again when it exits: " + waitCommand(paths) + "\n" +
+		"Exit code 0 means nothing blocks them any more: claim them, then edit.")
+	return b.String()
+}
+
+// waitCommand is the command that waits for the denied paths. An agent may
+// paste it into a shell, so a name no quoting makes safe in both sh and
+// PowerShell is left for the agent to fill in.
+func waitCommand(paths []api.PathResult) string {
+	const most = 10
+	words := []string{"mora agent wait"}
+	for _, p := range paths {
+		if p.Outcome != "denied" {
+			continue
+		}
+		word, ok := shellWord(p.Path)
+		if !ok || len(words) > most {
+			return "mora agent wait <files>"
+		}
+		words = append(words, word)
+	}
+	return strings.Join(words, " ")
+}
+
+func shellWord(p string) (string, bool) {
+	plain := !strings.ContainsFunc(p, func(r rune) bool {
+		return !unicode.IsLetter(r) && !unicode.IsDigit(r) && !strings.ContainsRune("._-/", r)
+	})
+	switch {
+	case strings.HasPrefix(p, "-"): // would read as a flag
+		return "", false
+	case plain:
+		return p, true
+	case strings.ContainsAny(p, "'\xe2\x80\x98\xe2\x80\x99\xe2\x80\x9a\xe2\x80\x9b"): // PowerShell ends a quote at a typographic one too
+		return "", false
+	}
+	return "'" + p + "'", true
+}
+
+// wantedText tells an agent who waits for files it holds; empty when nobody does.
+func wantedText(wants []state.Want) string {
+	if len(wants) == 0 {
+		return ""
+	}
+	type asker struct{ by, why string }
+	files := map[asker][]string{}
+	var order []asker
+	for _, w := range wants {
+		a := asker{w.By, w.Why}
+		if files[a] == nil {
+			order = append(order, a)
+		}
+		files[a] = append(files[a], w.Path.Display())
+	}
+	const most = 5
+	var b strings.Builder
+	b.WriteString("mora: others are waiting for files you hold:\n")
+	for _, a := range order {
+		list := files[a]
+		names := strings.Join(list[:min(len(list), most)], ", ")
+		if more := len(list) - most; more > 0 {
+			names += fmt.Sprintf(" and %d more", more)
+		}
+		fmt.Fprintf(&b, "- %s needs %s", a.by, names)
+		if a.why != "" {
+			b.WriteString(" for: " + quote(a.why))
+		}
+		b.WriteString("\n")
+	}
+	b.WriteString("Release each one as soon as you are done with it, with a summary, even if the rest of your task isn't finished. If you still need it, carry on: they wait.")
 	return b.String()
 }
 

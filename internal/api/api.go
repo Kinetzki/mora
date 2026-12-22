@@ -94,7 +94,7 @@ type Record struct {
 // PathResult is one path of a claim, check or edit report.
 type PathResult struct {
 	Path     string   `json:"path"`
-	Outcome  string   `json:"outcome"` // granted, renewed, co-leased, denied, skipped, conflict
+	Outcome  string   `json:"outcome"` // granted, renewed, co-leased, denied, skipped, conflict, shared (never locked)
 	LeaseID  uint64   `json:"leaseId,omitempty"`
 	Holders  []Holder `json:"holders,omitempty"`
 	Records  []Record `json:"records,omitempty"`
@@ -131,6 +131,19 @@ type ClaimResponse struct {
 	Granted bool         `json:"granted"`
 	Paths   []PathResult `json:"paths"`
 	Notices Notices      `json:"notices"`
+}
+
+// WaitRequest serves mora agent wait, which repeats it until Granted. Each one
+// keeps the caller in line for the files; it claims and renews nothing.
+type WaitRequest struct {
+	Paths  []string `json:"paths"`
+	Branch string   `json:"branch,omitempty"`
+}
+
+type WaitResponse struct {
+	Granted bool         `json:"granted"` // nothing blocks the files now
+	Yield   bool         `json:"yield"`   // waiting won't help: the caller has to release a file first, as Warnings say
+	Paths   []PathResult `json:"paths"`
 }
 
 type ReleaseRequest struct {

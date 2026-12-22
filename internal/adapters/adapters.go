@@ -7,6 +7,7 @@
 package adapters
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"slices"
@@ -24,12 +25,15 @@ const (
 	PostEdit     Event = "post-edit"
 	PreShell     Event = "pre-shell"
 	PostShell    Event = "post-shell"
-	Stop         Event = "stop"
-	SessionEnd   Event = "session-end"
+	// PostShellFailed is PostShell for agents that report a command with a
+	// non-zero exit as an event of its own. It may have changed files too.
+	PostShellFailed Event = "post-shell-failed"
+	Stop            Event = "stop"
+	SessionEnd      Event = "session-end"
 )
 
 // Events lists every event in the order hook configs declare them.
-var Events = []Event{SessionStart, Prompt, PreEdit, PostEdit, PreShell, PostShell, Stop, SessionEnd}
+var Events = []Event{SessionStart, Prompt, PreEdit, PostEdit, PreShell, PostShell, PostShellFailed, Stop, SessionEnd}
 
 // ParseEvent validates an event name from the command line.
 func ParseEvent(s string) (Event, error) {
@@ -67,6 +71,36 @@ type Adapter interface {
 	Render(e Event, out Output) (stdout []byte, exitCode int)
 	Install(env Env) ([]Change, error)
 	Uninstall(env Env) ([]Change, error)
+	// hookConfig is the agent's hook file in the clone and the entries mora
+	// keeps in it, by the agent's own event names.
+	hookConfig(env Env) (path string, hooks map[string][]any)
+}
+
+// HookFile is where the agent's hooks are configured in the clone.
+func HookFile(a Adapter, env Env) string {
+	path, _ := a.hookConfig(env)
+	return path
+}
+
+// HooksCurrent reports whether that file holds every hook this version of
+// mora installs, as it installs them. A clone wired by an older version
+// doesn't: its hooks still run, but miss what later ones cover.
+func HooksCurrent(a Adapter, env Env) bool {
+	path, want := a.hookConfig(env)
+	root, _, err := readJSONObject(path)
+	if err != nil {
+		return false
+	}
+	have, _ := root["hooks"].(map[string]any)
+	for event, entries := range want {
+		list, _ := have[event].([]any)
+		for _, e := range entries {
+			if !slices.ContainsFunc(list, func(h any) bool { return bytes.Equal(mustJSON(h), mustJSON(e)) }) {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 // Env is where an install writes.

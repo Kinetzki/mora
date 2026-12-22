@@ -349,3 +349,67 @@ func TestShellDiffLeaseIsRenewedByItsSessionsAgent(t *testing.T) {
 		t.Fatalf("lease = %+v; a working agent lost the file its own shell command changed", l)
 	}
 }
+
+func (f *fixture) resume(session SessionID, inst InstanceID) {
+	f.t.Helper()
+	if err := f.s.ResumeSession(f.now, "alice", session, inst); err != nil {
+		f.t.Fatal(err)
+	}
+	if err := f.s.StartSession(f.now, "alice", session, inst, "claude", "main"); err != nil {
+		f.t.Fatal(err)
+	}
+}
+
+func TestAResumedConversationTakesItsWorkAlong(t *testing.T) {
+	f := newFixture(t)
+	f.take("bob", "main", "wanted.go")
+	f.resume("conv-1", window1)
+	f.agentClaim(window1, "backend", "server.ts")
+	f.agentClaim(window1, "backend", "wanted.go") // denied: waits
+	f.agentClaim(window2, "frontend", "server.ts")
+	if _, err := f.s.StartTask(f.now, "alice", window1, "bid validation"); err != nil {
+		t.Fatal(err)
+	}
+
+	f.resume("conv-1", window2) // window 1 was closed; its conversation goes on in window 2
+
+	if l := f.lease("alice", "server.ts"); l == nil || l.Instance != window2 {
+		t.Fatalf("server.ts = %+v, want it with the window the conversation moved to", l)
+	}
+	if got := f.s.TaskOf("alice", window2); got != "bid validation" || f.s.TaskOf("alice", window1) != "" {
+		t.Fatalf("task = %q, and the closed window's = %q", got, f.s.TaskOf("alice", window1))
+	}
+	if ws := f.s.waiters["wanted.go"]; len(ws) != 1 || ws[waiter{"alice", window2}].at.IsZero() {
+		t.Fatalf("waiters on wanted.go = %v, want only window 2", ws)
+	}
+	if ws := f.s.waiters["server.ts"]; len(ws) != 0 {
+		t.Fatalf("waiters on server.ts = %v; window 2 has it now", ws)
+	}
+}
+
+func TestResumingLeavesAWorkingAgentsFilesAlone(t *testing.T) {
+	f := newFixture(t)
+	f.resume("conv-1", window1)
+	f.resume("conv-2", window1) // /clear: the same window goes on with another conversation
+	f.agentClaim(window1, "backend", "server.ts")
+
+	f.resume("conv-1", window2)
+
+	if l := f.lease("alice", "server.ts"); l == nil || l.Instance != window1 {
+		t.Fatalf("server.ts = %+v; window 1 is still working on it", l)
+	}
+}
+
+func TestAShellDiffDoesNotKeepAnotherAgentsFileHeld(t *testing.T) {
+	f := newFixture(t)
+	f.resume("conv-1", window1)
+	f.resume("conv-2", window2)
+	f.claim(ClaimRequest{Guest: "alice", Session: "conv-1", Instance: window1, Agent: "claude", Branch: "main", Paths: refs("server.ts"), Edit: true})
+	f.edit("alice", "conv-2", "main", "server.ts") // changed while window 2 ran a command
+
+	f.s.EndSession(f.now, "alice", "conv-1")
+	f.tick(f.s.Config().Grace + time.Second)
+	if l := f.lease("alice", "server.ts"); l == nil || !l.Parked {
+		t.Fatalf("server.ts = %+v, want it parked: the agent that held it is gone", l)
+	}
+}

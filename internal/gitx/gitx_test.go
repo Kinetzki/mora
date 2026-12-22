@@ -1,6 +1,7 @@
 package gitx
 
 import (
+	"bytes"
 	"errors"
 	"os"
 	"path/filepath"
@@ -474,5 +475,44 @@ func TestParseStatus(t *testing.T) {
 	out := " M a.go\x00R  new.go\x00old.go\x00?? dir/x.go\x00"
 	if got := parseStatus(out); !slices.Equal(got, []string{"a.go", "new.go", "old.go", "dir/x.go"}) {
 		t.Fatalf("parseStatus = %v", got)
+	}
+}
+
+func TestDirtyLeavesOutARepositoryInsideTheClone(t *testing.T) {
+	r := newRepo(t)
+	write(t, r.Root, "mine.txt", "x\n")
+	write(t, r.Root, "nested/x.txt", "x\n")
+	nested := filepath.Join(r.Root, "nested")
+	git(t, nested, "init", "-q")
+	git(t, nested, "-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-q", "--allow-empty", "-m", "x")
+
+	dirty, err := r.Dirty()
+	if err != nil || !slices.Equal(dirty, []string{"mine.txt"}) {
+		t.Fatalf("Dirty = %q, %v; want only the file", dirty, err)
+	}
+}
+
+// Hooks list files while the agent or the user runs git. Refreshing the index
+// takes its lock, and a commit at that moment would fail.
+func TestDirtyDoesNotTouchTheIndex(t *testing.T) {
+	r := newRepo(t)
+	write(t, r.Root, "a.txt", "x\n")
+	git(t, r.Root, "add", "a.txt")
+	git(t, r.Root, "commit", "-q", "-m", "a")
+	later := time.Now().Add(-time.Hour)
+	if err := os.Chtimes(filepath.Join(r.Root, "a.txt"), later, later); err != nil { // stale stat data is what makes git refresh
+		t.Fatal(err)
+	}
+	index := filepath.Join(r.Root, ".git", "index")
+	before, err := os.ReadFile(index)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := r.Dirty(); err != nil {
+		t.Fatal(err)
+	}
+	if after, _ := os.ReadFile(index); !bytes.Equal(before, after) {
+		t.Fatal("listing modified files rewrote the index")
 	}
 }

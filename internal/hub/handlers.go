@@ -104,6 +104,33 @@ func (h *Hub) handleClaim(_ http.ResponseWriter, r *http.Request, m *member) (an
 	return api.ClaimResponse{Granted: res.Granted, Paths: toPathResults(res.Paths), Notices: h.notices(m, channelCLI, "", nil, false, 0)}, nil
 }
 
+func (h *Hub) handleWait(_ http.ResponseWriter, r *http.Request, m *member) (any, error) {
+	var req api.WaitRequest
+	if err := decode(r, &req); err != nil {
+		return nil, err
+	}
+	paths, err := m.parsePaths(req.Paths)
+	if err != nil {
+		return nil, err
+	}
+	res, err := h.st.Claim(h.cfg.Now(), state.ClaimRequest{
+		Guest:    m.id,
+		Instance: h.callingAgent(m, r), // so the guest's other agents count as holders too
+		Branch:   req.Branch,
+		Paths:    paths,
+		DryRun:   true,
+		Wait:     true,
+	})
+	if err != nil {
+		return nil, err
+	}
+	return api.WaitResponse{
+		Granted: res.Granted,
+		Yield:   slices.ContainsFunc(res.Paths, func(pr state.PathResult) bool { return pr.Yield }),
+		Paths:   toPathResults(res.Paths),
+	}, nil
+}
+
 func (h *Hub) handleRelease(_ http.ResponseWriter, r *http.Request, m *member) (any, error) {
 	var req api.ReleaseRequest
 	if err := decode(r, &req); err != nil {
@@ -189,7 +216,7 @@ func (h *Hub) handleTask(_ http.ResponseWriter, r *http.Request, m *member) (any
 	if err := decode(r, &req); err != nil {
 		return nil, err
 	}
-	resp, err := h.task(m, h.gitAgent(m, r), req.Description)
+	resp, err := h.task(m, h.callingAgent(m, r), req.Description)
 	if err != nil {
 		return nil, err
 	}
@@ -280,12 +307,12 @@ func (h *Hub) handlePreCommit(_ http.ResponseWriter, r *http.Request, m *member)
 	if err := decode(r, &req); err != nil {
 		return nil, err
 	}
-	return h.checkFiles(m, req.Paths, h.gitAgent(m, r))
+	return h.checkFiles(m, req.Paths, h.callingAgent(m, r))
 }
 
-// gitAgent is the agent a git hook or mora agent command ran for, when that
+// callingAgent is the agent a git hook or mora agent command ran for, when that
 // agent has called in before; otherwise the call is the developer's own.
-func (h *Hub) gitAgent(m *member, r *http.Request) state.InstanceID {
+func (h *Hub) callingAgent(m *member, r *http.Request) state.InstanceID {
 	if inst := instanceOf(r.Header); h.st.KnownInstance(m.id, inst) {
 		return inst
 	}
@@ -302,7 +329,7 @@ func (h *Hub) handlePrePush(_ http.ResponseWriter, r *http.Request, m *member) (
 			return nil, err
 		}
 	}
-	return h.checkFiles(m, req.Paths, h.gitAgent(m, r))
+	return h.checkFiles(m, req.Paths, h.callingAgent(m, r))
 }
 
 // checkFiles warns about files in a commit or push that someone else holds:

@@ -1,6 +1,7 @@
 package client
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -8,7 +9,6 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"slices"
 	"strings"
 	"time"
 )
@@ -49,7 +49,6 @@ type Session struct {
 
 	Ended     bool                 `json:"ended,omitempty"`     // the hub said the session is over
 	HubDownAt time.Time            `json:"hubDownAt,omitempty"` // last failed call, for the circuit breaker
-	Offline   []string             `json:"offline,omitempty"`   // files edited while the hub was unreachable
 	Fetched   map[string]time.Time `json:"fetched,omitempty"`   // teammates' commits last fetched for, by sha
 
 	path string
@@ -60,7 +59,7 @@ type Session struct {
 const BreakerWindow = 30 * time.Second
 
 // MaxOffline caps the paths remembered while the hub is down.
-const MaxOffline = 500
+const MaxOffline = 5000
 
 // Path is where the session is stored.
 func (s *Session) Path() string { return s.path }
@@ -111,14 +110,18 @@ func loadFile(path string) (*Session, error) {
 
 // Save writes the session atomically with owner-only permissions.
 func (s *Session) Save() error {
-	if err := os.MkdirAll(filepath.Dir(s.path), 0o700); err != nil {
-		return err
-	}
 	data, err := json.MarshalIndent(s, "", "  ")
 	if err != nil {
 		return err
 	}
-	tmp, err := os.CreateTemp(filepath.Dir(s.path), ".session-*")
+	return replaceFile(s.path, data)
+}
+
+func replaceFile(path string, data []byte) error {
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		return err
+	}
+	tmp, err := os.CreateTemp(filepath.Dir(path), ".session-*")
 	if err != nil {
 		return err
 	}
@@ -134,7 +137,7 @@ func (s *Session) Save() error {
 	if err := tmp.Close(); err != nil {
 		return err
 	}
-	return os.Rename(tmp.Name(), s.path)
+	return os.Rename(tmp.Name(), path)
 }
 
 // Update saves s unless its file was removed or belongs to another membership
@@ -155,10 +158,12 @@ func (s *Session) Update() error {
 	return s.Save()
 }
 
-// Remove deletes the session file.
+// Remove deletes the session file and the offline edits noted beside it.
 func (s *Session) Remove() error {
-	if err := os.Remove(s.path); err != nil && !errors.Is(err, os.ErrNotExist) {
-		return err
+	for _, path := range []string{s.path, s.offlineFile()} {
+		if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
 	}
 	return nil
 }
@@ -193,13 +198,107 @@ func (s *Session) ShouldFetch(commit string, now time.Time) bool {
 	return true
 }
 
-// AddOffline remembers paths edited while the hub was unreachable.
-func (s *Session) AddOffline(paths ...string) {
-	for _, p := range paths {
-		if !slices.Contains(s.Offline, p) && len(s.Offline) < MaxOffline {
-			s.Offline = append(s.Offline, p)
-		}
+// offlineFile notes the files edited while the hub was unreachable, one JSON
+// string per line. It is only ever appended to, and separate from the session
+// file, because an agent's parallel tool calls run their hooks at the same
+// moment: saving a whole list, each would drop what the others had noted.
+func (s *Session) offlineFile() string { return strings.TrimSuffix(s.path, ".json") + ".offline" }
+
+// OfflineEdits are files edited while the hub was unreachable.
+type OfflineEdits struct {
+	Paths []string
+	read  []byte // the part of the file they came from
+}
+
+// AddOffline notes paths edited while the hub was unreachable. Like Update it
+// leaves nothing behind for a session that was removed meanwhile.
+func (s *Session) AddOffline(paths ...string) error {
+	if _, err := os.Stat(s.path); errors.Is(err, os.ErrNotExist) {
+		return nil
 	}
+	noted, err := s.Offline(MaxOffline)
+	if err != nil {
+		return err
+	}
+	seen := make(map[string]bool, len(noted.Paths))
+	for _, p := range noted.Paths {
+		seen[p] = true
+	}
+	var add []byte
+	for _, p := range paths {
+		if seen[p] {
+			continue
+		}
+		if len(seen) >= MaxOffline {
+			return fmt.Errorf("more than %d files were edited while the hub was unreachable; %s won't be claimed when it is back", MaxOffline, p)
+		}
+		seen[p] = true
+		line, err := json.Marshal(p)
+		if err != nil {
+			return err
+		}
+		add = append(append(add, line...), '\n')
+	}
+	if len(add) == 0 {
+		return nil
+	}
+	f, err := os.OpenFile(s.offlineFile(), os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
+	if err != nil {
+		return err
+	}
+	if _, err := f.Write(add); err != nil { // one write, so parallel hooks don't mix lines
+		f.Close()
+		return err
+	}
+	return f.Close()
+}
+
+// Offline returns the first limit files noted with AddOffline. They stay noted
+// until DropOffline.
+func (s *Session) Offline(limit int) (OfflineEdits, error) {
+	data, err := os.ReadFile(s.offlineFile())
+	if errors.Is(err, os.ErrNotExist) {
+		return OfflineEdits{}, nil
+	}
+	if err != nil {
+		return OfflineEdits{}, err
+	}
+	var out OfflineEdits
+	seen := map[string]bool{}
+	n := 0
+	for line := range bytes.Lines(data) {
+		var p string
+		if json.Unmarshal(line, &p) == nil && p != "" && !seen[p] { // a line cut short by a crash is skipped
+			if len(out.Paths) == limit {
+				break
+			}
+			seen[p] = true
+			out.Paths = append(out.Paths, p)
+		}
+		n += len(line)
+	}
+	out.read = data[:n]
+	return out, nil
+}
+
+// DropOffline forgets edits that have been reported, and keeps any noted since
+// they were read.
+func (s *Session) DropOffline(e OfflineEdits) error {
+	data, err := os.ReadFile(s.offlineFile())
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	rest, ok := bytes.CutPrefix(data, e.read)
+	switch {
+	case !ok:
+		return nil // another hook reported them at the same time and dropped them first
+	case len(rest) == 0:
+		return os.Remove(s.offlineFile())
+	}
+	return replaceFile(s.offlineFile(), rest)
 }
 
 func isWindows() bool { return filepath.Separator == '\\' }

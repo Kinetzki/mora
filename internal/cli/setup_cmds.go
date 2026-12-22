@@ -109,6 +109,9 @@ Use the mora command through your shell tool:
      mora agent claim <files...> --intent "one line: what and why" --json
    Exit code 0 means claimed. Exit code 3 means a teammate holds a file: nothing was claimed,
    so don't edit those files; pick other work or tell the user who holds them.
+   If the task can't go on without them, wait in the background and claim them when it exits 0:
+     mora agent wait <files...>
+   Files reported as "shared" (lockfiles, generated files) are never locked: edit them freely.
 3. Read any "staleWarnings" in the output: a teammate changed the file recently, and you may
    need to pull or merge first.
 4. When done, release with a summary of what changed (mention changed signatures or APIs):
@@ -185,7 +188,7 @@ func runDoctor(ctx context.Context, env *Env, args []string) error {
 	}
 
 	for _, a := range adapters.All() {
-		doctorAgent(env, repo, a.Name(), check, note)
+		doctorAgent(env, repo, a, check, note)
 	}
 	if hp := repo.HooksPath(); hp != "" {
 		note("core.hooksPath is " + hp + "; make sure it runs mora git pre-commit, post-commit and pre-push")
@@ -199,16 +202,9 @@ func runDoctor(ctx context.Context, env *Env, args []string) error {
 	return nil
 }
 
-func doctorAgent(env *Env, repo *gitx.Repo, name string, check func(bool, string, string), note func(string)) {
-	var hookFile string
-	switch name {
-	case "claude":
-		hookFile = filepath.Join(repo.Root, ".claude", "settings.local.json")
-	case "codex":
-		hookFile = filepath.Join(repo.Root, ".codex", "hooks.json")
-	case "cursor":
-		hookFile = filepath.Join(repo.Root, ".cursor", "hooks.json")
-	}
+func doctorAgent(env *Env, repo *gitx.Repo, a adapters.Adapter, check func(bool, string, string), note func(string)) {
+	name, wiring := a.Name(), adapters.Env{RepoRoot: repo.Root}
+	hookFile := adapters.HookFile(a, wiring)
 	data, err := os.ReadFile(hookFile)
 	wired := err == nil && strings.Contains(string(data), "mora hook "+name+" ")
 	if !wired {
@@ -218,12 +214,15 @@ func doctorAgent(env *Env, repo *gitx.Repo, name string, check func(bool, string
 		return
 	}
 	check(true, name+" hooks are configured in "+hookFile, "")
+	if !adapters.HooksCurrent(a, wiring) {
+		note(name + ": those hooks differ from the ones this version of mora installs, so it may miss some edits or warnings: run mora install " + name)
+	}
 	switch name {
 	case "codex":
 		note("codex: run /hooks inside Codex and trust the mora hooks, or they won't run")
 	case "claude":
 		switch {
-		case adapters.ClaudeMCPMode(adapters.Env{RepoRoot: repo.Root}) == adapters.MCPProject:
+		case adapters.ClaudeMCPMode(wiring) == adapters.MCPProject:
 			check(true, "claude reaches the hub through the mora server in .mcp.json (mora mcp)", "")
 		case claudeCLI(env) == "":
 			note("claude: no claude CLI found (on PATH or bundled with the editor extension), so the MCP server may not be registered; see mora install claude")

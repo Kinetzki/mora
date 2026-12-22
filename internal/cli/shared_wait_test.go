@@ -1,0 +1,291 @@
+package cli
+
+import (
+	"context"
+	"net/http"
+	"net/http/httptest"
+	"os/exec"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"mora/internal/pathkey"
+)
+
+func TestSharedFilesFromTheRepository(t *testing.T) {
+	tests := map[string]struct {
+		file    string // "" means there is none
+		shared  string
+		locked  string
+		wantErr string
+	}{
+		"no file":              {"", "go.sum", "docs/CHANGELOG.md", ""},
+		"adds":                 {`{"shared": ["docs/CHANGELOG.md", "gen/"]}`, "gen/a/b.ts", "src/a.go", ""},
+		"keeps the defaults":   {`{"shared": ["gen/"]}`, "web/package-lock.json", "src/a.go", ""},
+		"takes a default out":  {`{"shared": ["!go.sum"]}`, "yarn.lock", "go.sum", ""},
+		"byte order mark":      {"\xef\xbb\xbf{\"shared\": [\"gen/\"]}\r\n", "gen/a.ts", "src/a.go", ""},
+		"empty object":         {`{}`, "go.sum", "src/a.go", ""},
+		"misspelt field":       {`{"shraed": ["gen/"]}`, "", "", `unknown field "shraed"`},
+		"wrong type":           {`{"shared": "gen/"}`, "", "", "it should look like"},
+		"not JSON":             {`shared: gen/`, "", "", "it should look like"},
+		"more after the end":   {`{"shared": []} {"shared": ["gen/"]}`, "", "", "more text after"},
+		"pattern that escapes": {`{"shared": ["../secrets"]}`, "", "", `"../secrets"`},
+		"too many":             {`{"shared": [` + strings.Repeat(`"a",`, 200) + `"a"]}`, "", "", "201 shared patterns"},
+		"too large":            {`{"shared": ["` + strings.Repeat("a", 70<<10) + `"]}`, "", "", "larger than 64 KB"},
+	}
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			if tt.file != "" {
+				writeFile(t, dir, repoConfigName, tt.file)
+			}
+			ps, _, err := sharedFiles(dir)
+			if tt.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), tt.wantErr) || !strings.Contains(err.Error(), repoConfigName) {
+					t.Fatalf("err = %v, want one naming %s and saying %q", err, repoConfigName, tt.wantErr)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !ps.Match(pathkey.MustParse(tt.shared)) || ps.Match(pathkey.MustParse(tt.locked)) {
+				t.Fatalf("%s should be shared and %s shouldn't", tt.shared, tt.locked)
+			}
+		})
+	}
+}
+
+func TestHostRefusesABrokenRepoConfigBeforeStartingAHub(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git not installed")
+	}
+	alice := newPerson(t, newOrigin(t), "alice")
+	writeFile(t, alice.root, repoConfigName, `{"sharde": []}`)
+	var out, errOut syncBuffer
+	env := alice.env("", &out, &errOut)
+	env.StartHub = func(string, []string, string) (*hubProcess, error) {
+		t.Fatal("a hub was started")
+		return nil, nil
+	}
+	if code := Main(context.Background(), env, []string{"host", "--listen", "127.0.0.1", "--agents", "none"}); code != ExitError || !strings.Contains(errOut.String(), `.mora.json: json: unknown field "sharde"`) {
+		t.Fatalf("exit %d, stderr %q", code, errOut.String())
+	}
+}
+
+func TestADependencyAddedOnBothSidesBlocksNobody(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git not installed")
+	}
+	origin := newOrigin(t)
+	alice, bob := newPerson(t, origin, "alice"), newPerson(t, origin, "bob")
+	writeFile(t, alice.root, repoConfigName, `{"shared": ["docs/CHANGELOG.md"]}`)
+	link, _ := startHost(t, alice)
+	writeFile(t, bob.root, "go.sum", "bob's dependency\n") // modified before joining
+	if out := bob.mustRun("join", link, "--agents", "none", "--name", "bob"); strings.Contains(out, "Claimed") {
+		t.Fatalf("join says it claimed a file nobody can hold:\n%s", out)
+	}
+
+	edit := func(file string) string {
+		code, out, errOut := alice.run(hookPayload(t, alice.root, file), "hook", "claude", "pre-edit")
+		if code != ExitOK || strings.Contains(out, "deny") {
+			t.Fatalf("alice editing %s: exit %d, %s, %s", file, code, out, errOut)
+		}
+		return out
+	}
+	if out := edit("go.sum"); !strings.Contains(out, "bob changed go.sum, but it isn't committed yet. It is a shared file") {
+		t.Fatalf("alice isn't told about bob's go.sum: %q", out)
+	}
+	bob.mustRun("agent", "claim", "docs/CHANGELOG.md", "--intent", "release notes")
+	edit("docs/CHANGELOG.md")
+	for _, f := range []string{"go.sum", "docs/CHANGELOG.md"} {
+		if l := leaseOf(t, bob, f); l != nil {
+			t.Fatalf("%s is shared, but %s holds it", f, l.Name)
+		}
+	}
+	if out := alice.mustRun("agent", "check", "go.sum"); !strings.Contains(out, "shared:  go.sum") {
+		t.Fatalf("check = %q", out)
+	}
+	if out := bob.mustRun("agent", "release", "go.sum", "--summary", "added a driver"); !strings.Contains(out, "the summary was recorded") {
+		t.Fatalf("release = %q", out)
+	}
+	if out := alice.mustRun("log", "go.sum"); !strings.Contains(out, "added a driver") {
+		t.Fatalf("log = %q", out)
+	}
+}
+
+type waitResult struct {
+	code     int
+	out, err string
+}
+
+func startWait(p *person, args ...string) <-chan waitResult {
+	done := make(chan waitResult, 1)
+	go func() {
+		code, out, errOut := p.run("", append([]string{"agent", "wait"}, args...)...)
+		done <- waitResult{code, out, errOut}
+	}()
+	return done
+}
+
+func waitFor(t *testing.T, done <-chan waitResult) waitResult {
+	t.Helper()
+	select {
+	case r := <-done:
+		return r
+	case <-time.After(20 * time.Second):
+		t.Fatal("mora agent wait didn't return")
+		return waitResult{}
+	}
+}
+
+// inLine blocks until someone waits for file.
+func inLine(t *testing.T, p *person, file string) {
+	t.Helper()
+	for deadline := time.Now().Add(10 * time.Second); time.Now().Before(deadline); time.Sleep(50 * time.Millisecond) {
+		if l := leaseOf(t, p, file); l != nil && l.Waiting > 0 {
+			return
+		}
+	}
+	t.Fatalf("nobody waits for %s", file)
+}
+
+func TestWaitReturnsWhenTheFileIsFree(t *testing.T) {
+	alice, bob := pair(t)
+	alice.mustRun("agent", "claim", "src/a.go", "--intent", "rename Foo")
+
+	done := startWait(bob, "src/a.go", "src/b.go")
+	inLine(t, alice, "src/a.go")
+	select {
+	case r := <-done:
+		t.Fatalf("returned while alice holds the file: %+v", r)
+	default:
+	}
+	alice.mustRun("agent", "release", "src/a.go", "--summary", "Foo is now Bar")
+	r := waitFor(t, done)
+	if r.code != ExitOK || !strings.Contains(r.out, "free:    src/a.go") || !strings.Contains(r.out, "Claim them before you edit") {
+		t.Fatalf("exit %d\n%s\n%s", r.code, r.out, r.err)
+	}
+	if out := alice.mustRun("status"); strings.Contains(out, "HOLDER") {
+		t.Fatalf("waiting claimed something:\n%s", out)
+	}
+}
+
+func TestWaitGivesUp(t *testing.T) {
+	alice, bob := pair(t)
+	alice.mustRun("agent", "claim", "src/a.go", "--intent", "rename Foo")
+	if code, out, _ := bob.run("", "agent", "wait", "src/a.go", "--timeout", "0s"); code != ExitDenied || !strings.Contains(out, "held by alice") || !strings.Contains(out, "Still blocked after") {
+		t.Fatalf("out of time: exit %d, %s", code, out)
+	}
+	if code, _, _ := bob.run("", "agent", "wait"); code != ExitUsage {
+		t.Fatalf("no file named: exit %d", code)
+	}
+	if code, _, _ := bob.run("", "agent", "wait", "src/a.go", "--timeout", "-1s"); code != ExitUsage {
+		t.Fatalf("negative timeout: exit %d", code)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	var out, errOut syncBuffer
+	stopped := make(chan int, 1)
+	go func() { stopped <- Main(ctx, bob.env("", &out, &errOut), []string{"agent", "wait", "src/a.go"}) }()
+	inLine(t, alice, "src/a.go")
+	cancel()
+	if code := <-stopped; code == ExitOK {
+		t.Fatal("an interrupted wait exited 0, which means the file is free")
+	}
+
+	done := startWait(bob, "src/a.go")
+	time.Sleep(200 * time.Millisecond)
+	alice.mustRun("kick", "bob")
+	if r := waitFor(t, done); r.code != ExitNotJoined {
+		t.Fatalf("after leaving the session: exit %d, %s", r.code, r.err)
+	}
+
+	pointSessionAt(t, alice, "http://127.0.0.1:1")
+	if code, _, _ := alice.run("", "agent", "wait", "src/a.go"); code != ExitUnreachable {
+		t.Fatalf("no hub: exit %d", code)
+	}
+}
+
+func TestWaitEndsForTheAgentThatHasToYield(t *testing.T) {
+	alice, bob := pair(t)
+	alice.mustRun("agent", "claim", "src/a.go", "--intent", "backend")
+	bob.mustRun("agent", "claim", "src/b.go", "--intent", "frontend")
+	bobs := startWait(bob, "src/a.go")
+	inLine(t, alice, "src/a.go")
+	alices := startWait(alice, "src/b.go")
+
+	r := waitFor(t, bobs)
+	if r.code != ExitDenied || !strings.Contains(r.err, "should release src/b.go") || !strings.Contains(r.out, "release your file first") {
+		t.Fatalf("bob: exit %d\n%s\n%s", r.code, r.out, r.err)
+	}
+	bob.mustRun("agent", "release", "src/b.go", "--summary", "gave way")
+	if r := waitFor(t, alices); r.code != ExitOK {
+		t.Fatalf("alice: exit %d\n%s\n%s", r.code, r.out, r.err)
+	}
+}
+
+// Two windows of one developer: the wait has to see the other one's lease,
+// which never blocks the developer themselves.
+func TestAWindowCanWaitForTheOtherWindow(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git not installed")
+	}
+	alice := newPerson(t, newOrigin(t), "alice")
+	startHost(t, alice)
+	window1, window2 := *alice, *alice
+	window1.agent, window2.agent = "claude:4100:1", "claude:4200:2"
+	cs1, cs2 := connectMCPProxy(t, &window1), connectMCPProxy(t, &window2)
+	claim := map[string]any{"paths": []string{"src/a.go"}, "intent": "backend"}
+	callText(t, cs1, "claim_scope", claim)
+	if got := callText(t, cs2, "claim_scope", claim); !strings.Contains(got, "as a background shell command and pick the task up again when it exits: mora agent wait src/a.go\n") {
+		t.Fatalf("the denial doesn't say how to wait:\n%s", got)
+	}
+	done := startWait(&window2, "src/a.go")
+	time.Sleep(300 * time.Millisecond)
+	select {
+	case r := <-done:
+		t.Fatalf("window 2 didn't wait for window 1: %+v", r)
+	default:
+	}
+	if got := callText(t, cs1, "check_workspace_intents", nil); !strings.Contains(got, `alice (claude 2) needs src/a.go for: "backend"`) {
+		t.Fatalf("window 1 isn't told that window 2 waits:\n%s", got)
+	}
+	if got := callText(t, cs1, "release_scope", map[string]any{"paths": []string{"src/a.go"}, "summary": "done"}); strings.Contains(got, "needs src/a.go") {
+		t.Fatalf("asked for a file it just released:\n%s", got)
+	}
+	if r := waitFor(t, done); r.code != ExitOK {
+		t.Fatalf("window 2: exit %d, %s, %s", r.code, r.out, r.err)
+	}
+}
+
+func TestWaitRidesOutAShortOutage(t *testing.T) {
+	_, bob := pair(t)
+	var calls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		switch calls.Add(1) {
+		case 1:
+			w.Write([]byte(`{"granted": false, "paths": [{"path": "src/a.go", "outcome": "denied"}]}`))
+		case 2:
+			panic(http.ErrAbortHandler) // the connection drops
+		default:
+			w.Write([]byte(`{"granted": true, "paths": [{"path": "src/a.go", "outcome": "granted"}]}`))
+		}
+	}))
+	t.Cleanup(srv.Close)
+	pointSessionAt(t, bob, srv.URL)
+	if r := waitFor(t, startWait(bob, "src/a.go")); r.code != ExitOK || calls.Load() != 3 {
+		t.Fatalf("exit %d after %d calls, %s", r.code, calls.Load(), r.err)
+	}
+}
+
+func TestWaitExplainsAnOlderHost(t *testing.T) {
+	_, bob := pair(t)
+	srv := httptest.NewServer(http.NotFoundHandler())
+	t.Cleanup(srv.Close)
+	pointSessionAt(t, bob, srv.URL)
+	if code, _, errOut := bob.run("", "agent", "wait", "src/a.go"); code != ExitError || !strings.Contains(errOut, "the host's mora is older") {
+		t.Fatalf("exit %d, %s", code, errOut)
+	}
+}

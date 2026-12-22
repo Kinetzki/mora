@@ -25,8 +25,10 @@ import (
 const (
 	hookTimeout       = 2 * time.Second // below the 5 s timeout mora writes into agent hook configs
 	hookFetchTimeout  = 2 * time.Second // after the hub call, still inside those 5 s
+	replayTimeout     = time.Second     // the hub has just answered, so it won't take long
 	sessionEndTimeout = time.Second     // Codex gives SessionEnd hooks 1-3 s
 	maxHookPaths      = 200
+	maxHashedBytes    = 32 << 20 // of modified files read before each shell command
 )
 
 // runHook serves `mora hook <agent> <event>`, called by coding agents. It
@@ -75,6 +77,11 @@ func runHook(ctx context.Context, env *Env, args []string) (code int) {
 	}
 	run := &hookRun{ctx: ctx, env: env, agent: adapter.Name(), instance: env.agentID(), sess: sess, repo: &gitx.Repo{Root: sess.RepoRoot}, in: in, session: safeSessionID(in.Session)}
 	out := run.handle(event)
+	if out.Deny {
+		out.Reason = joinLines(out.Reason, run.replayed)
+	} else {
+		out.Context = joinLines(run.replayed, out.Context)
+	}
 	stdout, code := adapter.Render(event, out)
 	if len(stdout) > 0 {
 		env.Stdout.Write(stdout)
@@ -91,6 +98,7 @@ type hookRun struct {
 	repo     *gitx.Repo
 	in       adapters.Input
 	session  string
+	replayed string // what the hub said about files edited while it was unreachable
 }
 
 func (r *hookRun) client(timeout time.Duration) *client.Client {
@@ -123,7 +131,7 @@ func (r *hookRun) handle(event adapters.Event) adapters.Output {
 	case adapters.PreShell:
 		r.saveShellSnapshot()
 		return adapters.Output{}
-	case adapters.PostShell:
+	case adapters.PostShell, adapters.PostShellFailed:
 		return r.postShell()
 	case adapters.Stop:
 		dirty, err := r.repo.Dirty()
@@ -206,7 +214,7 @@ func (r *hookRun) paths() []string {
 
 // call posts one hook event to the hub. A recent failure skips the network
 // for a while (circuit breaker) so an offline hub costs one timeout, not one
-// per edit. Recovering from a failure re-claims files edited meanwhile.
+// per edit. Once the hub answers again, files edited meanwhile are claimed.
 func (r *hookRun) call(event string, req api.HookRequest, timeout time.Duration) (api.HookResponse, error) {
 	var resp api.HookResponse
 	now := r.env.Now()
@@ -214,6 +222,7 @@ func (r *hookRun) call(event string, req api.HookRequest, timeout time.Duration)
 		return resp, fmt.Errorf("%w (skipped for %s after a recent failure)", client.ErrUnreachable, client.BreakerWindow)
 	}
 	req.Session, req.Agent = r.session, r.agent
+	heard := event != "stop" && event != "session-end" // agents ignore what these two hooks print
 	err := r.client(timeout).Do(r.ctx, http.MethodPost, "/v1/hook/"+event, req, &resp)
 	switch {
 	case client.IsUnreachable(err):
@@ -221,28 +230,55 @@ func (r *hookRun) call(event string, req api.HookRequest, timeout time.Duration)
 		r.save()
 		return resp, err
 	case client.IsSessionGone(err):
-		r.sess.Ended = true
-		r.save()
+		// Every later hook skips an ended session silently, so only one whose
+		// output reaches the agent may record it.
+		if heard {
+			r.sess.Ended = true
+			r.save()
+		}
 		return resp, err
 	case err != nil:
 		return resp, err
 	}
 	if !r.sess.HubDownAt.IsZero() {
 		r.sess.HubDownAt = time.Time{}
-		if offline := r.sess.Offline; len(offline) > 0 {
-			r.sess.Offline = nil
-			var back api.HookResponse
-			_ = r.client(timeout).Do(r.ctx, http.MethodPost, "/v1/hook/post-edit",
-				api.HookRequest{Session: r.session, Agent: r.agent, Paths: capPaths(offline)}, &back) // best effort; conflicts surface in notices
-		}
 		r.save()
+	}
+	if heard {
+		r.replayOffline()
 	}
 	return resp, nil
 }
 
 func (r *hookRun) rememberOffline(paths []string) {
-	r.sess.AddOffline(paths...)
-	r.save()
+	if err := r.sess.AddOffline(paths...); err != nil {
+		warnf(r.env, "mora: couldn't note the edited files for later: %v\n", err)
+	}
+}
+
+// replayOffline claims files edited while the hub was unreachable, one batch
+// per hook. It reports them for the developer, as joining does: any of their
+// agents may have made the edits, and the first one to work on such a file
+// takes the lease over. A batch that fails stays noted for the next hook.
+func (r *hookRun) replayOffline() {
+	batch, err := r.sess.Offline(maxHookPaths)
+	if err == nil && len(batch.Paths) == 0 {
+		return
+	}
+	var back api.HookResponse
+	if err == nil {
+		err = r.sess.Client(replayTimeout).Do(r.ctx, http.MethodPost, "/v1/hook/post-edit",
+			api.HookRequest{Agent: r.agent, Branch: r.repo.Branch(), Paths: batch.Paths}, &back)
+	}
+	if err == nil {
+		err = r.sess.DropOffline(batch)
+	}
+	if err != nil {
+		warnf(r.env, "mora: couldn't report the files edited while the hub was unreachable: %v\n", err)
+	}
+	if back.Context != "" {
+		r.replayed = "mora: the hub is reachable again. About the files edited in this clone while it wasn't:\n\n" + back.Context
+	}
 }
 
 func (r *hookRun) save() {
@@ -278,6 +314,45 @@ const (
 // tool. A snapshot of modified files before the command, diffed after it,
 // shows what the command touched.
 
+// fileState is what a snapshot keeps of a modified file, to tell whether the
+// command changed it again. Content decides where it was read: git stash and
+// formatters rewrite files without changing them, which moves only the time.
+type fileState struct {
+	Size  int64  `json:"size"` // -1 for a deleted file
+	MTime int64  `json:"mtime"`
+	Sum   string `json:"sum,omitempty"` // "" when the file wasn't read
+}
+
+// stateOf reads the file's state, with its content when it is at most
+// maxRead bytes.
+func (r *hookRun) stateOf(path string, maxRead int64) fileState {
+	full := filepath.Join(r.repo.Root, filepath.FromSlash(path))
+	info, err := os.Lstat(full)
+	if err != nil {
+		return fileState{Size: -1}
+	}
+	st := fileState{Size: info.Size(), MTime: info.ModTime().UnixNano()}
+	if info.Mode().IsRegular() && st.Size <= maxRead {
+		if data, err := os.ReadFile(full); err == nil {
+			sum := sha256.Sum256(data)
+			st.Sum = hex.EncodeToString(sum[:])
+		}
+	}
+	return st
+}
+
+func (r *hookRun) changedSince(before fileState, path string) bool {
+	switch now := r.stateOf(path, -1); {
+	case now.Size != before.Size:
+		return true
+	case now.MTime == before.MTime:
+		return false
+	case before.Sum == "":
+		return true
+	}
+	return r.stateOf(path, before.Size).Sum != before.Sum
+}
+
 func (r *hookRun) snapshotPath() string {
 	sum := sha256.Sum256([]byte(r.sess.RepoRoot + "|" + r.session + "|" + r.in.ToolUseID))
 	return filepath.Join(r.env.Home, "shell", hex.EncodeToString(sum[:10])+".json")
@@ -293,7 +368,16 @@ func (r *hookRun) saveShellSnapshot() {
 		return
 	}
 	cleanOldSnapshots(dir)
-	data, _ := json.Marshal(dirty)
+	snapshot := make(map[string]fileState, len(dirty))
+	budget := int64(maxHashedBytes)
+	for _, p := range dirty {
+		st := r.stateOf(p, budget)
+		if st.Sum != "" {
+			budget -= st.Size
+		}
+		snapshot[p] = st
+	}
+	data, _ := json.Marshal(snapshot)
 	_ = os.WriteFile(r.snapshotPath(), data, 0o600) // without a snapshot, the after-hook just skips
 }
 
@@ -304,7 +388,7 @@ func (r *hookRun) postShell() adapters.Output {
 		return adapters.Output{}
 	}
 	os.Remove(path)
-	var before []string
+	var before map[string]fileState
 	if json.Unmarshal(data, &before) != nil {
 		return adapters.Output{}
 	}
@@ -314,7 +398,7 @@ func (r *hookRun) postShell() adapters.Output {
 	}
 	var changed []string
 	for _, p := range after {
-		if !slices.Contains(before, p) {
+		if was, ok := before[p]; !ok || r.changedSince(was, p) {
 			changed = append(changed, p)
 		}
 	}

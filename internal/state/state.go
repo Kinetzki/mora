@@ -39,6 +39,13 @@ type waiter struct {
 	inst  InstanceID
 }
 
+// wait is how a waiter's request for a path stands.
+type wait struct {
+	at   time.Time // when it was last denied or still waiting; it lapses Config.WaiterTTL later
+	why  string    // what it wants the file for; "" when it didn't say
+	told bool      // the agent holding the file has been told
+}
+
 // State is not safe for concurrent use; the hub serializes calls with one mutex.
 type State struct {
 	cfg        Config
@@ -48,9 +55,9 @@ type State struct {
 	leases     map[string][]*Lease    // by path key; several only in warn mode, one per owner
 	records    map[string][]*Record   // by path key, oldest first
 	plans      map[GuestID]*Plan
-	tasks      map[instanceKey]*Task           // what each running agent says it is working on
-	waiters    map[string]map[waiter]time.Time // path key -> agents denied it, and when
-	stalemates map[string]time.Time            // reported cycles, so each is reported once
+	tasks      map[instanceKey]*Task      // what each running agent says it is working on
+	waiters    map[string]map[waiter]wait // path key -> agents denied it
+	stalemates map[string]time.Time       // reported cycles, so each is reported once
 	cursors    map[cursorKey]uint64
 	feed       *feed
 	lastLease  uint64
@@ -68,7 +75,7 @@ func New(cfg Config) *State {
 		records:    map[string][]*Record{},
 		plans:      map[GuestID]*Plan{},
 		tasks:      map[instanceKey]*Task{},
-		waiters:    map[string]map[waiter]time.Time{},
+		waiters:    map[string]map[waiter]wait{},
 		stalemates: map[string]time.Time{},
 		cursors:    map[cursorKey]uint64{},
 		feed:       newFeed(cfg.EventBuffer, cfg.EventQuotaPerGuest),
@@ -164,7 +171,7 @@ func (s *State) expireSoftState(now time.Time) {
 	maps.DeleteFunc(s.plans, func(_ GuestID, p *Plan) bool { return !now.Before(p.Deadline) })
 	maps.DeleteFunc(s.tasks, func(_ instanceKey, t *Task) bool { return !now.Before(t.Deadline) })
 	for key, ws := range s.waiters {
-		maps.DeleteFunc(ws, func(_ waiter, at time.Time) bool { return !now.Before(at.Add(s.cfg.WaiterTTL)) })
+		maps.DeleteFunc(ws, func(_ waiter, w wait) bool { return !now.Before(w.at.Add(s.cfg.WaiterTTL)) })
 		if len(ws) == 0 {
 			delete(s.waiters, key)
 		}
@@ -206,8 +213,8 @@ func (s *State) park(now time.Time, l *Lease, reason string) {
 	})
 }
 
-// free removes a lease, reports it, and tells waiting guests once the path
-// has no holder left.
+// free removes a lease, reports it, and tells the waiting guests it no longer
+// blocks.
 func (s *State) free(now time.Time, l *Lease, actor GuestID, typ EventType, msg string) {
 	s.freeBy(now, l, actor, "", typ, msg)
 }
@@ -223,15 +230,27 @@ func (s *State) freeBy(now time.Time, l *Lease, actor GuestID, inst InstanceID, 
 	s.notifyWaiters(now, l.Path, actor, inst)
 }
 
+// notifyWaiters tells the agents that nothing blocks any more, and ends their
+// wait. Holders can be left even so: with cross-branch edits allowed, the ones
+// on other branches than the waiter's.
 func (s *State) notifyWaiters(now time.Time, p pathkey.Ref, actor GuestID, inst InstanceID) {
-	ws := s.waiters[p.Key()]
-	if len(ws) == 0 || len(s.leases[p.Key()]) > 0 {
+	guests := map[GuestID]bool{}
+	for w := range s.waiters[p.Key()] {
+		g, err := s.guest(w.guest)
+		if err != nil {
+			continue // leaving: RemoveGuest drops its waits
+		}
+		if _, blocking, _ := s.holdersOf(p.Key(), w.guest, w.inst, g.LastBranch); len(blocking) == 0 {
+			guests[w.guest] = true
+			s.unwait(p.Key(), w)
+		}
+	}
+	if len(guests) == 0 {
 		return
 	}
-	delete(s.waiters, p.Key())
-	guests := map[GuestID]bool{}
-	for w := range ws {
-		guests[w.guest] = true
+	msg := fmt.Sprintf("%s is free again", p)
+	if len(s.leases[p.Key()]) > 0 {
+		msg = fmt.Sprintf("%s is free again on your branch; it is still being edited on another", p)
 	}
 	if guests[actor] && inst == "" {
 		actor = "" // the developer freed it while one of their agents waits: guests don't hear of their own actions
@@ -243,8 +262,40 @@ func (s *State) notifyWaiters(now time.Time, p pathkey.Ref, actor GuestID, inst 
 		Targets:       slices.Sorted(maps.Keys(guests)),
 		Keys:          []string{p.Key()},
 		Paths:         []string{p.Display()},
-		Message:       fmt.Sprintf("%s is free again", p),
+		Message:       msg,
 	})
+}
+
+// TakeWanted returns the files the guest's agent inst holds that someone waits
+// for, each wait once: the agent that hears of it can let the file go early.
+// It reads the leases rather than the feed, so an agent never hears of a file
+// it has released since. A file no agent is named on, or whose agent is gone,
+// is for any of the guest's agents to deal with.
+func (s *State) TakeWanted(now time.Time, guest GuestID, inst InstanceID) []Want {
+	s.advance(now)
+	var out []Want
+	for _, l := range s.leasesOf(guest) {
+		if heldByOtherAgent(l, inst) || inst == "" && l.Instance != "" && s.agentLive(l) {
+			continue // that agent will be told itself
+		}
+		ws := s.waiters[l.Path.Key()]
+		for w, entry := range ws {
+			g := s.guests[w.guest]
+			if entry.told || g == nil {
+				continue
+			}
+			if _, blocking, _ := s.holdersOf(l.Path.Key(), w.guest, w.inst, g.LastBranch); !slices.Contains(blocking, l) {
+				continue // someone else's lease on another branch is what it waits for
+			}
+			entry.told = true
+			ws[w] = entry
+			out = append(out, Want{Path: l.Path, By: s.agentName(w.guest, w.inst), Why: entry.why})
+		}
+	}
+	slices.SortFunc(out, func(a, b Want) int {
+		return cmp.Or(strings.Compare(a.Path.Key(), b.Path.Key()), strings.Compare(a.By, b.By))
+	})
+	return out
 }
 
 // unwait ends one agent's wait for a path.

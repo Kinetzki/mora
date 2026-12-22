@@ -141,13 +141,17 @@ func (s *State) recordLate(now time.Time, g *Guest, inst InstanceID, p pathkey.R
 	} else {
 		s.addRecord(now, &Record{Path: p, Guest: g.ID, Branch: g.LastBranch, Summary: summary})
 	}
+	msg := fmt.Sprintf("%s recorded a change to %s after their lease ended: %s", g.Name, p, summary)
+	if s.shared(p) { // it never had a lease
+		msg = fmt.Sprintf("%s changed %s: %s", s.agentName(g.ID, inst), p, summary)
+	}
 	s.emit(now, Event{
 		Type:          EventChangeRecorded,
 		Actor:         g.ID,
 		ActorInstance: inst,
 		Keys:          []string{p.Key()},
 		Paths:         []string{p.Display()},
-		Message:       fmt.Sprintf("%s recorded a change to %s after their lease ended: %s", g.Name, p, summary),
+		Message:       msg,
 	})
 }
 
@@ -379,6 +383,13 @@ func (s *State) ReportSnapshot(now time.Time, snap Snapshot) error {
 		if l.Parked {
 			s.settleUncommitted(l.Path.Key(), g.ID)
 			s.free(now, l, g.ID, EventLockReleased, fmt.Sprintf("%s reverted %s; it is free", g.Name, l.Path))
+		}
+	}
+	if snap.Complete {
+		for key, rs := range s.records { // a shared file has no lease to follow
+			if !dirty[key] && s.shared(rs[0].Path) {
+				s.settleUncommitted(key, g.ID)
+			}
 		}
 	}
 	return nil

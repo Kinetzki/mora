@@ -12,7 +12,9 @@ Everything in the approved plan is built and tested:
 - Claude Code, Codex and Cursor adapters.
 
 What's still open:
-- **Phase 0**: capturing real hook payloads from each agent to pin fields their docs leave vague (marked "verify" in `internal/adapters`). That includes a Claude Code subagent's tool call (`agent_id`), and what Codex and Cursor send from a subagent.
+- **Phase 0**: capturing real hook payloads to pin fields the agents' docs leave vague (marked "verify" in `internal/adapters`). Claude Code is captured except for `session_id` across `compact`. Cursor's fields were read from its source, not captured. Codex is untested, and what Codex and Cursor send from a subagent is unknown.
+
+[docs/flow.md](docs/flow.md#planned) lists five more things that are decided but not built, such as a blocking pre-commit and a self-test when joining.
 
 The full runtime design is [docs/flow.md](docs/flow.md); the user guide is [README.md](README.md). Update flow.md when behaviour changes.
 
@@ -25,7 +27,10 @@ Decisions the user has made, so don't relitigate them:
 - **Stale base:** a teammate's change missing from your clone gets a **warning, never a block**.
 - **Cross-branch edits:** the **host picks `deny` (default) or `warn`**; the same branch always denies.
 - **Kick:** `mora kick` also **revokes every open invite**, or the link the guest joined with would let them back in. The host makes a new one with `mora invite`.
-- **People's CLI is setup, monitoring and management** (init, host, join, status, watch, log, doctor, install; host: invite, kick, unlock, end). Agents claim and release through MCP and hooks. The same operations live under the hidden `mora agent task|claim|release|plan|check`, for agents that only have a shell; exit codes are fixed and `--json` is available.
+- **People's CLI is setup, monitoring and management** (init, host, join, status, watch, log, doctor, install; host: invite, kick, unlock, end). Agents claim and release through MCP and hooks. The same operations live under the hidden `mora agent task|claim|wait|release|plan|check`, for agents that only have a shell; exit codes are fixed and `--json` is available.
+- **Shared files never lock.** Lockfiles and generated files (`state.DefaultShared`), plus the `shared` patterns of a committed `.mora.json`. Teammates are told of changes; nobody is denied. The host's copy decides for everyone, read once when hosting.
+- **Claims never wait.** `mora agent wait` polls until nothing blocks the files, for an agent's background shell. It claims and renews nothing.
+- **The holder's agent is asked for its file** automatically, once per wait, with the waiter's intent or task. It decides itself when to release.
 - **`mora init`:** an interactive setup modelled on `npm create vite`.
 - **One session, one task.** Parallel work runs across agent sessions, not inside one. Each running agent declares its task with `start_task` (`mora agent task`); tasks inform and never block.
 - **Subagents read, they don't write.** In a session, the pre-edit hook denies an edit that comes from a subagent. Spawning one for reading is fine, so the `Agent` tool itself is not blocked.
@@ -47,7 +52,8 @@ gofmt -l .                                                  # must print nothing
 go test -run '^$' -fuzz '^FuzzStateInvariants$' -fuzztime 60s ./internal/state   # one fuzz target at a time
 ```
 
-- **`TestEndToEnd`** (`internal/cli/e2e_test.go`) runs a real host in-process plus three clones, each with its own `MORA_HOME`, through join, claims, hooks, commits, `init`, kick and end. Extend it when you add a user-facing flow.
+- **`TestEndToEnd`** (`internal/cli/e2e_test.go`) runs a real host in-process plus three clones, each with its own `MORA_HOME`, through join, claims, hooks, shared files, waiting, commits, `init`, kick and end. Extend it when you add a user-facing flow.
+- **`internal/cli/resilience_test.go`** covers what goes wrong around a session: an unreachable hub, a failing shell command, a resumed conversation, an odd path, work in progress when hosting.
 - **`runSimulation`** (`internal/state/invariants_test.go`) drives random operation sequences and checks the state machine's guarantees after every step. When you add a state operation, add it to `runSimulation`; when you add a guarantee, add it to `invariantViolation`.
 
 ## Architecture
@@ -69,6 +75,9 @@ go test -run '^$' -fuzz '^FuzzStateInvariants$' -fuzztime 60s ./internal/state  
     - `internal/agentproc` computes it as the nearest ancestor process that isn't a shell: `<program>:<pid>:<start>`.
     - `mora mcp` also sends `Mora-Branch`, since MCP calls carry no branch.
     - Shell diffs deliberately send no agent: a clone-wide diff can't tell whose edit it was.
+  - **New operations get a new route.** `decode` refuses unknown fields, so a new field on an existing request breaks against an older hub. `/v1/wait` is separate from `/v1/claim` for that reason.
+  - **Who waits for a file** (`h.wanted`) is said once, so add it only to replies the main conversation reads. `shell-diff` leaves it out because a subagent's shell command triggers it too, and so does the `post-edit` that `rehydrate` sends.
+  - **Commands in agent text** go through `shellWord`: file names come from the repository, and the agent pastes the command into a shell.
   - **Locking:** handlers run with `h.mu` held. Request bodies are read before locking, and nothing under the lock does I/O.
   - **`mora mcp`** (`internal/cli/mcp_cmd.go`) is a stdio proxy.
     - It builds its server with `hub.NewMCPServer`, the same declaration the hub serves, and forwards each call with the session's token.
@@ -78,28 +87,32 @@ go test -run '^$' -fuzz '^FuzzStateInvariants$' -fuzztime 60s ./internal/state  
   - Clients send repo-relative paths. `gitx.Repo.Rel` canonicalizes symlinks, 8.3 short names and on-disk case. On Windows it maps `/mnt/c/…` (WSL) and `/c/…` (Git Bash) to the drive, and puts any other rooted path without a drive letter on cwd's drive: Go doesn't call those absolute, and joining them to cwd would lease a file that doesn't exist.
   - Junctions are not resolved (Go's `EvalSymlinks` leaves them, and resolving them through the final path name would also rewrite `subst` and mapped drives). A clone opened through a junction has its own session file name.
   - The hub re-validates with `pathkey.Parse` and can relativize absolute paths agents send, using the guest's clone root recorded at join. `pathkey` rejects control characters and invisible ones (Unicode Cf, Zl, Zp, U+FFFD): path text reaches other agents' context.
+- **`.mora.json`** (`internal/cli/repo_config.go`) is read by `mora host` only, before it starts a hub, and strictly: an ignored typo would lock files the team believes are shared. `pathkey.Patterns` matches folded keys, never the text a client sent.
 - **Session files.**
   - `~/.mora/sessions/<hash of clone root>.json`, or `$MORA_HOME` instead of `~/.mora`.
-  - They hold the token, the circuit-breaker timestamp and the offline edit list.
+  - They hold the token and the circuit-breaker timestamp.
+  - Files edited while the hub is unreachable go in `<hash>.offline` beside it, append-only: parallel tool calls run their hooks at once, and saving a list in the session file dropped each other's entries. `replayOffline` reports them for the developer (no agent id), so one window doesn't end up holding another's files.
   - `client.Find` walks up directories with stat calls only, so `mora hook` exits fast outside a session. The hook passes its cwd through `gitx.Canonical` first (also stat calls only), because the file is named after the canonical root.
   - Hooks and git hooks save with `Session.Update`, which writes nothing when the file was removed or holds another token by now. `Save` is for join, leave and end.
 - **Hooks (`internal/cli/hook_cmd.go`).**
   - They exit 0 on every failure (fail open), because agents treat other exit codes as allow anyway. The exception is 2, which blocks, and 2 is what a Go panic exits with: `runHook` recovers and exits 0.
   - Allowed edits never emit `permissionDecision: "allow"`, because that would bypass the user's own permission prompts.
-  - Shell edits are found by diffing `git status` snapshots taken before and after the shell tool.
+  - Shell edits are found by diffing `git status` snapshots taken before and after the shell tool. A snapshot keeps a content hash per file: going by time alone would report files `git stash` rewrote unchanged, and going by the list alone missed files that were already modified.
+  - Only a hook whose output the agent reads may record that the session ended (`heard` in `call`). Stop and SessionEnd aren't.
   - When `git status` fails, the Stop hook sends no snapshot. An empty list means "everything was reverted" to the hub, which would free parked leases.
   - **Fetch, never pull** (`internal/cli/stale.go`): when a teammate's commit for a file isn't in the clone, the hook fetches that one branch (validated name, 2 s, once per commit per 30 s) so the warning can say "pull" or "not pushed yet" for certain. Never add an automatic pull: it would change files under a running agent.
   - **Subagent edits** are denied in `preEdit` before any hub call, when the payload has Claude Code's `agent_id` and names a path mora would lease. Nothing is claimed for the parent. Only `Claude.Parse` sets `Input.Subagent`: a field Codex sent on every call would block every edit. A subagent's shell edit is reported as usual, with a warning in front.
   - SessionStart passes the payload's `source` to the hub, which uses it to decide whether the agent's task carries over.
-  - Hook command strings (`mora hook <agent> <event>`) must never change: Codex re-asks for trust when they do. They changed once, from `vibe hook`, with the rename.
+  - Hook command strings (`mora hook <agent> <event>`) must never change: Codex re-asks for trust when they do. They changed once, from `vibe hook`, with the rename. A new event gets a new string (`post-shell-failed`); `adapters.HooksCurrent` tells `mora doctor` when a clone's wiring lacks one.
 - **Repo fingerprint = root commit(s) only.** Including the origin URL would refuse two local clones of one repo.
+- **mora's git commands** (`gitx.runTimeout`) run with `GIT_OPTIONAL_LOCKS=0` and all prompts off. They run beside the user's and the agent's git, and must not take the index lock or open a window.
 - **Git hooks** go in `repo.HooksDir()` (`git rev-parse --git-path hooks`), never `<git dir>/hooks`: a linked worktree's git dir is `.git/worktrees/<name>`, and git doesn't run hooks from there. `mora git …` skips the hub while the circuit breaker is open and opens it when the hub is unreachable.
 - **Agent config writes (`internal/adapters/files.go`).**
   - `writeFile` writes a temp file beside the target, makes it owner-only and renames it over the target, following a symlink to its target first.
   - A `.mora-bak` backup is made once, and only of a file with none of mora's entries in it (`ownMarks`).
   - JSON is read with `UseNumber` and written without HTML escaping; hook groups that hold none of mora's hooks are left as they were.
   - **Rule files** (`rules.go`): `ruleText` is one static text for every agent and clone, so committed copies never differ. `.claude/rules/mora.md` and `.cursor/rules/mora.mdc` are mora's whole; `AGENTS.md` gets a block between markers through `managedBlock`, which Codex's `config.toml` section uses too. Everything mora writes there carries `ruleMark`, which is how uninstall knows a file is mora's and why a reinstall makes no backup.
-  - `adapters.Managed` names the files mora writes inside a clone. `rehydrate` skips them, or every rejoin would claim them and the second teammate would get conflicts.
+  - `adapters.Managed` names the files mora writes inside a clone. `rehydrate` (on host and join) skips them, or every rejoin would claim them and the second teammate would get conflicts.
 - **The hub runs in the background** (`internal/cli/hub_background.go`).
   - `mora host` validates, then starts a detached copy of itself as `mora host --foreground --ready-file <f>`. On Windows that's `CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW`, so child git and claude commands don't flash windows; elsewhere it's `Setsid`.
   - The child runs in the clone's root (a Windows process's working directory can't be deleted) and writes `hostInfo` to the ready file once it listens. The parent then prints the banner and wires agents.
@@ -115,14 +128,17 @@ go test -run '^$' -fuzz '^FuzzStateInvariants$' -fuzztime 60s ./internal/state  
 
 1. **Claims.** A claim is all-or-nothing and never waits.
    - Blocked paths come back `denied`, the rest `skipped`.
-   - The denied caller becomes a waiter and gets `FILE_AVAILABLE`.
-   - A hold-and-want cycle is reported once, and the newer lease yields.
-   - Dry runs (`mora agent check`, pre-commit checks) ignore the lease limit.
+   - The denied caller becomes a waiter and gets `FILE_AVAILABLE` once nothing blocks it, even if a co-lease on another branch remains.
+   - A hold-and-want cycle is reported once, and the newer lease yields. `PathResult.Yield` marks the caller that has to, which ends its `mora agent wait`.
+   - Dry runs (`mora agent check`, pre-commit checks) ignore the lease limit. One with `Wait` also makes the caller a waiter, or keeps it one.
+   - `TakeWanted` gives the holding agent each new wait once. It reads leases and waiters, not the feed, so a file released meanwhile isn't asked for; `Notices` skips `FILE_WANTED`.
 2. **Ownership.** The owner is the guest. Agent sessions attach to leases.
    - `Lease.Instance` records which of the guest's running agents holds it (`InstanceID`; "" = the developer).
    - Another live agent of the same guest is blocked on every branch, because they share a clone.
    - The developer (CLI, git hooks, shell diffs, rehydrate) is never blocked by their own agents.
    - A developer-level or parked lease passes to the first agent that touches it. A parked lease the developer picks up forgets the agent that left.
+   - A conversation that resumes in a new process takes its old agent's leases, task and waits along (`ResumeSession`, at session-start only), unless that agent has another live conversation.
+   - A shell diff doesn't attach its session to a lease another agent holds.
    - An agent can't release a lease another of the guest's agents holds.
    - Waiters are per agent, so a stalemate needs the same two agents waiting on each other.
    - Notices skip only the reader's own actions, so windows hear each other.
@@ -146,6 +162,7 @@ go test -run '^$' -fuzz '^FuzzStateInvariants$' -fuzztime 60s ./internal/state  
     - The event carries `ActorInstance`, so the guest's other windows hear it and the declaring one doesn't.
     - A task ends with `EndTask` (the hub calls it at session-start for a conversation it hasn't seen, unless the source is `resume` or `compact`), with its agent's last conversation (`agentGone`), with the guest, or `MaxAge` after the last `AgentActive`.
     - Tasks never affect a claim.
+11. **Shared files** (`Config.Shared`, `shared.go`). No lease and no waiter ever exists for one; every path gets `OutcomeShared`. `editShared` tells teammates through the change record: one event per uncommitted change, completed by a commit, settled by a revert in a complete snapshot. A new operation that takes paths has to check `s.shared`.
 
 ## External constraints (verified 2026-10-22)
 
@@ -155,10 +172,14 @@ go test -run '^$' -fuzz '^FuzzStateInvariants$' -fuzztime 60s ./internal/state  
   - Context: `additionalContext` on SessionStart, UserPromptSubmit, PreToolUse and PostToolUse.
   - Timeouts and exit codes other than 2 fail open.
   - It has two shell tools, `Bash` and `PowerShell`; the shell-diff hooks match both (`claudeShellMatcher`). The matcher isn't part of the hook command string.
-- **Claude Code subagents and rules (from the docs, 2026-12-13; no payload captured yet).**
+- **Claude Code payloads (captured from 2.1.354, 2026-12-23).**
+  - A subagent's tool hooks carry `agent_id`, `agent_type` and the parent's `session_id`.
+  - `--resume` keeps the `session_id` in a new process.
+  - A shell command that exits non-zero fires `PostToolUseFailure` and no `PostToolUse`. It takes `additionalContext` with that `hookEventName`.
+- **Claude Code subagents and rules (from the docs, 2026-12-13).**
   - The spawn tool is `Agent` (`Task` before 2.1.63). `SubagentStart` can't block.
   - Hooks fire inside subagents with `agent_id` and `agent_type`. `agent_id` is also set for in-process teammates, so those can't edit either. `agent_type` is set in the main conversation under `claude --agent`.
-  - Whether a subagent's hooks carry the parent's `session_id`, and whether `session_id` survives resume and compaction, is not documented.
+  - Whether `session_id` survives compaction is not documented.
   - SessionStart `source` is `startup`, `resume`, `clear`, `compact` or `fork`.
   - `.claude/rules/*.md` without `paths` frontmatter loads at launch like CLAUDE.md. Subagents get project rules too, except Explore, Plan and web-fetch.
 - **Claude Code project MCP.**
@@ -171,12 +192,13 @@ go test -run '^$' -fuzz '^FuzzStateInvariants$' -fuzztime 60s ./internal/state  
   - `mora mcp` is its direct child.
   - Hooks run as `hook ← bash ← bash ← claude.exe` (Git Bash).
   - Claude Code passes no session id to stdio MCP servers, which outlive conversations. Hence the process-ancestor agent id.
-- **Codex hooks.** Same JSON shape as Claude Code; edits are `apply_patch`, with the patch in `tool_input.command`. Hooks must be trusted via `/hooks`, and `SessionEnd` gets only 1–3 s.
+- **Codex hooks.** Same JSON shape as Claude Code; PostToolUse also runs after a non-zero exit; edits are `apply_patch`, with the patch in `tool_input.command`. Hooks must be trusted via `/hooks`, and `SessionEnd` gets only 1–3 s.
 - **Codex rules.** It reads `AGENTS.md` from the git root down to the working directory. An `AGENTS.override.md` in the same directory hides it. Its subagents are experimental and their hook payloads undocumented.
 - **Cursor hooks.**
   - `.cursor/hooks.json` version 1.
-  - `preToolUse` returns `permission` and `agent_message`.
-  - `sessionStart` is fire-and-forget, and only its `additional_context` reaches the agent.
+  - `preToolUse` returns `permission`, `user_message` (what the agent is told on a deny) and `agent_message`. `allow` skips no approval: only `deny` and `ask` are acted on.
+  - From the source of 3.22.12: `additional_context` is read from `sessionStart`, `beforeSubmitPrompt`, `preToolUse`, `postToolUse` and `postToolUseFailure`, and dropped whole over 10,000 characters. `afterFileEdit` and `afterShellExecution` output never reaches the agent, and shell hooks other than the tool ones carry no `tool_use_id`. Hence mora wires the tool hooks.
+  - `sessionStart` is fire-and-forget.
   - Project rules are `.cursor/rules/*.mdc` with `description`, `globs` and `alwaysApply` frontmatter; Cursor also reads `AGENTS.md`. A deny from its `subagentStart` hook is reported as not enforced.
 
 ## Gotchas
