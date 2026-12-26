@@ -53,25 +53,27 @@ func (h *Hub) handleHook(_ http.ResponseWriter, r *http.Request, m *member) (any
 		// read yet; for a new one this opens its channel, with nothing unread.
 		unread := noticesText(h.notices(m, channel, inst, nil, false, 10))
 		brief := briefing(h.status(m, 0), h.othersRecordsFor(m, req.Dirty), h.st.InstanceLabel(m.id, inst))
-		return api.HookResponse{Context: joinText(brief, unread, h.wanted(m, inst))}, nil
+		// The board can be long, and Cursor's adapter cuts long text at the end:
+		// what won't be said again comes first.
+		return api.HookResponse{Context: joinText(h.saidOnce(m, inst), brief, unread)}, nil
 	case "prompt":
 		if err := h.st.StartSession(now, m.id, sid, inst, req.Agent, req.Branch); err != nil {
 			return nil, err
 		}
-		return api.HookResponse{Context: joinText(noticesText(h.notices(m, channel, inst, nil, false, 10)), h.wanted(m, inst))}, nil
+		return api.HookResponse{Context: joinText(noticesText(h.notices(m, channel, inst, nil, false, 10)), h.saidOnce(m, inst))}, nil
 	case "pre-edit":
 		return h.preEdit(m, req, inst)
 	case "post-edit":
 		resp, err := h.reportEdits(m, req, inst)
 		if err == nil && req.Session != "" { // mora join's own report has no agent reading it
-			resp.Context = joinText(resp.Context, h.wanted(m, inst))
+			resp.Context = joinText(resp.Context, h.saidOnce(m, inst))
 		}
 		return resp, err
 	case "shell-diff":
 		// A shell diff sees the whole clone, other agents' edits included, so
 		// it reports for the developer rather than for this agent. It may also
-		// come from a subagent, so who waits for files isn't said here: it is
-		// said once, and has to reach the main conversation.
+		// come from a subagent, so what is said once isn't said here: it has to
+		// reach the main conversation.
 		return h.reportEdits(m, req, "")
 	case "stop":
 		return api.HookResponse{}, h.snapshot(m, req)
@@ -111,16 +113,17 @@ func (h *Hub) preEdit(m *member, req api.HookRequest, inst state.InstanceID) (ap
 	}
 	results := toPathResults(res.Paths)
 	if !res.Granted {
-		return api.HookResponse{Deny: true, Reason: joinText(denyReason(results), unusable, h.wanted(m, inst)), Paths: results}, nil
+		return api.HookResponse{Deny: true, Reason: joinText(denyReason(results), unusable, h.saidOnce(m, inst)), Paths: results}, nil
 	}
 	notices := h.notices(m, sessionChannel(req.Session), inst, paths, true, 5)
-	return api.HookResponse{Context: joinText(warningsText(results), unusable, noticesText(notices), h.wanted(m, inst)), Paths: results}, nil
+	return api.HookResponse{Context: joinText(warningsText(results), unusable, noticesText(notices), h.saidOnce(m, inst)), Paths: results}, nil
 }
 
-// wanted tells the agent inst which files it holds that others wait for, each
-// wait once. Call it only for a reply that agent's main conversation reads.
-func (h *Hub) wanted(m *member, inst state.InstanceID) string {
-	return wantedText(h.st.TakeWanted(h.cfg.Now(), m.id, inst))
+// saidOnce tells the agent inst who waits for files it holds, and gives it the
+// messages other sessions left for it. Neither is ever repeated, so call it
+// only for a reply that agent's main conversation reads.
+func (h *Hub) saidOnce(m *member, inst state.InstanceID) string {
+	return joinText(wantedText(h.st.TakeWanted(h.cfg.Now(), m.id, inst)), inboxText(h.inbox(m, inst)))
 }
 
 func (h *Hub) reportEdits(m *member, req api.HookRequest, inst state.InstanceID) (api.HookResponse, error) {

@@ -2,7 +2,6 @@ package cli
 
 import (
 	"context"
-	"errors"
 	"net/http"
 	"time"
 
@@ -48,16 +47,13 @@ func runWait(ctx context.Context, env *Env, args []string) error {
 		var next api.WaitResponse
 		err := c.Do(ctx, http.MethodPost, "/v1/wait", req, &next)
 		now := env.Now()
-		var apiErr *client.Error
 		switch {
 		case ctx.Err() != nil:
 			return errSilent
 		case err == nil:
 			resp, answered = next, now
-		case errors.As(err, &apiErr) && apiErr.Status == http.StatusNotFound:
-			return errors.New("the host's mora is older and can't do this yet; ask them to update it")
 		case !client.IsUnreachable(err) || now.Sub(answered) > waitOutage:
-			return err
+			return olderHost(err)
 		}
 		if resp.Granted || resp.Yield || !now.Before(deadline) {
 			break

@@ -24,6 +24,7 @@ type ToolHandlers struct {
 	Check   mcp.ToolHandlerFor[CheckInput, any]
 	Plan    mcp.ToolHandlerFor[PlanInput, any]
 	Task    mcp.ToolHandlerFor[StartTaskInput, any]
+	Message mcp.ToolHandlerFor[MessageInput, any]
 }
 
 // NewMCPServer declares the MCP tools with handlers h. The hub serves it over
@@ -55,11 +56,17 @@ func NewMCPServer(h ToolHandlers) *mcp.Server {
 		Description: "Say in one line what this session is working on, when you begin a task and whenever the task changes. " +
 			"A session works on one task at a time; teammates and the user's other agents see it on the board.",
 	}, h.Task)
+	mcp.AddTool(s, &mcp.Tool{
+		Name: "message_session",
+		Description: "Leave one line for another agent session working in this repository, a teammate's or another of the user's own: " +
+			"something it needs to know, or a question about a file it holds. Name the session in to, or give the file in holder_of. " +
+			"It wakes nobody. The session reads it at its next prompt, edit or mora call, so don't wait for an answer.",
+	}, h.Message)
 	return s
 }
 
 func (h *Hub) newMCPServer() *mcp.Server {
-	return NewMCPServer(ToolHandlers{Claim: h.toolClaim, Release: h.toolRelease, Check: h.toolCheck, Plan: h.toolPlan, Task: h.toolTask})
+	return NewMCPServer(ToolHandlers{Claim: h.toolClaim, Release: h.toolRelease, Check: h.toolCheck, Plan: h.toolPlan, Task: h.toolTask, Message: h.toolMessage})
 }
 
 type ClaimInput struct {
@@ -82,6 +89,12 @@ type PlanInput struct {
 
 type StartTaskInput struct {
 	Description string `json:"description" jsonschema:"one line on the task this session is working on"`
+}
+
+type MessageInput struct {
+	To       string `json:"to,omitempty" jsonschema:"the session as the board names it, such as bob (claude 1); just bob when only one of that person's sessions is open; claude 2 for another agent in this clone"`
+	HolderOf string `json:"holder_of,omitempty" jsonschema:"instead of to: a file, relative to the repository root, to reach whoever holds it"`
+	Message  string `json:"message" jsonschema:"what to tell them, in one line"`
 }
 
 func (h *Hub) toolClaim(_ context.Context, req *mcp.CallToolRequest, in ClaimInput) (*mcp.CallToolResult, any, error) {
@@ -210,6 +223,16 @@ func (h *Hub) toolTask(_ context.Context, req *mcp.CallToolRequest, in StartTask
 	})
 }
 
+func (h *Hub) toolMessage(_ context.Context, req *mcp.CallToolRequest, in MessageInput) (*mcp.CallToolResult, any, error) {
+	return h.tool(req, func(m *member) (string, error) {
+		res, err := h.message(m, mcpInstance(req), api.MessageRequest{To: in.To, HolderOf: in.HolderOf, Text: in.Message})
+		if err != nil {
+			return "", err
+		}
+		return sentText(res), nil
+	})
+}
+
 // mcpInstance is the running agent behind a tool call, which mora mcp names
 // in a header; "" over a direct HTTP registration, which can't tell.
 func mcpInstance(req *mcp.CallToolRequest) state.InstanceID {
@@ -262,6 +285,6 @@ func (h *Hub) tool(req *mcp.CallToolRequest, fn func(m *member) (string, error))
 	if inst != "" {
 		channel += ":" + string(inst)
 	}
-	text = joinText(text, noticesText(h.notices(m, channel, inst, nil, false, 10)), h.wanted(m, inst))
+	text = joinText(text, noticesText(h.notices(m, channel, inst, nil, false, 10)), h.saidOnce(m, inst))
 	return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: text}}}, nil, nil
 }

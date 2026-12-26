@@ -14,7 +14,7 @@ Everything in the approved plan is built and tested:
 What's still open:
 - **Phase 0**: capturing real hook payloads to pin fields the agents' docs leave vague (marked "verify" in `internal/adapters`). Claude Code is captured except for `session_id` across `compact`. Cursor's fields were read from its source, not captured. Codex is untested, and what Codex and Cursor send from a subagent is unknown.
 
-[docs/flow.md](docs/flow.md#planned) lists five more things that are decided but not built, such as a blocking pre-commit and a self-test when joining.
+[docs/flow.md](docs/flow.md#planned) lists five more things that are decided but not built, such as a blocking pre-commit and a self-test when joining. [docs/design/next-features.md](docs/design/next-features.md) is an agreed design with three more: a release workflow, freeing files on commit, and waking a blocked agent (its slices B1 to B4). Its slice B5, messages between sessions, is built.
 
 The full runtime design is [docs/flow.md](docs/flow.md); the user guide is [README.md](README.md). Update flow.md when behaviour changes.
 
@@ -27,10 +27,11 @@ Decisions the user has made, so don't relitigate them:
 - **Stale base:** a teammate's change missing from your clone gets a **warning, never a block**.
 - **Cross-branch edits:** the **host picks `deny` (default) or `warn`**; the same branch always denies.
 - **Kick:** `mora kick` also **revokes every open invite**, or the link the guest joined with would let them back in. The host makes a new one with `mora invite`.
-- **People's CLI is setup, monitoring and management** (init, host, join, status, watch, log, doctor, install; host: invite, kick, unlock, end). Agents claim and release through MCP and hooks. The same operations live under the hidden `mora agent task|claim|wait|release|plan|check`, for agents that only have a shell; exit codes are fixed and `--json` is available.
+- **People's CLI is setup, monitoring and management** (init, host, join, status, watch, log, doctor, install; host: invite, kick, unlock, end). Agents claim and release through MCP and hooks. The same operations live under the hidden `mora agent task|claim|wait|release|plan|check|message|inbox`, for agents that only have a shell; exit codes are fixed and `--json` is available.
 - **Shared files never lock.** Lockfiles and generated files (`state.DefaultShared`), plus the `shared` patterns of a committed `.mora.json`. Teammates are told of changes; nobody is denied. The host's copy decides for everyone, read once when hosting.
 - **Claims never wait.** `mora agent wait` polls until nothing blocks the files, for an agent's background shell. It claims and renews nothing.
 - **The holder's agent is asked for its file** automatically, once per wait, with the waiter's intent or task. It decides itself when to release.
+- **Sessions can leave each other a message:** one line, for a named session or whoever holds a file. It wakes nobody. An agent may answer one or release a file on its own, and asks its user before anything else. Sending is limited, or two agents could keep answering each other.
 - **`mora init`:** an interactive setup modelled on `npm create vite`.
 - **One session, one task.** Parallel work runs across agent sessions, not inside one. Each running agent declares its task with `start_task` (`mora agent task`); tasks inform and never block.
 - **Subagents read, they don't write.** In a session, the pre-edit hook denies an edit that comes from a subagent. Spawning one for reading is fine, so the `Agent` tool itself is not blocked.
@@ -52,7 +53,7 @@ gofmt -l .                                                  # must print nothing
 go test -run '^$' -fuzz '^FuzzStateInvariants$' -fuzztime 60s ./internal/state   # one fuzz target at a time
 ```
 
-- **`TestEndToEnd`** (`internal/cli/e2e_test.go`) runs a real host in-process plus three clones, each with its own `MORA_HOME`, through join, claims, hooks, shared files, waiting, commits, `init`, kick and end. Extend it when you add a user-facing flow.
+- **`TestEndToEnd`** (`internal/cli/e2e_test.go`) runs a real host in-process plus three clones, each with its own `MORA_HOME`, through join, claims, hooks, shared files, waiting, messages, commits, `init`, kick and end. Extend it when you add a user-facing flow.
 - **`internal/cli/resilience_test.go`** covers what goes wrong around a session: an unreachable hub, a failing shell command, a resumed conversation, an odd path, work in progress when hosting.
 - **`runSimulation`** (`internal/state/invariants_test.go`) drives random operation sequences and checks the state machine's guarantees after every step. When you add a state operation, add it to `runSimulation`; when you add a guarantee, add it to `invariantViolation`.
 
@@ -76,12 +77,13 @@ go test -run '^$' -fuzz '^FuzzStateInvariants$' -fuzztime 60s ./internal/state  
     - `mora mcp` also sends `Mora-Branch`, since MCP calls carry no branch.
     - Shell diffs deliberately send no agent: a clone-wide diff can't tell whose edit it was.
   - **New operations get a new route.** `decode` refuses unknown fields, so a new field on an existing request breaks against an older hub. `/v1/wait` is separate from `/v1/claim` for that reason.
-  - **Who waits for a file** (`h.wanted`) is said once, so add it only to replies the main conversation reads. `shell-diff` leaves it out because a subagent's shell command triggers it too, and so does the `post-edit` that `rehydrate` sends.
+  - **What is said only once** (`h.saidOnce`: who waits for a file, and messages) goes only into replies the main conversation reads. `shell-diff` leaves it out because a subagent's shell command triggers it too, and so does the `post-edit` that `rehydrate` sends. At session start it comes before the board: Cursor's adapter cuts a long text at the end.
   - **Commands in agent text** go through `shellWord`: file names come from the repository, and the agent pastes the command into a shell.
   - **Locking:** handlers run with `h.mu` held. Request bodies are read before locking, and nothing under the lock does I/O.
   - **`mora mcp`** (`internal/cli/mcp_cmd.go`) is a stdio proxy.
     - It builds its server with `hub.NewMCPServer`, the same declaration the hub serves, and forwards each call with the session's token.
     - It finds the clone via `CLAUDE_PROJECT_DIR`, else cwd, and re-reads the session file on every call.
+    - "Invalid params" from the hub means it has no such tool, because the arguments were checked here already. The agent is told that the host's mora is older.
     - Stdout is the protocol: nothing else may print there.
 - **Paths.**
   - Clients send repo-relative paths. `gitx.Repo.Rel` canonicalizes symlinks, 8.3 short names and on-disk case. On Windows it maps `/mnt/c/…` (WSL) and `/c/…` (Git Bash) to the drive, and puts any other rooted path without a drive letter on cwd's drive: Go doesn't call those absolute, and joining them to cwd would lease a file that doesn't exist.
@@ -137,7 +139,7 @@ go test -run '^$' -fuzz '^FuzzStateInvariants$' -fuzztime 60s ./internal/state  
    - Another live agent of the same guest is blocked on every branch, because they share a clone.
    - The developer (CLI, git hooks, shell diffs, rehydrate) is never blocked by their own agents.
    - A developer-level or parked lease passes to the first agent that touches it. A parked lease the developer picks up forgets the agent that left.
-   - A conversation that resumes in a new process takes its old agent's leases, task and waits along (`ResumeSession`, at session-start only), unless that agent has another live conversation.
+   - A conversation that resumes in a new process takes its old agent's leases, task, waits and unread messages along (`ResumeSession`, at session-start only), unless that agent has another live conversation.
    - A shell diff doesn't attach its session to a lease another agent holds.
    - An agent can't release a lease another of the guest's agents holds.
    - Waiters are per agent, so a stalemate needs the same two agents waiting on each other.
@@ -145,7 +147,7 @@ go test -run '^$' -fuzz '^FuzzStateInvariants$' -fuzztime 60s ./internal/state  
    - After a session ends there is a grace period. Then an untouched lease is freed and an edited one is parked.
    - CLI leases hold for `--for` and ignore sessions and commits.
 3. **Renewal.** Renewal is per agent, never past `MaxAge`.
-   - Any hook call, and any MCP claim, release or plan, runs `AgentActive`. That renews every non-parked lease of that agent, so a long task keeps its early files: leases with its instance, and leases with no instance (a shell diff's) that its session is attached to.
+   - Any hook call, and any MCP call except `check_workspace_intents`, runs `AgentActive`. That renews every non-parked lease of that agent, so a long task keeps its early files: leases with its instance, and leases with no instance (a shell diff's) that its session is attached to.
    - `check_workspace_intents` doesn't renew, so an agent stuck polling lets go.
 4. **Commit release.** A commit frees parked leases, and agent leases whose agent isn't live (`agentLive`: a live session on the lease, or a live conversation of its instance). One agent's `git add -A` must not take a working sibling's files. Git hooks send the agent id, and the hub uses it only for agents it already knows, so a person's terminal acts for the developer. The pre-commit check then warns about a sibling's files.
 5. **Parking.** A parked lease (edited, no live agent) blocks every branch. It ends on commit, a revert seen in a snapshot, release, leave, kick, force, or `ParkedTTL`.
@@ -163,6 +165,11 @@ go test -run '^$' -fuzz '^FuzzStateInvariants$' -fuzztime 60s ./internal/state  
     - A task ends with `EndTask` (the hub calls it at session-start for a conversation it hasn't seen, unless the source is `resume` or `compact`), with its agent's last conversation (`agentGone`), with the guest, or `MaxAge` after the last `AgentActive`.
     - Tasks never affect a claim.
 11. **Shared files** (`Config.Shared`, `shared.go`). No lease and no waiter ever exists for one; every path gets `OutcomeShared`. `editShared` tells teammates through the change record: one event per uncommitted change, completed by a commit, settled by a revert in a complete snapshot. A new operation that takes paths has to check `s.shared`.
+12. **Messages** (`messages.go`). One inbox per guest. Each letter in it is for one of their agents, or for whichever calls in next ("").
+    - `TakeMessages` hands a letter over once. Another of the guest's agents gets it only when the agent it was for has no conversation left, or has left it unread for `MessageWait`: a window that crashed never says so.
+    - A letter for your own other window is never handed back to the one that wrote it.
+    - `SendMessage` refuses a text that is too long instead of cutting it. Its caps count what is unread, and what a guest's agents sent within `MessageWindow`.
+    - `MESSAGE_SENT` is targeted at the two people, for `mora watch`; `Notices` skips it.
 
 ## External constraints (verified 2026-10-22)
 
@@ -182,6 +189,7 @@ go test -run '^$' -fuzz '^FuzzStateInvariants$' -fuzztime 60s ./internal/state  
   - Whether `session_id` survives compaction is not documented.
   - SessionStart `source` is `startup`, `resume`, `clear`, `compact` or `fork`.
   - `.claude/rules/*.md` without `paths` frontmatter loads at launch like CLAUDE.md. Subagents get project rules too, except Explore, Plan and web-fetch.
+- **Claude Code's limit on MCP text (from the docs and changelog, 2026-12-27).** It cuts a server's instructions, and each tool description, after 4,096 characters, and older versions after 2,048. `protocolText` is those instructions; a test keeps it within 2,048.
 - **Claude Code project MCP.**
   - `.mcp.json` servers need approval. mora writes `enabledMcpjsonServers: ["mora"]` to the untracked `.claude/settings.local.json`.
   - Claude Code applies that approval only in a folder it trusts; until then `claude mcp list` shows `⏸ Pending approval`. User-level `~/.claude/settings.json` approvals apply even in untrusted folders.

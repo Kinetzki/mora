@@ -141,6 +141,8 @@ func agentCommands() []command {
 		{name: "check", summary: "say whether editing files would be allowed, without claiming", run: runCheck},
 		{name: "wait", summary: "return once nobody blocks the files (run it in the background)", run: runWait},
 		{name: "task", summary: "say what this session is working on", run: runTask},
+		{name: "message", summary: "leave one line for another session, or for whoever holds a file", run: runMessage},
+		{name: "inbox", summary: "read what other sessions left for this one", run: runInbox},
 	}
 }
 
@@ -201,7 +203,7 @@ func usage(w io.Writer, s style) {
 		}
 	}
 	fmt.Fprintln(w, "\nYour agents claim and release files themselves, through MCP and hooks. Agents that only")
-	fmt.Fprintln(w, "have a shell use mora agent task|claim|wait|release|plan|check (see mora instructions).")
+	fmt.Fprintln(w, "have a shell use mora agent task|claim|wait|release|plan|check|message|inbox (see mora instructions).")
 	fmt.Fprintln(w, "\nRun mora <command> -h for a command's flags. Exit codes: 0 ok, 1 error, 2 usage, 3 denied, 4 hub unreachable, 5 not joined.")
 }
 

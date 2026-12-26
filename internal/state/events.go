@@ -22,6 +22,7 @@ const (
 	EventChangeRecorded   EventType = "CHANGE_RECORDED"
 	EventFileAvailable    EventType = "FILE_AVAILABLE"
 	EventFileWanted       EventType = "FILE_WANTED"
+	EventMessageSent      EventType = "MESSAGE_SENT"
 	EventGuestJoined      EventType = "GUEST_JOINED"
 	EventGuestLeft        EventType = "GUEST_LEFT"
 )
@@ -175,7 +176,8 @@ type NoticeBatch struct {
 // Notices returns events for one of a guest's channels, skipping the reader's
 // own events (those come back in direct responses) and events targeted at
 // others. One of the guest's agents does hear what their other agents did.
-// Who waits for a file is left out: TakeWanted tells the agent that holds it.
+// Two kinds are left out, because the agent they concern is told directly: who
+// waits for a file (TakeWanted) and messages (TakeMessages).
 // A channel's first read starts it at the current end of the feed.
 func (s *State) Notices(now time.Time, q NoticeQuery) (NoticeBatch, error) {
 	s.advance(now)
@@ -196,7 +198,7 @@ func (s *State) Notices(now time.Time, q NoticeQuery) (NoticeBatch, error) {
 	b := NoticeBatch{Gap: cur+1 < s.feed.firstSeq()}
 	for e := range s.feed.after(cur) {
 		own := e.Actor == g.ID && (e.ActorInstance == "" || e.ActorInstance == q.Instance)
-		if own || e.Type == EventFileWanted || !e.visibleTo(g.ID) || !e.touches(keys) {
+		if own || e.Type == EventFileWanted || e.Type == EventMessageSent || !e.visibleTo(g.ID) || !e.touches(keys) {
 			continue
 		}
 		if q.Limit > 0 && len(b.Events) >= q.Limit {

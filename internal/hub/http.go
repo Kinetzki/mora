@@ -33,6 +33,8 @@ func (h *Hub) Handler() http.Handler {
 	mux.HandleFunc("POST /v1/release", h.authed(h.handleRelease))
 	mux.HandleFunc("POST /v1/plan", h.authed(h.handlePlan))
 	mux.HandleFunc("POST /v1/task", h.authed(h.handleTask))
+	mux.HandleFunc("POST /v1/message", h.authed(h.handleMessage))
+	mux.HandleFunc("POST /v1/inbox", h.authed(h.handleInbox))
 	mux.HandleFunc("GET /v1/log", h.authed(h.handleLog))
 	mux.HandleFunc("GET /v1/feed", h.authed(h.handleFeed))
 	mux.HandleFunc("POST /v1/settle", h.authed(h.handleSettle))
@@ -181,13 +183,14 @@ func classify(err error) (int, string) {
 		return http.StatusUnauthorized, api.ErrorCodeUnauthorized
 	case errors.Is(err, state.ErrNotAdmin):
 		return http.StatusForbidden, api.ErrorCodeForbidden
-	case errors.Is(err, state.ErrUnknownRecord):
+	case errors.Is(err, state.ErrUnknownRecord), errors.Is(err, state.ErrNoRecipient):
 		return http.StatusNotFound, api.ErrorCodeNotFound
 	case errors.Is(err, state.ErrNameTaken), errors.Is(err, errWrongRepo):
 		return http.StatusConflict, api.ErrorCodeConflict
 	case errors.Is(err, errBadInvite):
 		return http.StatusForbidden, api.ErrorCodeForbidden
-	case errors.Is(err, state.ErrLeaseLimit), errors.Is(err, state.ErrGuestLimit), errors.Is(err, state.ErrTooManyPaths):
+	case errors.Is(err, state.ErrLeaseLimit), errors.Is(err, state.ErrGuestLimit), errors.Is(err, state.ErrTooManyPaths),
+		errors.Is(err, state.ErrMessageLimit):
 		return http.StatusConflict, api.ErrorCodeLimit
 	case errors.Is(err, state.ErrNoPaths), errors.Is(err, state.ErrBadName), errors.Is(err, state.ErrBadSessionID),
 		errors.Is(err, state.ErrBadObjectID), errors.Is(err, state.ErrInvalidRequest), errors.Is(err, pathkey.ErrInvalid),

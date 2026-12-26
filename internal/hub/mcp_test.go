@@ -12,20 +12,29 @@ import (
 	"mora/internal/api"
 )
 
-// bearerTransport adds the guest's token the way agents' MCP configs do.
-type bearerTransport struct{ token string }
+// bearerTransport adds the guest's token the way agents' MCP configs do, and
+// the running agent's id the way mora mcp does.
+type bearerTransport struct{ token, agent string }
 
 func (b bearerTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 	r = r.Clone(r.Context())
 	r.Header.Set("Authorization", "Bearer "+b.token)
+	if b.agent != "" {
+		r.Header.Set(api.AgentHeader, b.agent)
+	}
 	return http.DefaultTransport.RoundTrip(r)
 }
 
 func connectMCP(t *testing.T, th *testHub, token string) (*mcp.ClientSession, error) {
 	t.Helper()
+	return connectMCPAs(t, th, bearerTransport{token: token})
+}
+
+func connectMCPAs(t *testing.T, th *testHub, who bearerTransport) (*mcp.ClientSession, error) {
+	t.Helper()
 	transport := &mcp.StreamableClientTransport{
 		Endpoint:   th.srv.URL + "/mcp",
-		HTTPClient: &http.Client{Transport: bearerTransport{token: token}},
+		HTTPClient: &http.Client{Transport: who},
 		MaxRetries: -1,
 	}
 	cs, err := mcp.NewClient(&mcp.Implementation{Name: "test-agent", Version: "1"}, nil).Connect(context.Background(), transport, nil)
@@ -71,7 +80,7 @@ func TestMCPTools(t *testing.T) {
 		names = append(names, tool.Name)
 	}
 	slices.Sort(names)
-	if want := []string{"broadcast_plan", "check_workspace_intents", "claim_scope", "release_scope", "start_task"}; !slices.Equal(names, want) {
+	if want := []string{"broadcast_plan", "check_workspace_intents", "claim_scope", "message_session", "release_scope", "start_task"}; !slices.Equal(names, want) {
 		t.Fatalf("tools = %v, want %v", names, want)
 	}
 

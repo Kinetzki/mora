@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"maps"
 	"math/rand/v2"
+	"strings"
 	"testing"
 	"time"
 
@@ -74,11 +75,15 @@ func simConfig(mode byte) Config {
 	cfg.EventBuffer = 16
 	cfg.EventQuotaPerGuest = 6
 	cfg.MaxRecordsPerPath = 2
+	cfg.MaxInbox = 4
+	cfg.MaxInboxPerSender = 2
+	cfg.MessageQuota = 5
+	cfg.MessagesPerReply = 2
 	return cfg
 }
 
 // allowedErrors are the errors a well-formed but arbitrary operation may get.
-var allowedErrors = []error{ErrLeaseLimit, ErrNotAdmin, ErrUnknownGuest, ErrUnknownRecord}
+var allowedErrors = []error{ErrLeaseLimit, ErrNotAdmin, ErrUnknownGuest, ErrUnknownRecord, ErrNoRecipient, ErrMessageLimit}
 
 func runSimulation(t *testing.T, data []byte) {
 	t.Helper()
@@ -90,9 +95,10 @@ func runSimulation(t *testing.T, data []byte) {
 			t.Fatal(err)
 		}
 	}
+	unread := map[string]instanceKey{} // who sent each message nobody has read yet, by the person it went to and its text
 	for step := 0; !r.done() && step < 400; step++ {
 		g := simGuests[r.pick(len(simGuests))]
-		op := r.pick(17)
+		op := r.pick(19)
 		var err error
 		switch op {
 		case 0: // claim_scope or mora claim
@@ -160,6 +166,33 @@ func runSimulation(t *testing.T, data []byte) {
 				if s.ownLease(w.Path.Key(), g) == nil {
 					t.Fatalf("step %d: %s was asked for %s, which it doesn't hold", step, g, w.Path)
 				}
+			}
+		case 17: // message_session
+			req := MessageRequest{Guest: g, Instance: r.instance(), Text: fmt.Sprint("message ", step)}
+			if r.flag() {
+				req.HolderOf = r.paths(false)[0]
+			} else {
+				req.To = []string{"alice", "bob", "carol (claude 1)", "alice (claude 2)", "claude 1", "nobody"}[r.pick(6)]
+			}
+			var sent []Recipient
+			sent, err = s.SendMessage(now, req)
+			for _, to := range sent {
+				who, _, _ := strings.Cut(to.Name, " ")
+				unread[who+" "+req.Text] = instanceKey{g, req.Instance}
+			}
+		case 18: // any answer an agent reads
+			inst := r.instance()
+			msgs, left := s.TakeMessages(now, g, inst)
+			if len(msgs) > s.cfg.MessagesPerReply || left > 0 && len(msgs) < s.cfg.MessagesPerReply {
+				t.Fatalf("step %d: %s got %d messages with %d left", step, g, len(msgs), left)
+			}
+			for _, m := range msgs {
+				key := string(g) + " " + m.Text
+				from, sent := unread[key]
+				if !sent || m.For != "" && from == (instanceKey{g, inst}) {
+					t.Fatalf("step %d: %s (agent %q) reads %+v, sent by %+v: read before, not theirs, or their own", step, g, inst, m, from)
+				}
+				delete(unread, key)
 			}
 		case 15: // a conversation starts, maybe one that ran in another process before
 			sid, inst := r.session(), r.instance()
@@ -276,6 +309,35 @@ func invariantViolation(s *State, now time.Time) string {
 			return fmt.Sprintf("expired task of %s survived", k.guest)
 		case k.id != "" && s.instances[k] == "":
 			return fmt.Sprintf("task of %s belongs to unlabelled agent %s", k.guest, k.id)
+		}
+	}
+	for id, g := range s.guests {
+		if len(g.sent) > s.cfg.MessageQuota {
+			return fmt.Sprintf("%s has sent %d messages, over the quota", id, len(g.sent))
+		}
+	}
+	for id, inbox := range s.inbox {
+		if s.guests[id] == nil {
+			return fmt.Sprintf("unknown guest %s has messages", id)
+		}
+		if len(inbox) == 0 || len(inbox) > s.cfg.MaxInbox {
+			return fmt.Sprintf("%s has an inbox of %d messages", id, len(inbox))
+		}
+		from := map[GuestID]int{}
+		for _, l := range inbox {
+			from[l.from.guest]++
+			switch {
+			case from[l.from.guest] > s.cfg.MaxInboxPerSender:
+				return fmt.Sprintf("%s has %d unread messages from %s", id, from[l.from.guest], l.from.guest)
+			case l.text == "" || len([]rune(l.text)) > s.cfg.MaxTextLen || l.sender == "":
+				return fmt.Sprintf("%s has a malformed message %q from %q", id, l.text, l.sender)
+			case l.from.guest == id && l.to == "":
+				return fmt.Sprintf("%s (agent %q) left a message for themselves", id, l.from.id)
+			case l.to != "" && s.instances[instanceKey{id, l.to}] == "":
+				return fmt.Sprintf("a message waits for %s's unlabelled agent %s", id, l.to)
+			case l.at.After(now):
+				return fmt.Sprintf("%s has a message from the future", id)
+			}
 		}
 	}
 	counts := map[GuestID]int{}

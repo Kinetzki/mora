@@ -46,6 +46,8 @@ var (
 	ErrBadObjectID    = errors.New("invalid git object id")
 	ErrNotAdmin       = errors.New("only the host can do that")
 	ErrUnknownRecord  = errors.New("unknown change record")
+	ErrNoRecipient    = errors.New("can't tell who this message is for")
+	ErrMessageLimit   = errors.New("message not sent")
 	ErrInvalidRequest = errors.New("invalid request")
 )
 
@@ -56,6 +58,8 @@ type Guest struct {
 	Admin      bool
 	JoinedAt   time.Time
 	LastBranch string // used when a call, such as an MCP tool call, carries no branch
+
+	sent []time.Time // when their sessions sent messages, for Config.MessageQuota
 }
 
 // Session is one agent conversation of a guest.

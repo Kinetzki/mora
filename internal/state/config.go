@@ -36,6 +36,9 @@ type Config struct {
 	RecordTTL time.Duration // how long a change record drives stale-base warnings
 	WaiterTTL time.Duration // how long a denial counts for waiter and stalemate tracking
 
+	MessageWait   time.Duration // how long a message waits for the session it names before the person's other sessions get it
+	MessageWindow time.Duration // the time MessageQuota is counted over
+
 	CrossBranch CrossBranchMode
 	Shared      pathkey.Patterns // files nobody can hold; teammates are told of changes instead
 
@@ -47,6 +50,10 @@ type Config struct {
 	MaxRecordsPerPath  int
 	EventBuffer        int // events kept for notices and the feed
 	EventQuotaPerGuest int // most events one guest may have in the buffer at once
+	MaxInbox           int // unread messages one guest may have
+	MaxInboxPerSender  int // how many of those may come from one guest
+	MessageQuota       int // messages one guest's sessions may send within MessageWindow
+	MessagesPerReply   int // unread messages handed over at once; the rest follow with the next reply
 }
 
 // DefaultConfig returns the defaults from the approved design.
@@ -60,6 +67,9 @@ func DefaultConfig() Config {
 		RecordTTL: 24 * time.Hour,
 		WaiterTTL: 15 * time.Minute,
 
+		MessageWait:   30 * time.Minute,
+		MessageWindow: 30 * time.Minute,
+
 		CrossBranch: CrossBranchDeny,
 		Shared:      pathkey.MustParsePatterns(DefaultShared...),
 
@@ -71,5 +81,9 @@ func DefaultConfig() Config {
 		MaxRecordsPerPath:  10,
 		EventBuffer:        2000,
 		EventQuotaPerGuest: 400,
+		MaxInbox:           20,
+		MaxInboxPerSender:  5,
+		MessageQuota:       20,
+		MessagesPerReply:   5,
 	}
 }

@@ -132,6 +132,22 @@ func toTasks(ts []state.TaskInfo) []api.Task {
 	return out
 }
 
+func toRecipients(rs []state.Recipient) []api.Recipient {
+	out := make([]api.Recipient, 0, len(rs))
+	for _, r := range rs {
+		out = append(out, api.Recipient{Name: r.Name, Open: r.Open})
+	}
+	return out
+}
+
+func toMessages(ms []state.Message) []api.Message {
+	out := make([]api.Message, 0, len(ms))
+	for _, m := range ms {
+		out = append(out, api.Message{From: m.From, For: m.For, Path: m.Path, Text: m.Text, AgeSecs: secs(m.Age)})
+	}
+	return out
+}
+
 func displays(refs []pathkey.Ref) []string {
 	out := make([]string, len(refs))
 	for i, r := range refs {

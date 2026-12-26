@@ -32,6 +32,7 @@ type client struct {
 	th    *testHub
 	token string
 	name  string
+	agent string // the running agent the calls come from; "" for the developer
 }
 
 func newTestHub(t *testing.T, tweaks ...func(*Config)) *testHub {
@@ -82,8 +83,13 @@ func (th *testHub) join(name, root string) *client {
 	return &client{th: th, token: resp.Token, name: name}
 }
 
-// do sends a JSON request and decodes the response into out (if non-nil).
 func (th *testHub) do(token, method, path string, body, out any) int {
+	th.t.Helper()
+	return th.send(token, "", method, path, body, out)
+}
+
+// send sends a JSON request and decodes the response into out (if non-nil).
+func (th *testHub) send(token, agent, method, path string, body, out any) int {
 	th.t.Helper()
 	var rd io.Reader
 	if body != nil {
@@ -101,6 +107,9 @@ func (th *testHub) do(token, method, path string, body, out any) int {
 	if token != "" {
 		req.Header.Set("Authorization", "Bearer "+token)
 	}
+	if agent != "" {
+		req.Header.Set(api.AgentHeader, agent)
+	}
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
 		th.t.Fatal(err)
@@ -116,7 +125,7 @@ func (th *testHub) do(token, method, path string, body, out any) int {
 
 func (c *client) do(method, path string, body, out any) int {
 	c.th.t.Helper()
-	return c.th.do(c.token, method, path, body, out)
+	return c.th.send(c.token, c.agent, method, path, body, out)
 }
 
 func (c *client) claim(paths ...string) api.ClaimResponse {

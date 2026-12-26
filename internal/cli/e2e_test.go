@@ -426,7 +426,7 @@ func TestEndToEnd(t *testing.T) {
 		for _, tool := range tools.Tools {
 			names = append(names, tool.Name)
 		}
-		if !slices.Equal(names, []string{"broadcast_plan", "check_workspace_intents", "claim_scope", "release_scope", "start_task"}) {
+		if !slices.Equal(names, []string{"broadcast_plan", "check_workspace_intents", "claim_scope", "message_session", "release_scope", "start_task"}) {
 			t.Fatalf("tools = %v", names)
 		}
 		if got := callText(t, cs, "claim_scope", map[string]any{"paths": []string{"docs/c.md"}, "intent": "before saying what the task is"}); !strings.Contains(got, "start_task") {
@@ -485,6 +485,35 @@ func TestEndToEnd(t *testing.T) {
 		bob.mustRun("agent", "release", "src/wanted.go", "--summary", "added it")
 		if r := waitFor(t, done); r.code != ExitOK {
 			t.Fatalf("carol's wait: exit %d, %s, %s", r.code, r.out, r.err)
+		}
+	})
+
+	t.Run("two agents message each other", func(t *testing.T) {
+		bobs, carols := *bob, *carol
+		bobs.agent, carols.agent = "claude:5100:1", "claude:5200:2"
+		prompt := func(p *person) string {
+			payload, _ := json.Marshal(map[string]any{"session_id": "chat-" + p.name, "cwd": p.root, "hook_event_name": "UserPromptSubmit"})
+			code, out, errOut := p.run(string(payload), "hook", "claude", "prompt")
+			if code != ExitOK {
+				t.Fatalf("%s's prompt: exit %d, %s", p.name, code, errOut)
+			}
+			return out
+		}
+		prompt(&bobs)
+		prompt(&carols)
+		cs := connectMCPProxy(t, &carols)
+		if got := callText(t, cs, "message_session", map[string]any{"holder_of": "src/b.go", "message": "are you done with it? I want to add Search()"}); !strings.Contains(got, "Sent to bob") || !strings.Contains(got, "Nobody is woken") {
+			t.Fatalf("message_session = %q", got)
+		}
+		if got := prompt(&bobs); !strings.Contains(got, `carol (claude 1), under a minute ago, about src/b.go: \"are you done with it? I want to add Search()\"`) || !strings.Contains(got, "not from your user") {
+			t.Fatalf("bob's agent reads %s", got)
+		}
+		callText(t, connectMCPProxy(t, &bobs), "message_session", map[string]any{"to": "carol (claude 1)", "message": "ten more minutes"})
+		if got := callText(t, cs, "check_workspace_intents", nil); !strings.Contains(got, `bob (claude 1), under a minute ago: "ten more minutes"`) {
+			t.Fatalf("carol's agent never got the answer:\n%s", got)
+		}
+		if got := prompt(&bobs) + prompt(&carols); strings.Contains(got, "minutes") || strings.Contains(got, "Search()") {
+			t.Fatalf("a message was read twice: %s", got)
 		}
 	})
 

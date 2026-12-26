@@ -188,6 +188,38 @@ type TaskResponse struct {
 	Notices  Notices  `json:"notices"`
 }
 
+// MessageRequest sends one line to another agent session: To names it, or
+// HolderOf is a file whose holder it is for. Exactly one of them is set.
+type MessageRequest struct {
+	To       string `json:"to,omitempty"`
+	HolderOf string `json:"holderOf,omitempty"`
+	Text     string `json:"text"`
+}
+
+type MessageResponse struct {
+	Sent []Recipient `json:"sent"`
+}
+
+// Recipient is where a message went, such as "bob (claude 1)".
+type Recipient struct {
+	Name string `json:"name"`
+	Open bool   `json:"open"` // false: no conversation is open there, so the person's next session reads it
+}
+
+// InboxResponse hands the calling agent messages it hasn't read, each once.
+type InboxResponse struct {
+	Messages []Message `json:"messages"`
+	More     int       `json:"more,omitempty"` // unread ones left for the next call
+}
+
+type Message struct {
+	From    string `json:"from"`
+	For     string `json:"for,omitempty"`  // the caller's fellow agent it was meant for, such as "claude 2"
+	Path    string `json:"path,omitempty"` // the file, when it was sent to whoever holds it
+	Text    string `json:"text"`
+	AgeSecs int64  `json:"ageSecs"`
+}
+
 // Lease is one row of the board.
 type Lease struct {
 	Path     string `json:"path"`

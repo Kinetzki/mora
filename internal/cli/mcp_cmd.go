@@ -12,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/modelcontextprotocol/go-sdk/jsonrpc"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"mora/internal/api"
@@ -77,6 +78,7 @@ func serveMCP(ctx context.Context, env *Env, t mcp.Transport) error {
 		Check:   forwardTool[hub.CheckInput](f),
 		Plan:    forwardTool[hub.PlanInput](f),
 		Task:    forwardTool[hub.StartTaskInput](f),
+		Message: forwardTool[hub.MessageInput](f),
 	}).Run(ctx, t)
 }
 
@@ -148,6 +150,12 @@ func (f *mcpForwarder) call(ctx context.Context, name string, args json.RawMessa
 		arguments = args
 	}
 	res, err := cs.CallTool(ctx, &mcp.CallToolParams{Name: name, Arguments: arguments})
+	// The arguments passed the tool's schema here, and the hub reports a bad
+	// value as a tool error, so invalid params means it has no such tool.
+	var rpcErr *jsonrpc.Error
+	if errors.As(err, &rpcErr) && rpcErr.Code == jsonrpc.CodeInvalidParams {
+		return nil, fmt.Errorf("%s didn't run: %w", name, errOlderHost)
+	}
 	if err != nil {
 		return nil, fmt.Errorf("the mora hub at %s didn't answer (%v), so this wasn't coordinated. Carry on, and tell the user", sess.HubURL, err)
 	}

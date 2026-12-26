@@ -236,6 +236,46 @@ func (h *Hub) task(m *member, inst state.InstanceID, description string) (api.Ta
 	return api.TaskResponse{Previous: res.Previous, Holding: displays(res.Holding)}, nil
 }
 
+// handleMessage serves mora agent message, for agents that only have a shell.
+func (h *Hub) handleMessage(_ http.ResponseWriter, r *http.Request, m *member) (any, error) {
+	var req api.MessageRequest
+	if err := decode(r, &req); err != nil {
+		return nil, err
+	}
+	return h.message(m, h.callingAgent(m, r), req)
+}
+
+func (h *Hub) message(m *member, inst state.InstanceID, req api.MessageRequest) (api.MessageResponse, error) {
+	now := h.cfg.Now()
+	if err := h.st.AgentActive(now, m.id, inst, ""); err != nil {
+		return api.MessageResponse{}, err
+	}
+	msg := state.MessageRequest{Guest: m.id, Instance: inst, To: req.To, Text: req.Text}
+	if req.HolderOf != "" {
+		refs, err := m.parsePaths([]string{req.HolderOf})
+		if err != nil {
+			return api.MessageResponse{}, err
+		}
+		msg.HolderOf = refs[0]
+	}
+	sent, err := h.st.SendMessage(now, msg)
+	if err != nil {
+		return api.MessageResponse{}, err
+	}
+	return api.MessageResponse{Sent: toRecipients(sent)}, nil
+}
+
+// handleInbox serves mora agent inbox. Agents with hooks or MCP don't need it:
+// their messages come with the next reply.
+func (h *Hub) handleInbox(_ http.ResponseWriter, r *http.Request, m *member) (any, error) {
+	return h.inbox(m, h.callingAgent(m, r)), nil
+}
+
+func (h *Hub) inbox(m *member, inst state.InstanceID) api.InboxResponse {
+	msgs, left := h.st.TakeMessages(h.cfg.Now(), m.id, inst)
+	return api.InboxResponse{Messages: toMessages(msgs), More: left}
+}
+
 func (h *Hub) handleLog(_ http.ResponseWriter, r *http.Request, m *member) (any, error) {
 	var ref pathkey.Ref
 	if p := r.URL.Query().Get("path"); p != "" {

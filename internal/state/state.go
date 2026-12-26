@@ -58,6 +58,7 @@ type State struct {
 	tasks      map[instanceKey]*Task      // what each running agent says it is working on
 	waiters    map[string]map[waiter]wait // path key -> agents denied it
 	stalemates map[string]time.Time       // reported cycles, so each is reported once
+	inbox      map[GuestID][]letter       // unread messages, oldest first
 	cursors    map[cursorKey]uint64
 	feed       *feed
 	lastLease  uint64
@@ -77,6 +78,7 @@ func New(cfg Config) *State {
 		tasks:      map[instanceKey]*Task{},
 		waiters:    map[string]map[waiter]wait{},
 		stalemates: map[string]time.Time{},
+		inbox:      map[GuestID][]letter{},
 		cursors:    map[cursorKey]uint64{},
 		feed:       newFeed(cfg.EventBuffer, cfg.EventQuotaPerGuest),
 	}
@@ -432,6 +434,16 @@ func (s *State) guest(id GuestID) (*Guest, error) {
 	return g, nil
 }
 
+// guestCalled finds a guest by display name, ignoring case; nil when there is none.
+func (s *State) guestCalled(name string) *Guest {
+	for _, g := range s.guests {
+		if strings.EqualFold(g.Name, name) {
+			return g
+		}
+	}
+	return nil
+}
+
 func (s *State) name(id GuestID) string {
 	if g, ok := s.guests[id]; ok {
 		return g.Name
@@ -522,18 +534,7 @@ func (s *State) KnownInstance(guest GuestID, id InstanceID) bool {
 // session is attached to the lease, or its running agent has a live
 // conversation. A lease claimed through MCP has no session of its own.
 func (s *State) agentLive(l *Lease) bool {
-	if s.hasSession(l, false) {
-		return true
-	}
-	if l.Instance == "" {
-		return false
-	}
-	for k, sess := range s.sessions {
-		if k.guest == l.Owner && sess.Instance == l.Instance && sess.live() {
-			return true
-		}
-	}
-	return false
+	return s.hasSession(l, false) || l.Instance != "" && s.open(instanceKey{l.Owner, l.Instance})
 }
 
 // InstanceLabel is the short label of a guest's running agent, such as

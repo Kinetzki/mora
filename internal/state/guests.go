@@ -24,10 +24,8 @@ func (s *State) AddGuest(now time.Time, id GuestID, name string, admin bool) (Gu
 	if name == "" {
 		return Guest{}, ErrBadName
 	}
-	for _, g := range s.guests {
-		if strings.EqualFold(g.Name, name) {
-			return Guest{}, ErrNameTaken
-		}
+	if s.guestCalled(name) != nil {
+		return Guest{}, ErrNameTaken
 	}
 	if len(s.guests) >= s.cfg.MaxGuests {
 		return Guest{}, ErrGuestLimit
@@ -40,7 +38,8 @@ func (s *State) AddGuest(now time.Time, id GuestID, name string, admin bool) (Gu
 
 // RemoveGuest handles leave and kick: every lease the guest holds ends, with
 // a change record for files that had uncommitted changes, and their sessions,
-// plan, tasks, waits and notice cursors are dropped.
+// plan, tasks, waits, unread messages and notice cursors are dropped. What they
+// sent stays: it was said, and the reader sees who said it.
 func (s *State) RemoveGuest(now time.Time, id GuestID, reason string) error {
 	s.advance(now)
 	g, err := s.guest(id)
@@ -59,6 +58,7 @@ func (s *State) RemoveGuest(now time.Time, id GuestID, reason string) error {
 	maps.DeleteFunc(s.tasks, func(k instanceKey, _ *Task) bool { return k.guest == id })
 	maps.DeleteFunc(s.cursors, func(k cursorKey, _ uint64) bool { return k.guest == id })
 	delete(s.plans, id)
+	delete(s.inbox, id)
 	for key, ws := range s.waiters {
 		maps.DeleteFunc(ws, func(w waiter, _ wait) bool { return w.guest == id })
 		if len(ws) == 0 {
@@ -112,10 +112,11 @@ func (s *State) StartSession(now time.Time, guest GuestID, id SessionID, inst In
 // ResumeSession hands the work of a conversation that moved to another process
 // over to that process. Closing a window and resuming its conversation keeps
 // the session id but makes a new running agent, which would otherwise be
-// blocked by its own files until they idled out. It moves the leases, the task
-// and the waits of the agent the session last ran in, unless that agent has
-// another live conversation: then it is still at work and keeps them. Call it
-// when a conversation starts, before StartSession records where it runs now.
+// blocked by its own files until they idled out. It moves the leases, the task,
+// the waits and the unread messages of the agent the session last ran in,
+// unless that agent has another live conversation: then it is still at work and
+// keeps them. Call it when a conversation starts, before StartSession records
+// where it runs now.
 func (s *State) ResumeSession(now time.Time, guest GuestID, id SessionID, inst InstanceID) error {
 	s.advance(now)
 	if _, err := s.guest(guest); err != nil {
@@ -155,6 +156,11 @@ func (s *State) ResumeSession(now time.Time, guest GuestID, id SessionID, inst I
 			ws[waiter{guest, to.id}] = entry
 		}
 		s.unwait(key, waiter{guest, from.id})
+	}
+	for i := range s.inbox[guest] {
+		if l := &s.inbox[guest][i]; l.to == from.id {
+			l.to = to.id
+		}
 	}
 	return nil
 }
