@@ -99,13 +99,15 @@ func cloneAs(t *testing.T, origin, name string) string {
 
 // person is one developer: a clone and their own mora home. agent, when set,
 // is the running coding agent their hooks and mora mcp act for, so a copy of
-// a person with another agent is a second window in the same clone.
+// a person with another agent is a second window in the same clone. now, when
+// set, is their clock, and that of a hub they host.
 type person struct {
 	t     *testing.T
 	name  string
 	root  string
 	home  string
 	agent string
+	now   func() time.Time
 }
 
 func newPerson(t *testing.T, origin, name string) *person {
@@ -119,6 +121,10 @@ func (p *person) env(stdin string, stdout, stderr *syncBuffer) *Env {
 		}
 		return "", errors.New("not found") // no agents on the test machine
 	}
+	now := p.now
+	if now == nil {
+		now = time.Now
+	}
 	return &Env{
 		Stdin:    strings.NewReader(stdin),
 		Stdout:   stdout,
@@ -126,7 +132,7 @@ func (p *person) env(stdin string, stdout, stderr *syncBuffer) *Env {
 		Getwd:    func() (string, error) { return p.root, nil },
 		Getenv:   func(string) string { return "" },
 		LookPath: lookPath,
-		Now:      time.Now,
+		Now:      now,
 		Home:     p.home,
 		UserHome: p.home,
 		Prompt:   &linePrompter{in: bufio.NewReader(strings.NewReader(stdin)), out: stdout},
@@ -426,7 +432,7 @@ func TestEndToEnd(t *testing.T) {
 		for _, tool := range tools.Tools {
 			names = append(names, tool.Name)
 		}
-		if !slices.Equal(names, []string{"broadcast_plan", "check_workspace_intents", "claim_scope", "message_session", "release_scope", "start_task"}) {
+		if !slices.Equal(names, []string{"broadcast_plan", "check_workspace_intents", "claim_scope", "message_session", "release_scope", "set_role", "start_task"}) {
 			t.Fatalf("tools = %v", names)
 		}
 		if got := callText(t, cs, "claim_scope", map[string]any{"paths": []string{"docs/c.md"}, "intent": "before saying what the task is"}); !strings.Contains(got, "start_task") {
@@ -514,6 +520,28 @@ func TestEndToEnd(t *testing.T) {
 		}
 		if got := prompt(&bobs) + prompt(&carols); strings.Contains(got, "minutes") || strings.Contains(got, "Search()") {
 			t.Fatalf("a message was read twice: %s", got)
+		}
+	})
+
+	// T-E2E-06
+	t.Run("a session with a role starts when another one asks", func(t *testing.T) {
+		tester, coder := openWindow(bob, "claude:5300:3", "tests"), openWindow(bob, "claude:5400:4", "code")
+		if got := callText(t, connectMCPProxy(t, tester), "set_role", map[string]any{"role": "test runner"}); !strings.Contains(got, "run mora agent listen as a background shell command") {
+			t.Fatalf("set_role = %q", got)
+		}
+		started := startListen(tester)
+		waitsForWork(t, alice, "test runner")
+		if got := callText(t, connectMCPProxy(t, coder), "message_session", map[string]any{"to": "test runner", "message": "run the auth tests"}); !strings.Contains(got, "so this starts it") {
+			t.Fatalf("message_session = %q", got)
+		}
+		r := waitFor(t, started)
+		if r.code != ExitOK || !strings.Contains(r.out, `(your user's own session), under a minute ago: "run the auth tests"`) || !strings.Contains(r.out, "without asking your user first") {
+			t.Fatalf("mora agent listen: exit %d, %s, %s", r.code, r.out, r.err)
+		}
+		asker := regexp.MustCompile(`bob \(claude \d+\)`).FindString(r.out)
+		callText(t, connectMCPProxy(t, tester), "message_session", map[string]any{"to": asker, "message": "2 of 14 fail: TestLogin, TestLogout"})
+		if got := coder.prompt("code", "how are the tests?"); !strings.Contains(got, "2 of 14 fail: TestLogin, TestLogout") {
+			t.Fatalf("the answer to %s never reached it: %s", asker, got)
 		}
 	})
 

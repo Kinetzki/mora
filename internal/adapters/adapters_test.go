@@ -54,6 +54,18 @@ func TestParse(t *testing.T) {
 			want:    Input{Session: "s", Cwd: "/repo", ToolUseID: "toolu_01"},
 		},
 		{
+			// Captured from Claude Code 2.1.358: a background command ended while
+			// the session was idle.
+			name: "claude started by a background command", adapter: Claude{}, event: Prompt,
+			payload: `{"session_id":"s","transcript_path":"/t/s.jsonl","cwd":"/repo","prompt_id":"p1","permission_mode":"default","hook_event_name":"UserPromptSubmit","prompt":"<task-notification>\n<task-id>b1</task-id>\n<status>completed</status>"}`,
+			want:    Input{Session: "s", Cwd: "/repo", Source: "wake"},
+		},
+		{
+			name: "claude typed prompt", adapter: Claude{}, event: Prompt,
+			payload: `{"session_id":"s","cwd":"/repo","hook_event_name":"UserPromptSubmit","prompt":"what is a <task-notification>?"}`,
+			want:    Input{Session: "s", Cwd: "/repo"},
+		},
+		{
 			name: "codex is never taken for a subagent", adapter: Codex{}, event: PreEdit,
 			payload: `{"session_id":"thr_1","cwd":"/repo","tool_name":"Write","agent_id":"main","tool_input":{"file_path":"a.go"}}`,
 			want:    Input{Session: "thr_1", Cwd: "/repo", Paths: []string{"a.go"}},

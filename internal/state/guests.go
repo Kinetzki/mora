@@ -1,6 +1,7 @@
 package state
 
 import (
+	"cmp"
 	"fmt"
 	"maps"
 	"slices"
@@ -38,8 +39,8 @@ func (s *State) AddGuest(now time.Time, id GuestID, name string, admin bool) (Gu
 
 // RemoveGuest handles leave and kick: every lease the guest holds ends, with
 // a change record for files that had uncommitted changes, and their sessions,
-// plan, tasks, waits, unread messages and notice cursors are dropped. What they
-// sent stays: it was said, and the reader sees who said it.
+// plan, tasks, roles, waits, unread messages and notice cursors are dropped.
+// What they sent stays: it was said, and the reader sees who said it.
 func (s *State) RemoveGuest(now time.Time, id GuestID, reason string) error {
 	s.advance(now)
 	g, err := s.guest(id)
@@ -56,6 +57,8 @@ func (s *State) RemoveGuest(now time.Time, id GuestID, reason string) error {
 	maps.DeleteFunc(s.sessions, func(k sessionKey, _ *Session) bool { return k.guest == id })
 	maps.DeleteFunc(s.instances, func(k instanceKey, _ string) bool { return k.guest == id })
 	maps.DeleteFunc(s.tasks, func(k instanceKey, _ *Task) bool { return k.guest == id })
+	maps.DeleteFunc(s.roles, func(k instanceKey, _ *Role) bool { return k.guest == id })
+	maps.DeleteFunc(s.released, func(k instanceKey, _ []string) bool { return k.guest == id })
 	maps.DeleteFunc(s.cursors, func(k cursorKey, _ uint64) bool { return k.guest == id })
 	delete(s.plans, id)
 	delete(s.inbox, id)
@@ -113,10 +116,10 @@ func (s *State) StartSession(now time.Time, guest GuestID, id SessionID, inst In
 // over to that process. Closing a window and resuming its conversation keeps
 // the session id but makes a new running agent, which would otherwise be
 // blocked by its own files until they idled out. It moves the leases, the task,
-// the waits and the unread messages of the agent the session last ran in,
-// unless that agent has another live conversation: then it is still at work and
-// keeps them. Call it when a conversation starts, before StartSession records
-// where it runs now.
+// the role, the waits and the unread messages of the agent the session last ran
+// in, unless that agent has another live conversation: then it is still at work
+// and keeps them. Call it when a conversation starts, before StartSession
+// records where it runs now.
 func (s *State) ResumeSession(now time.Time, guest GuestID, id SessionID, inst InstanceID) error {
 	s.advance(now)
 	if _, err := s.guest(guest); err != nil {
@@ -147,6 +150,11 @@ func (s *State) ResumeSession(now time.Time, guest GuestID, id SessionID, inst I
 		t.Instance = to.id
 		s.tasks[to] = t
 	}
+	s.moveRole(now, id, from, to)
+	if files := s.released[from]; files != nil {
+		delete(s.released, from)
+		s.released[to] = files
+	}
 	for key, ws := range s.waiters {
 		entry, waits := ws[waiter{guest, from.id}]
 		if !waits {
@@ -174,7 +182,7 @@ func (s *State) ResumeSession(now time.Time, guest GuestID, id SessionID, inst I
 // picks each one up again by touching it, so the lease age limit still holds.
 // Hooks and claims count as work; check_workspace_intents doesn't, so an
 // agent stuck polling the board still lets its files go. The agent's declared
-// task lives on the same signs of work.
+// task and its role live on the same signs of work.
 func (s *State) AgentActive(now time.Time, guest GuestID, inst InstanceID, sid SessionID) error {
 	s.advance(now)
 	if _, err := s.guest(guest); err != nil {
@@ -185,6 +193,10 @@ func (s *State) AgentActive(now time.Time, guest GuestID, inst InstanceID, sid S
 	}
 	if t := s.tasks[instanceKey{guest, inst}]; t != nil {
 		t.Deadline = now.Add(s.cfg.MaxAge)
+	}
+	if r := s.roles[instanceKey{guest, inst}]; r != nil {
+		r.Deadline = now.Add(s.cfg.MaxAge)
+		r.conversation = cmp.Or(r.conversation, sid)
 	}
 	for _, l := range s.leasesOf(guest) {
 		if l.Parked || l.Source != SourceAgent {

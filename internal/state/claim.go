@@ -212,6 +212,9 @@ func (s *State) take(now time.Time, g *Guest, p pathkey.Ref, branch string, own 
 	l := own
 	switch {
 	case l == nil:
+		if by := (instanceKey{g.ID, o.instance}); s.released[by] != nil && !s.holds(by) {
+			delete(s.released, by) // from earlier work, whose last file it lost without a release
+		}
 		s.lastLease++
 		l = &Lease{
 			ID:        s.lastLease,

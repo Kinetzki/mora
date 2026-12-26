@@ -7,6 +7,8 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+
+	"mora/internal/api"
 )
 
 // Claude is Claude Code. Its hook payload has session_id, cwd, tool_name,
@@ -24,6 +26,7 @@ type claudePayload struct {
 	ToolUseID string         `json:"tool_use_id"`
 	ToolInput map[string]any `json:"tool_input"`
 	Source    string         `json:"source"`
+	Prompt    string         `json:"prompt"`
 	// AgentID is there only when the hook fires inside a subagent (or an
 	// in-process teammate). agent_type is no such sign: claude --agent sets
 	// it in the main conversation too.
@@ -36,8 +39,15 @@ func (Claude) Parse(e Event, payload []byte) (Input, error) {
 		return Input{}, fmt.Errorf("claude hook payload: %w", err)
 	}
 	in := Input{Session: p.SessionID, Cwd: p.Cwd, ToolUseID: p.ToolUseID, Source: p.Source, Subagent: p.AgentID != ""}
-	if e == PreEdit || e == PostEdit {
+	switch e {
+	case PreEdit, PostEdit:
 		in.Paths = pathsFromToolInput(p.ToolInput)
+	case Prompt:
+		// Claude Code starts a turn when a background command ends, with a
+		// prompt of its own (seen in 2.1.358).
+		if strings.HasPrefix(p.Prompt, "<task-notification>") {
+			in.Source = api.SourceWake
+		}
 	}
 	return in, nil
 }

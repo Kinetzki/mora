@@ -79,11 +79,16 @@ func simConfig(mode byte) Config {
 	cfg.MaxInboxPerSender = 2
 	cfg.MessageQuota = 5
 	cfg.MessagesPerReply = 2
+	if mode&4 != 0 {
+		cfg.MaxReplyLen = 12 // "message 7" fits, two of them don't
+	}
+	cfg.MaxFinished = 3
+	cfg.StartQuota = 2
 	return cfg
 }
 
 // allowedErrors are the errors a well-formed but arbitrary operation may get.
-var allowedErrors = []error{ErrLeaseLimit, ErrNotAdmin, ErrUnknownGuest, ErrUnknownRecord, ErrNoRecipient, ErrMessageLimit}
+var allowedErrors = []error{ErrLeaseLimit, ErrNotAdmin, ErrUnknownGuest, ErrUnknownRecord, ErrNoRecipient, ErrMessageLimit, ErrRoleLocked, ErrNotYourRole}
 
 func runSimulation(t *testing.T, data []byte) {
 	t.Helper()
@@ -96,9 +101,31 @@ func runSimulation(t *testing.T, data []byte) {
 		}
 	}
 	unread := map[string]instanceKey{} // who sent each message nobody has read yet, by the person it went to and its text
+	read := func(step int, k instanceKey, msgs []Message) {
+		t.Helper()
+		if len(msgs) > s.cfg.MessagesPerReply {
+			t.Fatalf("step %d: %v got %d messages at once", step, k, len(msgs))
+		}
+		for _, m := range msgs {
+			key := string(k.guest) + " " + m.Text
+			from, sent := unread[key]
+			if !sent || m.For != "" && from == k || m.Own != (from.guest == k.guest) {
+				t.Fatalf("step %d: %v reads %+v, sent by %+v: read before, not theirs, or their own", step, k, m, from)
+			}
+			delete(unread, key)
+		}
+	}
+	told := map[instanceKey]map[string]bool{} // the finished work each session was started for, by commit
+	tickets := map[instanceKey]uint64{}
 	for step := 0; !r.done() && step < 400; step++ {
 		g := simGuests[r.pick(len(simGuests))]
-		op := r.pick(19)
+		op := r.pick(22)
+		locked := map[instanceKey]string{}
+		for k, role := range s.roles {
+			if role.ReadOnly {
+				locked[k] = role.Name
+			}
+		}
 		var err error
 		switch op {
 		case 0: // claim_scope or mora claim
@@ -123,7 +150,7 @@ func runSimulation(t *testing.T, data []byte) {
 			for _, p := range r.paths(false) {
 				files = append(files, CommitFile{Path: p, Blob: "b10b"})
 			}
-			_, err = s.Commit(now, CommitRequest{Guest: g, Sha: fmt.Sprintf("%07x", step+1), Branch: r.branch(), Files: files})
+			_, err = s.Commit(now, CommitRequest{Guest: g, Instance: r.instance(), Sha: fmt.Sprintf("%07x", step+1), Branch: r.branch(), Files: files})
 		case 7:
 			err = s.ReportSnapshot(now, Snapshot{Guest: g, Dirty: r.paths(true), Complete: r.flag()})
 		case 8:
@@ -172,7 +199,7 @@ func runSimulation(t *testing.T, data []byte) {
 			if r.flag() {
 				req.HolderOf = r.paths(false)[0]
 			} else {
-				req.To = []string{"alice", "bob", "carol (claude 1)", "alice (claude 2)", "claude 1", "nobody"}[r.pick(6)]
+				req.To = []string{"alice", "bob", "carol (claude 1)", "alice (claude 2)", "claude 1", "nobody", "tester"}[r.pick(7)]
 			}
 			var sent []Recipient
 			sent, err = s.SendMessage(now, req)
@@ -181,23 +208,67 @@ func runSimulation(t *testing.T, data []byte) {
 				unread[who+" "+req.Text] = instanceKey{g, req.Instance}
 			}
 		case 18: // any answer an agent reads
-			inst := r.instance()
-			msgs, left := s.TakeMessages(now, g, inst)
-			if len(msgs) > s.cfg.MessagesPerReply || left > 0 && len(msgs) < s.cfg.MessagesPerReply {
-				t.Fatalf("step %d: %s got %d messages with %d left", step, g, len(msgs), left)
+			inst, take := r.instance(), s.TakeMessages
+			if r.flag() {
+				take = s.TakeOwnMessages
 			}
-			for _, m := range msgs {
-				key := string(g) + " " + m.Text
-				from, sent := unread[key]
-				if !sent || m.For != "" && from == (instanceKey{g, inst}) {
-					t.Fatalf("step %d: %s (agent %q) reads %+v, sent by %+v: read before, not theirs, or their own", step, g, inst, m, from)
-				}
-				delete(unread, key)
+			msgs, left := take(now, g, inst)
+			if left > 0 && len(msgs) == 0 {
+				t.Fatalf("step %d: %s got no message with %d left", step, g, left)
 			}
+			read(step, instanceKey{g, inst}, msgs)
 		case 15: // a conversation starts, maybe one that ran in another process before
 			sid, inst := r.session(), r.instance()
 			if err = s.ResumeSession(now, g, sid, inst); err == nil {
+				s.StartConversation(now, g, inst, sid, []string{"startup", "resume", "clear", "compact"}[r.pick(4)])
 				err = s.StartSession(now, g, sid, inst, "claude", r.branch())
+			}
+		case 19: // set_role
+			inst := r.instance()
+			_, err = s.SetRole(now, RoleRequest{Guest: g, Instance: inst, Name: []string{"tester", "reviewer"}[r.pick(2)], ReadOnly: r.next()%4 == 0, Watch: r.flag()})
+			if !s.KnownInstance(g, inst) && errors.Is(err, ErrInvalidRequest) {
+				err = nil
+			}
+		case 20: // mora agent role --drop, or mora role drop
+			by := r.instance()
+			_, err = s.DropRole(now, g, by, []string{"", "claude 1", "claude 2", "bob (claude 1)", "tester"}[r.pick(5)])
+			if errors.Is(err, ErrInvalidRequest) { // names no session, or a role several have
+				err = nil
+			}
+			if by == "" && err == nil {
+				clear(locked) // the user may lift a read-only mark
+			}
+		case 21: // mora agent listen
+			k := instanceKey{g, r.instance()}
+			if r.next()%4 == 0 {
+				tickets[k] = 0 // a new command
+			}
+			var res ListenResult
+			if res, err = s.Listen(now, g, k.id, tickets[k]); err != nil {
+				break
+			}
+			tickets[k] = res.Ticket
+			read(step, k, res.Messages)
+			for _, m := range res.Messages {
+				if !m.Own {
+					t.Fatalf("step %d: %v was started with a teammate's message %+v", step, k, m)
+				}
+			}
+			for _, f := range res.Finished {
+				if told[k] == nil {
+					told[k] = map[string]bool{}
+				}
+				if f.By == s.agentName(k.guest, k.id) || f.Commit != "" && told[k][f.Commit] {
+					t.Fatalf("step %d: %v was started for its own work, or twice for the same: %+v", step, k, f)
+				}
+				told[k][f.Commit] = true
+			}
+		}
+		// Only its user lifts a read-only mark: by dropping it (20), or by ending
+		// its conversation (9, 11, 15).
+		for k, name := range locked {
+			if role := s.roles[k]; op != 9 && op != 11 && op != 15 && (role == nil || role.Name != name || !role.ReadOnly) {
+				t.Fatalf("step %d, op %d, guest %s: the read-only role %q of %v became %+v", step, op, g, name, k, role)
 			}
 		}
 		if err != nil && !isAllowed(err) {
@@ -311,9 +382,35 @@ func invariantViolation(s *State, now time.Time) string {
 			return fmt.Sprintf("task of %s belongs to unlabelled agent %s", k.guest, k.id)
 		}
 	}
+	for k, r := range s.roles {
+		switch {
+		case s.guests[k.guest] == nil:
+			return fmt.Sprintf("unknown guest %s has a role", k.guest)
+		case k.id == "" || s.instances[k] == "":
+			return fmt.Sprintf("a role of %s belongs to no known agent: %q", k.guest, k.id)
+		case r.Guest != k.guest || r.Instance != k.id:
+			return fmt.Sprintf("role of %s (agent %q) filed under %s (agent %q)", r.Guest, r.Instance, k.guest, k.id)
+		case r.Name == "" || len([]rune(r.Name)) > s.cfg.MaxRoleNameLen:
+			return fmt.Sprintf("%s has the role %q", k.guest, r.Name)
+		case !r.ReadOnly && !r.Deadline.After(now):
+			return fmt.Sprintf("expired role of %s survived", k.guest)
+		case len(r.work) > s.cfg.MaxFinished || !r.Watch && len(r.work) > 0:
+			return fmt.Sprintf("the %s (watching: %v) of %s keeps %d pieces of work", r.Name, r.Watch, k.guest, len(r.work))
+		case r.ticket > s.lastTicket:
+			return fmt.Sprintf("the %s of %s listens with ticket %d, and the last one given was %d", r.Name, k.guest, r.ticket, s.lastTicket)
+		}
+	}
+	for k := range s.released {
+		if s.guests[k.guest] == nil {
+			return fmt.Sprintf("files released by unknown guest %s are kept", k.guest)
+		}
+	}
 	for id, g := range s.guests {
 		if len(g.sent) > s.cfg.MessageQuota {
 			return fmt.Sprintf("%s has sent %d messages, over the quota", id, len(g.sent))
+		}
+		if len(g.starts) > s.cfg.StartQuota {
+			return fmt.Sprintf("finished work started %s's sessions %d times, over the quota", id, len(g.starts))
 		}
 	}
 	for id, inbox := range s.inbox {
@@ -329,7 +426,7 @@ func invariantViolation(s *State, now time.Time) string {
 			switch {
 			case from[l.from.guest] > s.cfg.MaxInboxPerSender:
 				return fmt.Sprintf("%s has %d unread messages from %s", id, from[l.from.guest], l.from.guest)
-			case l.text == "" || len([]rune(l.text)) > s.cfg.MaxTextLen || l.sender == "":
+			case l.text == "" || len([]rune(l.text)) > s.cfg.MaxMessageLen || l.sender == "":
 				return fmt.Sprintf("%s has a malformed message %q from %q", id, l.text, l.sender)
 			case l.from.guest == id && l.to == "":
 				return fmt.Sprintf("%s (agent %q) left a message for themselves", id, l.from.id)

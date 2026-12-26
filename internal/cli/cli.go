@@ -55,6 +55,8 @@ type Env struct {
 	// AgentID names the running coding agent this process works for (see
 	// agentproc); nil or "" when unknown. Hooks and mora mcp send it.
 	AgentID func() string
+	// AgentAlive reports whether that agent still runs; nil when unknown.
+	AgentAlive func(id string) bool
 }
 
 func (env *Env) agentID() string {
@@ -91,7 +93,9 @@ func OSEnv() (*Env, error) {
 		IsTTY:    isTTY,
 		Color:    isTTY && colors,
 		ColorErr: errTTY && colors,
-		AgentID:  agentproc.ID,
+
+		AgentID:    agentproc.ID,
+		AgentAlive: agentproc.Alive,
 	}, nil
 }
 
@@ -111,6 +115,7 @@ func commands() []command {
 		{name: "status", summary: "show who holds which files, plans and recent changes", run: runStatus},
 		{name: "watch", summary: "follow the session's activity live", run: runWatch},
 		{name: "log", summary: "show recorded changes for a file or the session", run: runLog},
+		{name: "role", summary: "show what each agent session is for, or drop the role of one of yours", run: runRole},
 		{name: "whoami", summary: "show this clone's session", run: runWhoami},
 		{name: "doctor", summary: "check that everything is wired up", run: runDoctor},
 		{name: "install", summary: "wire an agent (claude, codex, cursor) or git hooks to the session", run: runInstall},
@@ -141,8 +146,10 @@ func agentCommands() []command {
 		{name: "check", summary: "say whether editing files would be allowed, without claiming", run: runCheck},
 		{name: "wait", summary: "return once nobody blocks the files (run it in the background)", run: runWait},
 		{name: "task", summary: "say what this session is working on", run: runTask},
-		{name: "message", summary: "leave one line for another session, or for whoever holds a file", run: runMessage},
+		{name: "message", summary: "leave a message for another session, or for whoever holds a file", run: runMessage},
 		{name: "inbox", summary: "read what other sessions left for this one", run: runInbox},
+		{name: "role", summary: "say what this session is for, so others can ask it for work", run: runAgentRole},
+		{name: "listen", summary: "return once there is work for this session's role (run it in the background)", run: runListen},
 	}
 }
 

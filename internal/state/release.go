@@ -3,6 +3,7 @@ package state
 import (
 	"cmp"
 	"fmt"
+	"maps"
 	"slices"
 	"time"
 
@@ -67,6 +68,7 @@ func (s *State) Release(now time.Time, req ReleaseRequest) (ReleaseResult, error
 	summary := s.clean(req.Summary)
 
 	var res ReleaseResult
+	done := map[InstanceID][]pathkey.Ref{} // by the agent that held the file, whoever released it
 	for _, p := range paths {
 		if req.Force {
 			for _, l := range slices.Clone(s.leases[p.Key()]) {
@@ -83,6 +85,8 @@ func (s *State) Release(now time.Time, req ReleaseRequest) (ReleaseResult, error
 			edited, since := l.Edited, l.GrantedAt
 			s.endLease(now, l, g.ID, req.Instance, summary, releaseMessage(s.who(l), p, summary))
 			res.Released = append(res.Released, p)
+			by := cmp.Or(l.Instance, req.Instance)
+			done[by] = append(done[by], p)
 			if edited {
 				res.Uncommitted = append(res.Uncommitted, p)
 			} else if r := s.latestRecord(p.Key(), g.ID, since); r != nil && r.Commit != "" && !r.Pushed {
@@ -94,6 +98,9 @@ func (s *State) Release(now time.Time, req ReleaseRequest) (ReleaseResult, error
 			s.recordLate(now, g, req.Instance, p, summary)
 			res.Recorded = append(res.Recorded, p)
 		}
+	}
+	for _, by := range slices.Sorted(maps.Keys(done)) {
+		s.letGoOf(now, instanceKey{g.ID, by}, done[by], summary)
 	}
 	return res, nil
 }
@@ -200,10 +207,11 @@ type CommitFile struct {
 
 // CommitRequest comes from the post-commit git hook.
 type CommitRequest struct {
-	Guest  GuestID
-	Sha    string
-	Branch string
-	Files  []CommitFile
+	Guest    GuestID
+	Instance InstanceID // the running agent that ran git; "" for the developer
+	Sha      string
+	Branch   string
+	Files    []CommitFile
 }
 
 // Commit attaches a commit to the guest's change records. A committed file is
@@ -215,6 +223,9 @@ func (s *State) Commit(now time.Time, req CommitRequest) ([]pathkey.Ref, error) 
 	g, err := s.guest(req.Guest)
 	if err != nil {
 		return nil, err
+	}
+	if !validInstanceID(req.Instance) {
+		return nil, fmt.Errorf("%w: bad agent instance id", ErrInvalidRequest)
 	}
 	if !validObjectID(req.Sha) {
 		return nil, ErrBadObjectID
@@ -274,6 +285,7 @@ func (s *State) Commit(now time.Time, req CommitRequest) ([]pathkey.Ref, error) 
 		Paths:   paths,
 		Message: fmt.Sprintf("%s committed %s on %s (%d files)", g.Name, shortSHA(req.Sha), branchLabel(branch), len(files)),
 	})
+	s.finish(now, instanceKey{g.ID, req.Instance}, Finished{Files: paths, Commit: shortSHA(req.Sha)})
 	return released, nil
 }
 

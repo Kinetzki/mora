@@ -30,6 +30,7 @@ func (h *Hub) handleHook(_ http.ResponseWriter, r *http.Request, m *member) (any
 		if err := h.st.ResumeSession(now, m.id, sid, inst); err != nil {
 			return nil, err
 		}
+		h.st.StartConversation(now, m.id, inst, sid, req.Source)
 	}
 	if event != "session-end" {
 		// Any hook call shows the agent is working, which keeps all its files.
@@ -55,18 +56,19 @@ func (h *Hub) handleHook(_ http.ResponseWriter, r *http.Request, m *member) (any
 		brief := briefing(h.status(m, 0), h.othersRecordsFor(m, req.Dirty), h.st.InstanceLabel(m.id, inst))
 		// The board can be long, and Cursor's adapter cuts long text at the end:
 		// what won't be said again comes first.
-		return api.HookResponse{Context: joinText(h.saidOnce(m, inst), brief, unread)}, nil
+		// A conversation can be compacted in the middle of a turn that nobody typed.
+		return api.HookResponse{Context: joinText(h.saidOnce(m, inst, req.Source != "compact"), brief, unread)}, nil
 	case "prompt":
 		if err := h.st.StartSession(now, m.id, sid, inst, req.Agent, req.Branch); err != nil {
 			return nil, err
 		}
-		return api.HookResponse{Context: joinText(noticesText(h.notices(m, channel, inst, nil, false, 10)), h.saidOnce(m, inst))}, nil
+		return api.HookResponse{Context: joinText(noticesText(h.notices(m, channel, inst, nil, false, 10)), h.saidOnce(m, inst, req.Source != api.SourceWake))}, nil
 	case "pre-edit":
 		return h.preEdit(m, req, inst)
 	case "post-edit":
 		resp, err := h.reportEdits(m, req, inst)
 		if err == nil && req.Session != "" { // mora join's own report has no agent reading it
-			resp.Context = joinText(resp.Context, h.saidOnce(m, inst))
+			resp.Context = joinText(resp.Context, h.saidOnce(m, inst, false))
 		}
 		return resp, err
 	case "shell-diff":
@@ -74,7 +76,9 @@ func (h *Hub) handleHook(_ http.ResponseWriter, r *http.Request, m *member) (any
 		// it reports for the developer rather than for this agent. It may also
 		// come from a subagent, so what is said once isn't said here: it has to
 		// reach the main conversation.
-		return h.reportEdits(m, req, "")
+		resp, err := h.reportEdits(m, req, "")
+		resp.Context = joinText(h.readOnlyShellText(m, req), resp.Context)
+		return resp, err
 	case "stop":
 		return api.HookResponse{}, h.snapshot(m, req)
 	case "session-end":
@@ -99,6 +103,9 @@ func (h *Hub) preEdit(m *member, req api.HookRequest, inst state.InstanceID) (ap
 	if len(paths) == 0 {
 		return api.HookResponse{Context: unusable}, nil
 	}
+	if reason := h.readOnlyReason(m, inst); reason != "" {
+		return api.HookResponse{Deny: true, Reason: joinText("mora: this edit is denied: "+reason, h.saidOnce(m, inst, false))}, nil
+	}
 	res, err := h.st.Claim(h.cfg.Now(), state.ClaimRequest{
 		Guest:    m.id,
 		Session:  state.SessionID(req.Session),
@@ -113,17 +120,20 @@ func (h *Hub) preEdit(m *member, req api.HookRequest, inst state.InstanceID) (ap
 	}
 	results := toPathResults(res.Paths)
 	if !res.Granted {
-		return api.HookResponse{Deny: true, Reason: joinText(denyReason(results), unusable, h.saidOnce(m, inst)), Paths: results}, nil
+		return api.HookResponse{Deny: true, Reason: joinText(denyReason(results), unusable, h.saidOnce(m, inst, false)), Paths: results}, nil
 	}
 	notices := h.notices(m, sessionChannel(req.Session), inst, paths, true, 5)
-	return api.HookResponse{Context: joinText(warningsText(results), unusable, noticesText(notices), h.saidOnce(m, inst)), Paths: results}, nil
+	return api.HookResponse{Context: joinText(warningsText(results), unusable, noticesText(notices), h.saidOnce(m, inst, false)), Paths: results}, nil
 }
 
 // saidOnce tells the agent inst who waits for files it holds, and gives it the
 // messages other sessions left for it. Neither is ever repeated, so call it
-// only for a reply that agent's main conversation reads.
-func (h *Hub) saidOnce(m *member, inst state.InstanceID) string {
-	return joinText(wantedText(h.st.TakeWanted(h.cfg.Now(), m.id, inst)), inboxText(h.inbox(m, inst)))
+// only for a reply that agent's main conversation reads. userHere says that its
+// user started this turn (see inbox).
+func (h *Hub) saidOnce(m *member, inst state.InstanceID, userHere bool) string {
+	now := h.cfg.Now()
+	role, _ := h.st.RoleOf(now, m.id, inst)
+	return joinText(wantedText(h.st.TakeWanted(now, m.id, inst)), inboxText(h.inbox(m, inst, userHere), role.Role))
 }
 
 func (h *Hub) reportEdits(m *member, req api.HookRequest, inst state.InstanceID) (api.HookResponse, error) {

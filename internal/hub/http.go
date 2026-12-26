@@ -33,6 +33,8 @@ func (h *Hub) Handler() http.Handler {
 	mux.HandleFunc("POST /v1/release", h.authed(h.handleRelease))
 	mux.HandleFunc("POST /v1/plan", h.authed(h.handlePlan))
 	mux.HandleFunc("POST /v1/task", h.authed(h.handleTask))
+	mux.HandleFunc("POST /v1/role", h.authed(h.handleRole))
+	mux.HandleFunc("POST /v1/listen", h.authed(h.handleListen))
 	mux.HandleFunc("POST /v1/message", h.authed(h.handleMessage))
 	mux.HandleFunc("POST /v1/inbox", h.authed(h.handleInbox))
 	mux.HandleFunc("GET /v1/log", h.authed(h.handleLog))
@@ -181,7 +183,7 @@ func classify(err error) (int, string) {
 		return http.StatusRequestEntityTooLarge, api.ErrorCodeBadRequest
 	case errors.Is(err, state.ErrUnknownGuest):
 		return http.StatusUnauthorized, api.ErrorCodeUnauthorized
-	case errors.Is(err, state.ErrNotAdmin):
+	case errors.Is(err, state.ErrNotAdmin), errors.Is(err, state.ErrRoleLocked), errors.Is(err, state.ErrNotYourRole), errors.Is(err, errReadOnly):
 		return http.StatusForbidden, api.ErrorCodeForbidden
 	case errors.Is(err, state.ErrUnknownRecord), errors.Is(err, state.ErrNoRecipient):
 		return http.StatusNotFound, api.ErrorCodeNotFound

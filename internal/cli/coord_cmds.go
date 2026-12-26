@@ -104,6 +104,11 @@ func renderStatus(env *Env, st api.StatusResponse) {
 		printTable(env.Stdout, rows)
 		printf(env, "\n")
 	}
+	if len(st.Roles) > 0 {
+		printf(env, "%s\n", s.bold("Roles:"))
+		printTable(env.Stdout, roleRows(s, st))
+		printf(env, "\n")
+	}
 	if len(st.Leases) == 0 {
 		printf(env, "Nobody holds any file.\n")
 	} else {
@@ -196,8 +201,10 @@ func claimOrCheck(ctx context.Context, env *Env, files []string, req api.ClaimRe
 		return err
 	}
 	req.Branch = repo.Branch()
+	c := sess.Client(requestTimeout)
+	c.Agent = env.agentID() // the claim is the developer's, but an agent with a read-only role gets none
 	var resp api.ClaimResponse
-	if err := sess.Client(requestTimeout).Do(ctx, http.MethodPost, "/v1/claim", req, &resp); err != nil {
+	if err := c.Do(ctx, http.MethodPost, "/v1/claim", req, &resp); err != nil {
 		return err
 	}
 	return reportClaim(ctx, env, sess, repo, resp, req.Branch, req.DryRun, asJSON)

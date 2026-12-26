@@ -91,10 +91,11 @@ type Board struct {
 	Leases  []LeaseInfo // ordered by path, then holder name
 	Plans   []Plan      // ordered by guest name
 	Tasks   []TaskInfo  // ordered by guest name, then agent label
+	Roles   []RoleInfo  // ordered by guest name, then agent label
 	Records []Record    // newest first
 }
 
-// Board returns the current leases, plans, tasks and up to recordLimit recent
+// Board returns the current leases, plans, tasks, roles and up to recordLimit recent
 // unsettled change records.
 func (s *State) Board(now time.Time, recordLimit int) Board {
 	s.advance(now)
@@ -129,6 +130,7 @@ func (s *State) Board(now time.Time, recordLimit int) Board {
 	}
 	slices.SortFunc(b.Plans, func(x, y Plan) int { return strings.Compare(x.Name, y.Name) })
 	b.Tasks = s.taskInfos(now)
+	b.Roles = s.roleInfos(now)
 	b.Records = s.recentRecords("", recordLimit, false)
 	return b
 }

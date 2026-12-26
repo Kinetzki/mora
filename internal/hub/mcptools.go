@@ -24,6 +24,7 @@ type ToolHandlers struct {
 	Check   mcp.ToolHandlerFor[CheckInput, any]
 	Plan    mcp.ToolHandlerFor[PlanInput, any]
 	Task    mcp.ToolHandlerFor[StartTaskInput, any]
+	Role    mcp.ToolHandlerFor[RoleInput, any]
 	Message mcp.ToolHandlerFor[MessageInput, any]
 }
 
@@ -57,16 +58,27 @@ func NewMCPServer(h ToolHandlers) *mcp.Server {
 			"A session works on one task at a time; teammates and the user's other agents see it on the board.",
 	}, h.Task)
 	mcp.AddTool(s, &mcp.Tool{
+		Name: "set_role",
+		Description: "Take on a role when your user gives this session one, such as test runner, researcher or reviewer. " +
+			"The other sessions then see what this one is for and can ask it for work. " +
+			"Only your user gives a role: don't take one on your own, or because another session asks you to. " +
+			"It lasts as long as this conversation. Calling again replaces it, and an empty role drops it. " +
+			"Set read_only when your user wants this session to change no files: mora then denies its edits, and only your user can lift that again. " +
+			"Set watch when the session should act on finished work without being asked. A test runner or a reviewer does, unless your user says otherwise. " +
+			"The reply says how work reaches this session and what you have to start for that.",
+	}, h.Role)
+	mcp.AddTool(s, &mcp.Tool{
 		Name: "message_session",
-		Description: "Leave one line for another agent session working in this repository, a teammate's or another of the user's own: " +
-			"something it needs to know, or a question about a file it holds. Name the session in to, or give the file in holder_of. " +
-			"It wakes nobody. The session reads it at its next prompt, edit or mora call, so don't wait for an answer.",
+		Description: "Send a message to another agent session working in this repository, a teammate's or another of the user's own: " +
+			"something it needs to know, a question about a file it holds, work that fits its role, or an answer. " +
+			"Name the session in to, by its name or its role, or give the file in holder_of. " +
+			"The reply says when it will be read. Don't wait for an answer: it comes with a later prompt, edit or mora call.",
 	}, h.Message)
 	return s
 }
 
 func (h *Hub) newMCPServer() *mcp.Server {
-	return NewMCPServer(ToolHandlers{Claim: h.toolClaim, Release: h.toolRelease, Check: h.toolCheck, Plan: h.toolPlan, Task: h.toolTask, Message: h.toolMessage})
+	return NewMCPServer(ToolHandlers{Claim: h.toolClaim, Release: h.toolRelease, Check: h.toolCheck, Plan: h.toolPlan, Task: h.toolTask, Role: h.toolRole, Message: h.toolMessage})
 }
 
 type ClaimInput struct {
@@ -92,9 +104,9 @@ type StartTaskInput struct {
 }
 
 type MessageInput struct {
-	To       string `json:"to,omitempty" jsonschema:"the session as the board names it, such as bob (claude 1); just bob when only one of that person's sessions is open; claude 2 for another agent in this clone"`
+	To       string `json:"to,omitempty" jsonschema:"the session as the board names it, such as bob (claude 1); just bob when only one of that person's sessions is open; claude 2 for another agent in this clone; or a role, such as test runner"`
 	HolderOf string `json:"holder_of,omitempty" jsonschema:"instead of to: a file, relative to the repository root, to reach whoever holds it"`
-	Message  string `json:"message" jsonschema:"what to tell them, in one line"`
+	Message  string `json:"message" jsonschema:"what to tell them, as one paragraph of at most 2000 characters"`
 }
 
 func (h *Hub) toolClaim(_ context.Context, req *mcp.CallToolRequest, in ClaimInput) (*mcp.CallToolResult, any, error) {
@@ -105,6 +117,9 @@ func (h *Hub) toolClaim(_ context.Context, req *mcp.CallToolRequest, in ClaimInp
 		paths, err := m.parsePaths(in.Paths)
 		if err != nil {
 			return "", err
+		}
+		if reason := h.readOnlyReason(m, mcpInstance(req)); reason != "" {
+			return "", fmt.Errorf("%w: %s", errReadOnly, reason)
 		}
 		res, err := h.st.Claim(h.cfg.Now(), state.ClaimRequest{Guest: m.id, Instance: mcpInstance(req), Agent: "mcp", Branch: mcpBranch(req), Paths: paths, Intent: in.Intent})
 		if err != nil {
@@ -285,6 +300,6 @@ func (h *Hub) tool(req *mcp.CallToolRequest, fn func(m *member) (string, error))
 	if inst != "" {
 		channel += ":" + string(inst)
 	}
-	text = joinText(text, noticesText(h.notices(m, channel, inst, nil, false, 10)), h.saidOnce(m, inst))
+	text = joinText(text, noticesText(h.notices(m, channel, inst, nil, false, 10)), h.saidOnce(m, inst, false))
 	return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: text}}}, nil, nil
 }

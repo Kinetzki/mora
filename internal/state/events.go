@@ -23,6 +23,7 @@ const (
 	EventFileAvailable    EventType = "FILE_AVAILABLE"
 	EventFileWanted       EventType = "FILE_WANTED"
 	EventMessageSent      EventType = "MESSAGE_SENT"
+	EventRoleUpdated      EventType = "ROLE_UPDATED"
 	EventGuestJoined      EventType = "GUEST_JOINED"
 	EventGuestLeft        EventType = "GUEST_LEFT"
 )

@@ -51,6 +51,29 @@ func TestFind(t *testing.T) {
 	}
 }
 
+func TestAlive(t *testing.T) {
+	self := proc{pid: 300, ppid: 100, name: "mora", start: 30}
+	claude := proc{pid: 100, ppid: 1, name: "claude", start: 10}
+	for name, tt := range map[string]struct {
+		id    string
+		procs []proc
+		want  bool
+	}{
+		"running":                       {"claude:100:10", []proc{self, claude}, true},
+		"gone":                          {"claude:100:10", []proc{self}, false},
+		"its pid is another process's":  {"claude:100:10", []proc{self, {pid: 100, name: "notepad", start: 99}}, false},
+		"start time not readable now":   {"claude:100:10", []proc{self, {pid: 100, name: "claude"}}, true},
+		"start time was never known":    {"claude:100:0", []proc{self, claude}, true},
+		"nothing can be looked up":      {"claude:100:10", nil, true},
+		"no agent is known":             {"", []proc{self}, true},
+		"an id that isn't one of these": {"claude:x:10", []proc{self}, true},
+	} {
+		if got := alive(table(tt.procs...), self.pid, tt.id); got != tt.want {
+			t.Errorf("%s: alive = %v, want %v", name, got, tt.want)
+		}
+	}
+}
+
 func TestProgram(t *testing.T) {
 	for in, want := range map[string]string{
 		`C:\x\claude.exe`:        "claude",
@@ -72,5 +95,8 @@ func TestIDOnThisMachine(t *testing.T) {
 	}
 	if strings.Count(id, ":") != 2 || id != ID() {
 		t.Fatalf("ID = %q; want a stable program:pid:start", id)
+	}
+	if !Alive(id) || Alive(id+"1") {
+		t.Fatalf("Alive(%q) = %v, and with another start time %v; want true and false", id, Alive(id), Alive(id+"1"))
 	}
 }

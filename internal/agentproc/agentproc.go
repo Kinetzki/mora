@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 )
 
@@ -50,6 +51,24 @@ func find(lookup func(pid int) (proc, bool), self int) string {
 		child = p
 	}
 	return ""
+}
+
+// Alive reports whether the agent an ID names still runs. When it can't tell,
+// it says that it does.
+func Alive(id string) bool { return alive(newLookup(), os.Getpid(), id) }
+
+func alive(lookup func(pid int) (proc, bool), self int, id string) bool {
+	parts := strings.Split(id, ":")
+	if _, ok := lookup(self); !ok || len(parts) != 3 {
+		return true
+	}
+	pid, err := strconv.Atoi(parts[1])
+	if err != nil {
+		return true
+	}
+	p, ok := lookup(pid)
+	start := strconv.FormatInt(p.start, 10)
+	return ok && (start == parts[2] || p.start == 0 || parts[2] == "0") // another start time: the pid was reused
 }
 
 // program turns an executable name into a short id-safe word: "claude" for

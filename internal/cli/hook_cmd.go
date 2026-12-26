@@ -114,7 +114,7 @@ func (r *hookRun) handle(event adapters.Event) adapters.Output {
 		resp, err := r.call("session-start", api.HookRequest{Branch: r.repo.Branch(), Dirty: capPaths(dirty), Source: r.in.Source}, hookTimeout)
 		return adapters.Output{Context: joinLines(resp.Context, r.failure(err))}
 	case adapters.Prompt:
-		resp, err := r.call("prompt", api.HookRequest{Branch: r.repo.Branch()}, hookTimeout)
+		resp, err := r.call("prompt", api.HookRequest{Branch: r.repo.Branch(), Source: r.in.Source}, hookTimeout)
 		return adapters.Output{Context: joinLines(resp.Context, r.failure(err))}
 	case adapters.PreEdit:
 		return r.preEdit()

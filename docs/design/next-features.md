@@ -386,7 +386,7 @@ A1 to A22 are accepted (D8). A23 to A27 came with B5 and are not confirmed. A7 a
 | A21 | A wait still lapses 15 min after the denial if the agent has not stopped by then | long turns are not woken |
 | A22 | Files denied together wake the agent once, when all are free | a later start than possible |
 | A23 | 20 messages sent per person in 30 minutes; 20 unread per person, 5 of them from one sender | too low: agents are refused; too high: two agents run up usage |
-| A24 | A message is one line of up to 500 characters, and five come with one reply | long explanations need several |
+| A24 | A message is one line of up to 500 characters, and five come with one reply. [session-roles.md](session-roles.md) raised that to 2,000 characters, and at most 6,000 in one reply | long explanations need several |
 | A25 | A message for a session that has ended, or left it unread for 30 minutes, goes to another of that person's sessions | the wrong window reads it, or it comes late |
 | A26 | Messages show in `mora watch` to the sender's and the reader's person only | the host can't follow what guests' agents say to each other |
 | A27 | A message to several holders of one file, possible in `warn` mode, goes to all of them or, when one is at a limit, to none | one full inbox stops the others' |

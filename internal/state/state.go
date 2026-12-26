@@ -59,10 +59,13 @@ type State struct {
 	waiters    map[string]map[waiter]wait // path key -> agents denied it
 	stalemates map[string]time.Time       // reported cycles, so each is reported once
 	inbox      map[GuestID][]letter       // unread messages, oldest first
+	roles      map[instanceKey]*Role      // what each running agent is for, when its user gave it a role
+	released   map[instanceKey][]string   // files an agent let go while it still holds others
 	cursors    map[cursorKey]uint64
 	feed       *feed
 	lastLease  uint64
 	lastRecord uint64
+	lastTicket uint64 // of the commands that wait for work
 }
 
 // New returns an empty session model.
@@ -79,6 +82,8 @@ func New(cfg Config) *State {
 		waiters:    map[string]map[waiter]wait{},
 		stalemates: map[string]time.Time{},
 		inbox:      map[GuestID][]letter{},
+		roles:      map[instanceKey]*Role{},
+		released:   map[instanceKey][]string{},
 		cursors:    map[cursorKey]uint64{},
 		feed:       newFeed(cfg.EventBuffer, cfg.EventQuotaPerGuest),
 	}
@@ -110,7 +115,10 @@ func (s *State) expireSessions(now time.Time) {
 		delete(s.sessions, k)
 		agentGone := sess.Instance != "" && !s.instanceActive(k.guest, sess.Instance)
 		if agentGone {
-			delete(s.tasks, instanceKey{k.guest, sess.Instance})
+			gone := instanceKey{k.guest, sess.Instance}
+			delete(s.tasks, gone)
+			delete(s.released, gone)
+			s.endRole(now, gone, "", "", "its session ended")
 		}
 		for _, l := range s.leasesOf(k.guest) {
 			_, attached := l.Sessions[k.id]
@@ -172,6 +180,7 @@ func shortDur(d time.Duration) string {
 func (s *State) expireSoftState(now time.Time) {
 	maps.DeleteFunc(s.plans, func(_ GuestID, p *Plan) bool { return !now.Before(p.Deadline) })
 	maps.DeleteFunc(s.tasks, func(_ instanceKey, t *Task) bool { return !now.Before(t.Deadline) })
+	s.expireRoles(now)
 	for key, ws := range s.waiters {
 		maps.DeleteFunc(ws, func(_ waiter, w wait) bool { return !now.Before(w.at.Add(s.cfg.WaiterTTL)) })
 		if len(ws) == 0 {

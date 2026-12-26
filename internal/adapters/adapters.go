@@ -52,7 +52,9 @@ type Input struct {
 	// Subagent is set when the tool call comes from a subagent the agent
 	// spawned, which shares its parent's process and so its identity at the hub.
 	Subagent bool
-	Source   string // SessionStart: why the conversation started (startup, resume, clear, compact)
+	// Source says what a SessionStart began with (startup, resume, clear,
+	// compact), or that nobody typed a Prompt (api.SourceWake).
+	Source string
 }
 
 // Output is mora's verdict for the agent.

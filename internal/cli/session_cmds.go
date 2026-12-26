@@ -116,7 +116,8 @@ func runHost(ctx context.Context, env *Env, args []string) error {
 	}
 
 	publicURL := fmt.Sprintf("http://%s:%d", ip, actualPort)
-	h := hub.New(hub.Config{State: cfg, RepoFingerprint: fingerprint, IntegrationBranch: *integration, PublicURL: publicURL})
+	h := hub.New(hub.Config{State: cfg, RepoFingerprint: fingerprint, IntegrationBranch: *integration, PublicURL: publicURL,
+		Now: func() time.Time { return env.Now().Round(0) }})
 	token, err := h.AddHost(*name, repo.Root)
 	if err != nil {
 		closeAll(listeners)

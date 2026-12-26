@@ -133,8 +133,8 @@ func TestMessageSessionTool(t *testing.T) {
 		"yourself":      {map[string]any{"to": "bob (claude 1)", "message": "hi"}, "no other session here"},
 		"no address":    {map[string]any{"message": "hi"}, "give either the session"},
 		"two addresses": {map[string]any{"to": "alice", "holder_of": "src/api.ts", "message": "hi"}, "give either the session"},
-		"empty":         {map[string]any{"to": "alice", "message": " "}, "1 to 500 characters"},
-		"too long":      {map[string]any{"to": "alice", "message": strings.Repeat("a", 501)}, "this one has 501"},
+		"empty":         {map[string]any{"to": "alice", "message": " "}, "1 to 2000 characters"},
+		"too long":      {map[string]any{"to": "alice", "message": strings.Repeat("a", 2001)}, "this one has 2001"},
 		"bad path":      {map[string]any{"holder_of": "../../etc/passwd", "message": "hi"}, "invalid repo-relative path"},
 		"free file":     {map[string]any{"holder_of": "src/free.ts", "message": "hi"}, "nobody holds src/free.ts"},
 	} {
@@ -224,7 +224,7 @@ func TestInboxText(t *testing.T) {
 	got := inboxText(api.InboxResponse{More: 2, Messages: []api.Message{
 		{From: "bob (claude 1)", Text: `use "v2"`, AgeSecs: 30},
 		{From: "carol", For: "claude 2", Path: "src/api.ts", Text: "done with it?", AgeSecs: 3 * 3600},
-	}})
+	}}, "")
 	for _, want := range []string{
 		`- bob (claude 1), under a minute ago: "use 'v2'"` + "\n",
 		`- carol, 3h00m ago, about src/api.ts, meant for your user's other agent claude 2, which hasn't read it: "done with it?"` + "\n",
@@ -235,7 +235,7 @@ func TestInboxText(t *testing.T) {
 			t.Errorf("text lacks %q:\n%s", want, got)
 		}
 	}
-	if got := inboxText(api.InboxResponse{}); got != "" {
+	if got := inboxText(api.InboxResponse{}, ""); got != "" {
 		t.Errorf("an empty inbox says %q", got)
 	}
 }

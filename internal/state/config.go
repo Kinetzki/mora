@@ -39,6 +39,10 @@ type Config struct {
 	MessageWait   time.Duration // how long a message waits for the session it names before the person's other sessions get it
 	MessageWindow time.Duration // the time MessageQuota is counted over
 
+	ListenFor   time.Duration // how long after it last asked for work a session counts as listening
+	StartQuiet  time.Duration // nothing new may have been finished for this long before a watching session starts, so a release and its commit start it once
+	StartWindow time.Duration // the time StartQuota is counted over
+
 	CrossBranch CrossBranchMode
 	Shared      pathkey.Patterns // files nobody can hold; teammates are told of changes instead
 
@@ -54,6 +58,11 @@ type Config struct {
 	MaxInboxPerSender  int // how many of those may come from one guest
 	MessageQuota       int // messages one guest's sessions may send within MessageWindow
 	MessagesPerReply   int // unread messages handed over at once; the rest follow with the next reply
+	MaxMessageLen      int // runes in one message
+	MaxReplyLen        int // runes of message text handed over at once, though always one message: Cursor drops a long text whole
+	MaxRoleNameLen     int // runes
+	MaxFinished        int // finished pieces of work kept for one watching session
+	StartQuota         int // how often finished work may start one guest's sessions within StartWindow, so two that watch can't keep each other going
 }
 
 // DefaultConfig returns the defaults from the approved design.
@@ -70,6 +79,10 @@ func DefaultConfig() Config {
 		MessageWait:   30 * time.Minute,
 		MessageWindow: 30 * time.Minute,
 
+		ListenFor:   10 * time.Second,
+		StartQuiet:  30 * time.Second,
+		StartWindow: 30 * time.Minute,
+
 		CrossBranch: CrossBranchDeny,
 		Shared:      pathkey.MustParsePatterns(DefaultShared...),
 
@@ -85,5 +98,10 @@ func DefaultConfig() Config {
 		MaxInboxPerSender:  5,
 		MessageQuota:       20,
 		MessagesPerReply:   5,
+		MaxMessageLen:      2000,
+		MaxReplyLen:        6000,
+		MaxRoleNameLen:     40,
+		MaxFinished:        20,
+		StartQuota:         10,
 	}
 }

@@ -102,12 +102,12 @@ func TestWhoAMessageIsFor(t *testing.T) {
 		want    Recipient
 		wantErr string
 	}{
-		"a person with one session":      {"alice", alice1, "bob", Recipient{"bob (codex 1)", true}, ""},
-		"a person with none":             {"alice", alice1, "Carol", Recipient{"carol", false}, ""},
-		"another of your own agents":     {"alice", alice1, "claude 2", Recipient{"alice (claude 2)", true}, ""},
-		"your one other agent, by name":  {"alice", alice1, "alice", Recipient{"alice (claude 2)", true}, ""},
-		"from someone without an agent":  {"carol", "", "bob (codex 1)", Recipient{"bob (codex 1)", true}, ""},
-		"spaces and escapes around it":   {"alice", alice1, " \x1b[31mbob\n", Recipient{"bob (codex 1)", true}, ""},
+		"a person with one session":      {"alice", alice1, "bob", Recipient{Name: "bob (codex 1)", Open: true}, ""},
+		"a person with none":             {"alice", alice1, "Carol", Recipient{Name: "carol"}, ""},
+		"another of your own agents":     {"alice", alice1, "claude 2", Recipient{Name: "alice (claude 2)", Open: true, Own: true}, ""},
+		"your one other agent, by name":  {"alice", alice1, "alice", Recipient{Name: "alice (claude 2)", Open: true, Own: true}, ""},
+		"from someone without an agent":  {"carol", "", "bob (codex 1)", Recipient{Name: "bob (codex 1)", Open: true}, ""},
+		"spaces and escapes around it":   {"alice", alice1, " \x1b[31mbob\n", Recipient{Name: "bob (codex 1)", Open: true}, ""},
 		"a person with several sessions": {"bob", bob1, "alice", Recipient{}, none + `alice has several sessions open. Name one: alice (claude 1), working on "bid validation"; alice (claude 2)`},
 		"your own label from elsewhere":  {"bob", bob1, "claude 2", Recipient{}, none + `no other session here is called "claude 2". There is: alice (claude 1), working on "bid validation"; alice (claude 2); carol`},
 		"nobody of that name":            {"alice", alice1, "dave", Recipient{}, none + `no other session here is called "dave". There is: alice (claude 2); bob (codex 1); carol`},
@@ -143,19 +143,19 @@ func TestAMessageToWhoeverHoldsTheFile(t *testing.T) {
 		return f.s.SendMessage(f.now, MessageRequest{Guest: GuestID(guest), Instance: inst, HolderOf: refs(file)[0], Text: "done with it?"})
 	}
 
-	if sent, err := send("bob", bob1, "API.ts"); err != nil || !slices.Equal(sent, []Recipient{{"alice (claude 2)", true}}) {
+	if sent, err := send("bob", bob1, "API.ts"); err != nil || !slices.Equal(sent, []Recipient{{Name: "alice (claude 2)", Open: true}}) {
 		t.Fatalf("to the holder: %+v, %v", sent, err)
 	}
 	f.wantInbox("alice", alice1)
 	if msgs, _ := f.s.TakeMessages(f.now, "alice", alice2); len(msgs) != 1 || msgs[0].Path != "API.ts" {
 		t.Fatalf("the holder reads %+v, want the file named", msgs)
 	}
-	if sent, err := send("alice", alice1, "api.ts"); err != nil || !slices.Equal(sent, []Recipient{{"alice (claude 2)", true}}) {
+	if sent, err := send("alice", alice1, "api.ts"); err != nil || !slices.Equal(sent, []Recipient{{Name: "alice (claude 2)", Open: true, Own: true}}) {
 		t.Fatalf("to your other window: %+v, %v", sent, err)
 	}
 
 	// No agent is named on a file the developer holds, so any of theirs may answer.
-	if sent, err := send("bob", bob1, "own.ts"); err != nil || !slices.Equal(sent, []Recipient{{"alice", true}}) {
+	if sent, err := send("bob", bob1, "own.ts"); err != nil || !slices.Equal(sent, []Recipient{{Name: "alice", Open: true}}) {
 		t.Fatalf("to the developer: %+v, %v", sent, err)
 	}
 	f.wantInbox("alice", alice1, "bob (codex 1): done with it?")
@@ -171,7 +171,7 @@ func TestAMessageToWhoeverHoldsTheFile(t *testing.T) {
 	if l := f.lease("alice", "api.ts"); l == nil || !l.Parked {
 		t.Fatalf("lease = %+v, want it parked", l)
 	}
-	if sent, err := send("bob", bob1, "api.ts"); err != nil || !slices.Equal(sent, []Recipient{{"alice", true}}) {
+	if sent, err := send("bob", bob1, "api.ts"); err != nil || !slices.Equal(sent, []Recipient{{Name: "alice", Open: true}}) {
 		t.Fatalf("a parked file: %+v, %v; want any of alice's sessions told", sent, err)
 	}
 }
@@ -338,8 +338,8 @@ func TestMessageText(t *testing.T) {
 	}{
 		"several lines become one":   {"renamed it\n\n  - see  auth.ts\t", "renamed it - see auth.ts"},
 		"escapes and invisible ones": {"\x1b[2Jdone\xe2\x80\xae \x07now", "done now"},
-		"as long as allowed":         {strings.Repeat("\xc3\xa9", 500), strings.Repeat("\xc3\xa9", 500)},
-		"too long":                   {strings.Repeat("a", 501), ""},
+		"as long as allowed":         {strings.Repeat("\xc3\xa9", 2000), strings.Repeat("\xc3\xa9", 2000)},
+		"too long":                   {strings.Repeat("a", 2001), ""},
 		"empty":                      {"", ""},
 		"nothing left once cleaned":  {" \n\x1b[0m\xe2\x80\x8b", ""},
 	}
@@ -347,7 +347,7 @@ func TestMessageText(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			_, err := f.s.SendMessage(f.now, MessageRequest{Guest: "bob", Instance: bob1, To: "alice (claude 1)", Text: tt.text})
 			if tt.want == "" {
-				if !errors.Is(err, ErrInvalidRequest) || !strings.Contains(err.Error(), "1 to 500 characters") {
+				if !errors.Is(err, ErrInvalidRequest) || !strings.Contains(err.Error(), "1 to 2000 characters") {
 					t.Fatalf("err = %v, want it refused with the limit", err)
 				}
 				return

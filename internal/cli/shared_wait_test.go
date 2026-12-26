@@ -121,9 +121,13 @@ type waitResult struct {
 }
 
 func startWait(p *person, args ...string) <-chan waitResult {
+	return inBackground(p, append([]string{"agent", "wait"}, args...)...)
+}
+
+func inBackground(p *person, args ...string) <-chan waitResult {
 	done := make(chan waitResult, 1)
 	go func() {
-		code, out, errOut := p.run("", append([]string{"agent", "wait"}, args...)...)
+		code, out, errOut := p.run("", args...)
 		done <- waitResult{code, out, errOut}
 	}()
 	return done
@@ -135,7 +139,7 @@ func waitFor(t *testing.T, done <-chan waitResult) waitResult {
 	case r := <-done:
 		return r
 	case <-time.After(20 * time.Second):
-		t.Fatal("mora agent wait didn't return")
+		t.Fatal("the command in the background didn't return")
 		return waitResult{}
 	}
 }

@@ -188,7 +188,58 @@ type TaskResponse struct {
 	Notices  Notices  `json:"notices"`
 }
 
-// MessageRequest sends one line to another agent session: To names it, or
+// RoleRequest gives the calling agent's session a role in place of any it has.
+// With no Role it drops one: the caller's own, or that of the session Target
+// names.
+type RoleRequest struct {
+	Role     string `json:"role,omitempty"`
+	About    string `json:"about,omitempty"`
+	ReadOnly bool   `json:"readOnly,omitempty"`
+	Watch    bool   `json:"watch,omitempty"`
+	Target   string `json:"target,omitempty"`
+}
+
+type RoleResponse struct {
+	Role    string   `json:"role,omitempty"`    // the role that was given; "" when one was dropped
+	Holding []string `json:"holding,omitempty"` // files the session holds and, being read-only now, has to release
+	Text    string   `json:"text"`              // what the role means for the session, in words for its agent
+}
+
+// Role is what one of a person's running agents is for.
+type Role struct {
+	Name      string `json:"name"`
+	Instance  string `json:"instance"`        // which of their running agents, such as "claude 2"
+	Agent     string `json:"agent,omitempty"` // which coding agent that is, such as "claude"
+	Role      string `json:"role"`
+	About     string `json:"about,omitempty"`
+	ReadOnly  bool   `json:"readOnly,omitempty"` // mora denies its edits
+	Watch     bool   `json:"watch,omitempty"`    // work its user's other sessions finish starts it
+	Listening bool   `json:"listening"`          // it waits for work right now
+	Paused    bool   `json:"paused,omitempty"`   // finished work has started that user's sessions as often as it may for now
+	ForSecs   int64  `json:"forSecs"`
+}
+
+// ListenRequest is one question of the command that waits for work in the
+// background of a session with a role. Ticket is 0 in its first one, and then
+// what the last answer gave.
+type ListenRequest struct {
+	Ticket uint64 `json:"ticket"`
+}
+
+type ListenResponse struct {
+	State  string `json:"state"` // one of the Listen constants
+	Ticket uint64 `json:"ticket,omitempty"`
+	Text   string `json:"text,omitempty"` // with ListenWork: what there is to do, in words for the agent
+}
+
+const (
+	ListenWaiting    = "waiting"
+	ListenWork       = "work"
+	ListenStop       = "stop"       // the session has no role
+	ListenSuperseded = "superseded" // a newer command waits for the same session
+)
+
+// MessageRequest sends a message to another agent session: To names it, or
 // HolderOf is a file whose holder it is for. Exactly one of them is set.
 type MessageRequest struct {
 	To       string `json:"to,omitempty"`
@@ -202,8 +253,11 @@ type MessageResponse struct {
 
 // Recipient is where a message went, such as "bob (claude 1)".
 type Recipient struct {
-	Name string `json:"name"`
-	Open bool   `json:"open"` // false: no conversation is open there, so the person's next session reads it
+	Name      string `json:"name"`
+	Open      bool   `json:"open"`                // false: no conversation is open there, so the person's next session reads it
+	Role      string `json:"role,omitempty"`      // what that session is for
+	Own       bool   `json:"own,omitempty"`       // it is another of the sender's own sessions
+	Listening bool   `json:"listening,omitempty"` // it waits for work, which starts it when Own is set too
 }
 
 // InboxResponse hands the calling agent messages it hasn't read, each once.
@@ -214,6 +268,7 @@ type InboxResponse struct {
 
 type Message struct {
 	From    string `json:"from"`
+	Own     bool   `json:"own,omitempty"`  // it comes from another of the caller's user's own sessions
 	For     string `json:"for,omitempty"`  // the caller's fellow agent it was meant for, such as "claude 2"
 	Path    string `json:"path,omitempty"` // the file, when it was sent to whoever holds it
 	Text    string `json:"text"`
@@ -269,6 +324,7 @@ type StatusResponse struct {
 	Leases            []Lease  `json:"leases"`
 	Plans             []Plan   `json:"plans"`
 	Tasks             []Task   `json:"tasks"`
+	Roles             []Role   `json:"roles"`
 	Records           []Record `json:"records"`
 	Notices           Notices  `json:"notices"`
 }
@@ -288,13 +344,17 @@ type FeedResponse struct {
 type HookRequest struct {
 	Session  string            `json:"session"`
 	Agent    string            `json:"agent"`
-	Source   string            `json:"source,omitempty"` // session-start: how the conversation began, such as startup or resume
+	Source   string            `json:"source,omitempty"` // session-start: how the conversation began, such as startup or resume; prompt: SourceWake when the user didn't type it
 	Branch   string            `json:"branch,omitempty"`
 	Paths    []string          `json:"paths,omitempty"`
 	Dirty    []string          `json:"dirty,omitempty"`    // stop, session-start: files modified vs HEAD
 	Diffstat map[string]string `json:"diffstat,omitempty"` // by path
 	Complete bool              `json:"complete,omitempty"` // Dirty was not truncated
 }
+
+// SourceWake marks a prompt that no user typed: a background command of the
+// agent's ended, which started a turn.
+const SourceWake = "wake"
 
 // HookResponse tells the hook what to say to the agent. Context is plain text
 // for the agent; Deny blocks the edit with Reason.

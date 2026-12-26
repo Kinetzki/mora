@@ -48,6 +48,8 @@ var (
 	ErrUnknownRecord  = errors.New("unknown change record")
 	ErrNoRecipient    = errors.New("can't tell who this message is for")
 	ErrMessageLimit   = errors.New("message not sent")
+	ErrRoleLocked     = errors.New("this session's role is read-only, and only its user can lift that: with a new conversation, such as /clear, or with mora role drop in a terminal of their own")
+	ErrNotYourRole    = errors.New("that role belongs to another session, so only that session or its user can drop it")
 	ErrInvalidRequest = errors.New("invalid request")
 )
 
@@ -59,7 +61,8 @@ type Guest struct {
 	JoinedAt   time.Time
 	LastBranch string // used when a call, such as an MCP tool call, carries no branch
 
-	sent []time.Time // when their sessions sent messages, for Config.MessageQuota
+	sent   []time.Time // when their sessions sent messages, for Config.MessageQuota
+	starts []time.Time // when finished work started one of their sessions, for Config.StartQuota
 }
 
 // Session is one agent conversation of a guest.

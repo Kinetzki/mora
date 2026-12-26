@@ -61,6 +61,7 @@ func (h *Hub) status(m *member, recordLimit int) api.StatusResponse {
 		Leases:            toLeases(board.Leases),
 		Plans:             toPlans(board.Plans, now),
 		Tasks:             toTasks(board.Tasks),
+		Roles:             toRoles(board.Roles),
 		Records:           toRecords(board.Records),
 	}
 	for _, g := range h.st.Guests() {
@@ -87,6 +88,11 @@ func (h *Hub) handleClaim(_ http.ResponseWriter, r *http.Request, m *member) (an
 	paths, err := m.parsePaths(req.Paths)
 	if err != nil {
 		return nil, err
+	}
+	// The claim is the developer's, whichever agent runs the command. Only a
+	// read-only role follows that agent.
+	if reason := h.readOnlyReason(m, h.callingAgent(m, r)); reason != "" && !req.DryRun {
+		return nil, fmt.Errorf("%w: %s", errReadOnly, reason)
 	}
 	res, err := h.st.Claim(h.cfg.Now(), state.ClaimRequest{
 		Guest:  m.id,
@@ -268,11 +274,18 @@ func (h *Hub) message(m *member, inst state.InstanceID, req api.MessageRequest) 
 // handleInbox serves mora agent inbox. Agents with hooks or MCP don't need it:
 // their messages come with the next reply.
 func (h *Hub) handleInbox(_ http.ResponseWriter, r *http.Request, m *member) (any, error) {
-	return h.inbox(m, h.callingAgent(m, r)), nil
+	return h.inbox(m, h.callingAgent(m, r), false), nil
 }
 
-func (h *Hub) inbox(m *member, inst state.InstanceID) api.InboxResponse {
-	msgs, left := h.st.TakeMessages(h.cfg.Now(), m.id, inst)
+// inbox takes the messages the agent inst may read now. A session with a role
+// may be running while its user is away, and then a teammate's request has no
+// business there: it waits for a turn the user started (userHere).
+func (h *Hub) inbox(m *member, inst state.InstanceID, userHere bool) api.InboxResponse {
+	now, take := h.cfg.Now(), h.st.TakeMessages
+	if _, ok := h.st.RoleOf(now, m.id, inst); ok && !userHere {
+		take = h.st.TakeOwnMessages
+	}
+	msgs, left := take(now, m.id, inst)
 	return api.InboxResponse{Messages: toMessages(msgs), More: left}
 }
 
@@ -335,7 +348,7 @@ func (h *Hub) handleCommit(_ http.ResponseWriter, r *http.Request, m *member) (a
 	if len(files) == 0 {
 		return api.CommitResponse{}, nil
 	}
-	released, err := h.st.Commit(h.cfg.Now(), state.CommitRequest{Guest: m.id, Sha: req.Sha, Branch: req.Branch, Files: files})
+	released, err := h.st.Commit(h.cfg.Now(), state.CommitRequest{Guest: m.id, Instance: h.callingAgent(m, r), Sha: req.Sha, Branch: req.Branch, Files: files})
 	if err != nil {
 		return nil, err
 	}
