@@ -32,8 +32,9 @@ func (h *Hub) handleHook(_ http.ResponseWriter, r *http.Request, m *member) (any
 		}
 		h.st.StartConversation(now, m.id, inst, sid, req.Source)
 	}
-	if event != "session-end" {
-		// Any hook call shows the agent is working, which keeps all its files.
+	if event != "session-start" && event != "session-end" {
+		// Any other hook call shows the agent is working, which keeps all its
+		// files. A session that starts, resumes or compacts may wait for its user.
 		if err := h.st.AgentActive(now, m.id, inst, sid); err != nil {
 			return nil, err
 		}
@@ -62,7 +63,10 @@ func (h *Hub) handleHook(_ http.ResponseWriter, r *http.Request, m *member) (any
 		if err := h.st.StartSession(now, m.id, sid, inst, req.Agent, req.Branch); err != nil {
 			return nil, err
 		}
-		return api.HookResponse{Context: joinText(noticesText(h.notices(m, channel, inst, nil, false, 10)), h.saidOnce(m, inst, req.Source != api.SourceWake))}, nil
+		return api.HookResponse{Context: joinText(
+			letGoText(h.st.TakeLetGo(now, m.id, sid)),
+			noticesText(h.notices(m, channel, inst, nil, false, 10)),
+			h.saidOnce(m, inst, req.Source != api.SourceWake))}, nil
 	case "pre-edit":
 		return h.preEdit(m, req, inst)
 	case "post-edit":
@@ -80,7 +84,10 @@ func (h *Hub) handleHook(_ http.ResponseWriter, r *http.Request, m *member) (any
 		resp.Context = joinText(h.readOnlyShellText(m, req), resp.Context)
 		return resp, err
 	case "stop":
-		return api.HookResponse{}, h.snapshot(m, req)
+		if err := h.snapshot(m, req); err != nil || req.Source != api.SourceFinished {
+			return api.HookResponse{}, err
+		}
+		return api.HookResponse{}, h.st.EndTurn(now, m.id, inst, sid)
 	case "session-end":
 		return api.HookResponse{}, h.st.EndSession(now, m.id, sid)
 	default:
@@ -213,6 +220,7 @@ func (h *Hub) othersRecordsFor(m *member, dirty []string) map[string][]api.Recor
 }
 
 func warningsText(results []api.PathResult) string {
+	const most = 10 // a formatter can touch every file another session left changed
 	var lines []string
 	for _, pr := range results {
 		for _, w := range pr.Warnings {
@@ -221,6 +229,9 @@ func warningsText(results []api.PathResult) string {
 	}
 	if len(lines) == 0 {
 		return ""
+	}
+	if more := len(lines) - most; more > 0 {
+		lines = append(lines[:most], fmt.Sprintf("- and %d more like these", more))
 	}
 	return "mora warnings:\n" + strings.Join(lines, "\n")
 }

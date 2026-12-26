@@ -30,6 +30,7 @@ Decisions the user has made, so don't relitigate them:
 - **People's CLI is setup, monitoring and management** (init, host, join, status, role, watch, log, doctor, install; host: invite, kick, unlock, end). Agents claim and release through MCP and hooks. The same operations live under the hidden `mora agent task|claim|wait|release|plan|check|message|inbox`, for agents that only have a shell; exit codes are fixed and `--json` is available. `mora agent role|listen` is for sessions with a role, which such agents can't have.
 - **Shared files never lock.** Lockfiles and generated files (`state.DefaultShared`), plus the `shared` patterns of a committed `.mora.json`. Teammates are told of changes; nobody is denied. The host's copy decides for everyone, read once when hosting.
 - **Claims never wait.** `mora agent wait` polls until nothing blocks the files, for an agent's background shell. It claims and renews nothing.
+- **A finished session keeps no files.** Two minutes (`Grace`) after a turn ends with nothing of it still running, mora lets go of that agent's files. Unchanged and committed ones are free. Uncommitted ones are parked: free for its user's own sessions, which share the clone, and blocked for teammates until a commit.
 - **The holder's agent is asked for its file** automatically, once per wait, with the waiter's intent or task. It decides itself when to release.
 - **Sessions can leave each other a message** of up to 2,000 characters, for a named session, a role or whoever holds a file. It wakes nobody but a session with a role. An agent may answer one or release a file on its own, and asks its user before anything else. Sending is limited, or two agents could keep answering each other.
 - **A session can have a role** (test runner, researcher, anything) when its user asks it to.
@@ -109,6 +110,7 @@ go test -run '^$' -fuzz '^FuzzStateInvariants$' -fuzztime 60s ./internal/state  
   - Allowed edits never emit `permissionDecision: "allow"`, because that would bypass the user's own permission prompts.
   - Shell edits are found by diffing `git status` snapshots taken before and after the shell tool. A snapshot keeps a content hash per file: going by time alone would report files `git stash` rewrote unchanged, and going by the list alone missed files that were already modified.
   - Only a hook whose output the agent reads may record that the session ended (`heard` in `call`). Stop and SessionEnd aren't.
+  - **Stop says when a turn is finished** (`Source: api.SourceFinished`): Claude Code lists nothing in `background_tasks` but `mora agent listen`. Codex and Cursor turns always are. It is said this way round so that a mix of versions falls back to the 15 idle minutes instead of letting files go under an agent that still waits for its own work.
   - **`mora agent listen`** (`listen_cmd.go`) isn't a hook, but the agent is started because it ends, so every way it ends says what to do next. Before each question it checks that its agent still runs (`agentproc.Alive`): a leftover command would take a message nobody then reads. An outage counts from the first failed question, because the machine may have slept since the last answer.
   - When `git status` fails, the Stop hook sends no snapshot. An empty list means "everything was reverted" to the hub, which would free parked leases.
   - **Fetch, never pull** (`internal/cli/stale.go`): when a teammate's commit for a file isn't in the clone, the hook fetches that one branch (validated name, 2 s, once per commit per 30 s) so the warning can say "pull" or "not pushed yet" for certain. Never add an automatic pull: it would change files under a running agent.
@@ -142,24 +144,27 @@ go test -run '^$' -fuzz '^FuzzStateInvariants$' -fuzztime 60s ./internal/state  
    - The denied caller becomes a waiter and gets `FILE_AVAILABLE` once nothing blocks it, even if a co-lease on another branch remains.
    - A hold-and-want cycle is reported once, and the newer lease yields. `PathResult.Yield` marks the caller that has to, which ends its `mora agent wait`.
    - Dry runs (`mora agent check`, pre-commit checks) ignore the lease limit. One with `Wait` also makes the caller a waiter, or keeps it one.
-   - `TakeWanted` gives the holding agent each new wait once. It reads leases and waiters, not the feed, so a file released meanwhile isn't asked for; `Notices` skips `FILE_WANTED`.
+   - `TakeWanted` gives the holding agent each new wait once, and once more when the file is parked (`Want.Left`): what helps then is a commit. It reads leases and waiters, not the feed, so a file released meanwhile isn't asked for; `Notices` skips `FILE_WANTED`.
 2. **Ownership.** The owner is the guest. Agent sessions attach to leases.
    - `Lease.Instance` records which of the guest's running agents holds it (`InstanceID`; "" = the developer).
    - Another live agent of the same guest is blocked on every branch, because they share a clone.
    - The developer (CLI, git hooks, shell diffs, rehydrate) is never blocked by their own agents.
-   - A developer-level or parked lease passes to the first agent that touches it. A parked lease the developer picks up forgets the agent that left.
+   - A developer-level or parked lease passes to the first agent that touches it. An agent that takes what another one left is warned to keep the changes in it. A parked lease the developer picks up forgets the agent that left.
    - A conversation that resumes in a new process takes its old agent's leases, task, role, waits and unread messages along (`ResumeSession`, at session-start only), unless that agent has another live conversation.
    - A shell diff doesn't attach its session to a lease another agent holds.
    - An agent can't release a lease another of the guest's agents holds.
    - Waiters are per agent, so a stalemate needs the same two agents waiting on each other.
    - Notices skip only the reader's own actions, so windows hear each other.
-   - After a session ends there is a grace period. Then an untouched lease is freed and an edited one is parked.
+   - After a session ends or finishes its turn there is a grace period. Then an untouched lease is freed and an edited one is parked.
+   - Leases that end together make one event per agent and outcome (`lapse`), not one per file: a session can leave hundreds.
    - CLI leases hold for `--for` and ignore sessions and commits.
 3. **Renewal.** Renewal is per agent, never past `MaxAge`.
-   - Any hook call, and any MCP call except `check_workspace_intents`, runs `AgentActive`. That renews every non-parked lease of that agent, so a long task keeps its early files: leases with its instance, and leases with no instance (a shell diff's) that its session is attached to.
+   - Any hook call but session-start and session-end, and any MCP call except `check_workspace_intents`, runs `AgentActive`. That renews every non-parked lease of that agent, so a long task keeps its early files: leases with its instance, and leases with no instance (a shell diff's) that its session is attached to.
    - `check_workspace_intents` doesn't renew, so an agent stuck polling lets go.
+   - `EndTurn` marks a conversation as resting until its next `AgentActive`. A lease whose conversations all rest (`lastAtWork`) never lasts longer than `Grace`, whoever renews it. A call that names no conversation (MCP) wakes the agent's only when none of them is at work.
+   - `TakeLetGo` tells a conversation once what it lost that way. It still believes it holds the files, and nothing checks its shell beforehand.
 4. **Commit release.** A commit frees parked leases, and agent leases whose agent isn't live (`agentLive`: a live session on the lease, or a live conversation of its instance). One agent's `git add -A` must not take a working sibling's files. Git hooks send the agent id, and the hub uses it only for agents it already knows, so a person's terminal acts for the developer. The pre-commit check then warns about a sibling's files.
-5. **Parking.** A parked lease (edited, no live agent) blocks every branch. It ends on commit, a revert seen in a snapshot, release, leave, kick, force, or `ParkedTTL`.
+5. **Parking.** A parked lease (edited, no agent working on it) blocks teammates on every branch, and never its owner's own agents. It ends on commit, a revert seen in a snapshot, release, leave, kick, force, or `ParkedTTL`.
 6. **Change records.**
    - Release, park and commit write per-path records.
    - Commit-then-release keeps the commit.
@@ -187,7 +192,7 @@ go test -run '^$' -fuzz '^FuzzStateInvariants$' -fuzztime 60s ./internal/state  
     - A silent session's role lapses after `MaxAge`, unless it is read-only.
     - The state only stores `ReadOnly`; the hub denies (`readonly.go`), before it claims.
 14. **Listening** (`listen.go`). `Listen` answers one question of `mora agent listen`.
-    - It starts a session on a message its user's own sessions sent to it, and with `Watch` on finished work: a release that leaves its agent holding nothing, or a commit, by that user's other sessions. Never on anything of a teammate's.
+    - It starts a session on a message its user's own sessions sent to it, and with `Watch` on finished work: a release that leaves its agent holding nothing, changed files let go of after a finished turn (`Finished.Left`), or a commit, by that user's other sessions. Never on anything of a teammate's.
     - Finished work waits for `StartQuiet`, so a release and its commit are one start, and is capped per guest by `StartQuota`. Without the cap, two sessions that watch and edit start each other for ever.
     - It hands each message and piece of work out once, and renews the role but no lease.
 
@@ -204,6 +209,7 @@ go test -run '^$' -fuzz '^FuzzStateInvariants$' -fuzztime 60s ./internal/state  
   - `--resume` keeps the `session_id` in a new process.
   - A shell command that exits non-zero fires `PostToolUseFailure` and no `PostToolUse`. It takes `additionalContext` with that `hookEventName`.
 - **Claude Code starts a turn when a background command ends (captured from 2.1.358, 2026-12-27).** It does so in an idle session, run the way the VS Code extension runs it. `UserPromptSubmit` fires with a `prompt` that begins with `<task-notification>`, and no other field tells it from a typed one. The command runs under the session's own `claude` process. A role session's allowed command with something added (`go test; echo $?`) is asked about again.
+- **Claude Code's `Stop` hook (from the docs, and captured from 2.1.358, 2026-12-27).** `background_tasks` lists what the agent started that still runs, such as shell commands and subagents, and `session_crons` its scheduled wakeups. Both are empty when there is nothing. `command` is set for shell commands and monitors only. `Stop` doesn't fire after Esc or an API error.
 - **Claude Code subagents and rules (from the docs, 2026-12-13).**
   - The spawn tool is `Agent` (`Task` before 2.1.63). `SubagentStart` can't block.
   - Hooks fire inside subagents with `agent_id` and `agent_type`. `agent_id` is also set for in-process teammates, so those can't edit either. `agent_type` is set in the main conversation under `claude --agent`.

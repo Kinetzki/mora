@@ -6,6 +6,8 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+
+	"mora/internal/api"
 )
 
 // Codex is the Codex CLI. Its hook payload matches Claude Code's shape; file
@@ -23,12 +25,15 @@ func (Codex) Parse(e Event, payload []byte) (Input, error) {
 	// Subagent stays false: what Codex sends from a subagent isn't documented,
 	// and a field it sent for every call would block every edit.
 	in := Input{Session: p.SessionID, Cwd: p.Cwd, ToolUseID: p.ToolUseID, Source: p.Source}
-	if e == PreEdit || e == PostEdit {
+	switch e {
+	case PreEdit, PostEdit:
 		if patch := patchText(p.ToolInput); patch != "" {
 			in.Paths = patchPaths(patch)
 		} else {
 			in.Paths = pathsFromToolInput(p.ToolInput)
 		}
+	case Stop:
+		in.Source = api.SourceFinished // nothing but its user is known to start another turn
 	}
 	return in, nil
 }

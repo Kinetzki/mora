@@ -13,13 +13,14 @@ import (
 // sessions, and, for a role that watches, work those sessions finished. A
 // teammate's message never does; it waits until the user is there.
 
-// Finished is a piece of work a session is done with: it gave up its last
-// file, or something was committed.
+// Finished is a piece of work a session is done with: it gave up its last file,
+// finished its turn without giving them up, or something was committed.
 type Finished struct {
 	By      string   // "alice (claude 1)", or "alice" for the developer
-	Files   []string // for a release, every file its agent let go since it last held none
+	Files   []string // unless committed, every file its agent let go since it last held none
 	Summary string   // what the release said; "" when nothing
-	Commit  string   // the abbreviated commit; "" for a release
+	Commit  string   // the abbreviated commit; "" when there is none
+	Left    bool     // its turn ended with changes it neither committed nor released
 	Age     time.Duration
 
 	at time.Time
@@ -105,21 +106,25 @@ func (s *State) startsUsedUp(now time.Time, g *Guest) bool {
 	return len(g.starts) >= s.cfg.StartQuota
 }
 
-// letGoOf notes files that k released. Once it holds none, the work it did on
-// all of them is finished.
-func (s *State) letGoOf(now time.Time, k instanceKey, files []pathkey.Ref, summary string) {
+// letGoOf notes files that k worked on and gave up. Once it holds none, the work
+// it did on all of them is finished, as f says.
+func (s *State) letGoOf(now time.Time, k instanceKey, files []pathkey.Ref, f Finished) {
 	gone := s.released[k]
 	for _, p := range files {
 		if d := p.Display(); len(gone) < s.cfg.MaxPathsPerCall && !slices.Contains(gone, d) {
 			gone = append(gone, d)
 		}
 	}
+	if len(gone) == 0 {
+		return
+	}
 	if s.holds(k) {
 		s.released[k] = gone
 		return
 	}
 	delete(s.released, k)
-	s.finish(now, k, Finished{Files: gone, Summary: summary})
+	f.Files = gone
+	s.finish(now, k, f)
 }
 
 // holds reports whether k holds any file. A parked one doesn't count: nobody

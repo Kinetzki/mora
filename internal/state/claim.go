@@ -210,6 +210,8 @@ type takeOpts struct {
 // checked that nothing blocks it.
 func (s *State) take(now time.Time, g *Guest, p pathkey.Ref, branch string, own *Lease, overlapping []*Lease, o takeOpts) (*Lease, []string) {
 	l := own
+	var warnings []string
+	passed := false // from another of the guest's agents
 	switch {
 	case l == nil:
 		if by := (instanceKey{g.ID, o.instance}); s.released[by] != nil && !s.holds(by) {
@@ -226,11 +228,18 @@ func (s *State) take(now time.Time, g *Guest, p pathkey.Ref, branch string, own 
 		}
 		s.leases[p.Key()] = append(s.leases[p.Key()], l)
 	case l.Parked:
-		// Its agent is gone: the lease now belongs to whoever picked it up,
-		// the developer when no agent did.
+		// No agent works on it: the lease now belongs to whoever picked it
+		// up, the developer when no agent did.
+		if by := cmp.Or(o.instance, s.InstanceOf(g.ID, o.session)); by != "" && l.Instance != "" && by != l.Instance {
+			warnings = append(warnings, fmt.Sprintf("%s has uncommitted changes that %s left in it: read it before you change it, and keep them", p, s.who(l)))
+			l.Intent, l.Auto = autoIntent, true
+			passed = o.instance != ""
+		}
 		l.Parked = false
 		l.GrantedAt = now
 		l.Instance = o.instance
+		l.Source = o.source
+		clear(l.Sessions)
 	}
 	l.Branch = branch
 	if o.agent != "" {
@@ -251,11 +260,11 @@ func (s *State) take(now time.Time, g *Guest, p pathkey.Ref, branch string, own 
 	if o.edit {
 		l.Edited = true
 	}
-	warnings := s.attachSession(g, l, o.session, o.instance, o.agent)
+	warnings = append(warnings, s.attachSession(now, g, l, o.session, o.instance, o.agent)...)
 	s.renew(now, l)
 	s.unwait(p.Key(), waiter{g.ID, o.instance}) // it has the file, so it no longer waits
 
-	if own == nil {
+	if own == nil || passed {
 		s.emit(now, Event{
 			Type:          EventLockAcquired,
 			Actor:         g.ID,
@@ -280,11 +289,11 @@ func (s *State) take(now time.Time, g *Guest, p pathkey.Ref, branch string, own 
 	return l, warnings
 }
 
-func (s *State) attachSession(g *Guest, l *Lease, sid SessionID, inst InstanceID, agent string) []string {
+func (s *State) attachSession(now time.Time, g *Guest, l *Lease, sid SessionID, inst InstanceID, agent string) []string {
 	if sid == "" {
 		return nil
 	}
-	own := s.ensureSession(g, sid, inst, agent)
+	own := s.ensureSession(now, g, sid, inst, agent)
 	var warnings []string
 	for other := range l.Sessions {
 		if sess, ok := s.sessions[sessionKey{g.ID, other}]; other != sid && ok && sess.live() {

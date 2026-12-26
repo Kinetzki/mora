@@ -100,7 +100,7 @@ func (s *State) Release(now time.Time, req ReleaseRequest) (ReleaseResult, error
 		}
 	}
 	for _, by := range slices.Sorted(maps.Keys(done)) {
-		s.letGoOf(now, instanceKey{g.ID, by}, done[by], summary)
+		s.letGoOf(now, instanceKey{g.ID, by}, done[by], Finished{Summary: summary})
 	}
 	return res, nil
 }
@@ -216,7 +216,8 @@ type CommitRequest struct {
 
 // Commit attaches a commit to the guest's change records. A committed file is
 // no longer uncommitted work, so parked leases end, and so do agent leases
-// with no live session: the work is now something others can fetch. Leases a
+// with no live session: the work is now something others can fetch. An agent that
+// has finished its turn keeps the rest of its grace period. Leases a
 // person or shell-only agent took with mora agent claim stay until released.
 func (s *State) Commit(now time.Time, req CommitRequest) ([]pathkey.Ref, error) {
 	s.advance(now)

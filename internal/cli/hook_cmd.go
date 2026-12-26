@@ -142,7 +142,7 @@ func (r *hookRun) handle(event adapters.Event) adapters.Output {
 			return adapters.Output{}
 		}
 		capped := capPaths(dirty)
-		_, err = r.call("stop", api.HookRequest{Dirty: capped, Diffstat: r.repo.Numstat(capped), Complete: len(capped) == len(dirty)}, hookTimeout)
+		_, err = r.call("stop", api.HookRequest{Source: r.in.Source, Dirty: capped, Diffstat: r.repo.Numstat(capped), Complete: len(capped) == len(dirty)}, hookTimeout)
 		if err != nil && !client.IsUnreachable(err) && !client.IsSessionGone(err) {
 			warnf(r.env, "mora: %v\n", err)
 		}

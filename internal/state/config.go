@@ -28,10 +28,10 @@ func (m CrossBranchMode) String() string {
 
 // Config holds the host-configurable timers and caps.
 type Config struct {
-	ActiveTTL time.Duration // idle time before an agent lease ends
+	ActiveTTL time.Duration // idle time before the lease of an agent at work ends
 	MaxAge    time.Duration // no renewal extends a lease past this age
-	Grace     time.Duration // wait after an agent session ends before letting its leases go
-	ParkedTTL time.Duration // how long uncommitted work with no live agent stays held
+	Grace     time.Duration // wait after an agent finished its turn, or its session ended, before letting its leases go
+	ParkedTTL time.Duration // how long uncommitted work that no agent is working on stays held
 	PlanTTL   time.Duration // how long an announced plan stays visible
 	RecordTTL time.Duration // how long a change record drives stale-base warnings
 	WaiterTTL time.Duration // how long a denial counts for waiter and stalemate tracking

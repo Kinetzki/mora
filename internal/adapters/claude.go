@@ -31,6 +31,11 @@ type claudePayload struct {
 	// in-process teammate). agent_type is no such sign: claude --agent sets
 	// it in the main conversation too.
 	AgentID string `json:"agent_id"`
+	// BackgroundTasks is what the agent started that still runs when its turn
+	// ends, such as a shell command or a subagent. Its end starts a new turn.
+	BackgroundTasks []struct {
+		Command string `json:"command"` // of a shell command or a monitor
+	} `json:"background_tasks"`
 }
 
 func (Claude) Parse(e Event, payload []byte) (Input, error) {
@@ -47,6 +52,13 @@ func (Claude) Parse(e Event, payload []byte) (Input, error) {
 		// prompt of its own (seen in 2.1.358).
 		if strings.HasPrefix(p.Prompt, "<task-notification>") {
 			in.Source = api.SourceWake
+		}
+	case Stop:
+		in.Source = api.SourceFinished
+		for _, task := range p.BackgroundTasks {
+			if strings.TrimSpace(task.Command) != api.ListenCommand { // that one only waits for the next job
+				in.Source = ""
+			}
 		}
 	}
 	return in, nil

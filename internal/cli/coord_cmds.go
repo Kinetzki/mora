@@ -1,11 +1,13 @@
 package cli
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -109,31 +111,32 @@ func renderStatus(env *Env, st api.StatusResponse) {
 		printTable(env.Stdout, roleRows(s, st))
 		printf(env, "\n")
 	}
-	if len(st.Leases) == 0 {
-		printf(env, "Nobody holds any file.\n")
-	} else {
-		rows := [][]cell{{{"FILE", s.bold}, {"HOLDER", s.bold}, {"BRANCH", s.bold}, {"STATE", s.bold}, {"HELD", s.bold}, {"LEFT", s.bold}, {"INTENT", s.bold}}}
-		for _, l := range st.Leases {
-			state := cell{"held", s.green}
-			switch {
-			case l.Parked:
-				state = cell{"parked", s.magenta}
-			case l.Edited:
-				state = cell{"editing", s.yellow}
-			}
-			if l.Waiting > 0 {
-				state.text += fmt.Sprintf(" (%d waiting)", l.Waiting)
-			}
-			holder := cell{l.Name, nil}
-			if l.Name == st.You {
-				holder.paint = s.cyan
-			}
-			if l.Instance != "" {
-				holder.text += " (" + l.Instance + ")" // which of their running agents, such as "claude 2"
-			}
-			rows = append(rows, []cell{{l.Path, nil}, holder, {l.Branch, s.dim}, state, {dur(l.HeldSecs), s.dim}, {dur(l.LeftSecs), s.dim}, {l.Intent, nil}})
+	rows := [][]cell{{{"FILE", s.bold}, {"HOLDER", s.bold}, {"BRANCH", s.bold}, {"STATE", s.bold}, {"HELD", s.bold}, {"LEFT", s.bold}, {"INTENT", s.bold}}}
+	for _, l := range st.Leases {
+		if l.Parked {
+			continue
 		}
+		state := cell{"held", s.green}
+		if l.Edited {
+			state = cell{"editing", s.yellow}
+		}
+		if l.Waiting > 0 {
+			state.text += fmt.Sprintf(" (%d waiting)", l.Waiting)
+		}
+		rows = append(rows, []cell{{l.Path, nil}, holderCell(s, st, l), {l.Branch, s.dim}, state, {dur(l.HeldSecs), s.dim}, {dur(l.LeftSecs), s.dim}, {l.Intent, nil}})
+	}
+	held := len(rows) > 1
+	if held {
 		printTable(env.Stdout, rows)
+	}
+	if left := leftRows(s, st); len(left) > 0 {
+		if held {
+			printf(env, "\n")
+		}
+		printf(env, "%s\n", s.bold("Uncommitted changes nobody is working on. A commit frees the files for teammates:"))
+		printTable(env.Stdout, left)
+	} else if !held {
+		printf(env, "Nobody holds any file.\n")
 	}
 	if len(st.Plans) > 0 {
 		printf(env, "\n%s\n", s.bold("Plans:"))
@@ -147,6 +150,60 @@ func renderStatus(env *Env, st api.StatusResponse) {
 			printf(env, "  %s\n", recordLine(s, r))
 		}
 	}
+}
+
+func holderCell(s style, st api.StatusResponse, l api.Lease) cell {
+	holder := cell{l.Name, nil}
+	if l.Name == st.You {
+		holder.paint = s.cyan
+	}
+	if l.Instance != "" {
+		holder.text += " (" + l.Instance + ")" // which of their running agents, such as "claude 2"
+	}
+	return holder
+}
+
+// leftRows lists the parked files, one row for each agent that left some and
+// each branch: a session can leave hundreds. Those someone waits for come first
+// and are always named.
+func leftRows(s style, st api.StatusResponse) [][]cell {
+	type leaver struct{ name, instance, branch string }
+	var order []leaver
+	left := map[leaver][]api.Lease{}
+	for _, l := range st.Leases {
+		if !l.Parked {
+			continue
+		}
+		by := leaver{l.Name, l.Instance, l.Branch}
+		if left[by] == nil {
+			order = append(order, by)
+		}
+		left[by] = append(left[by], l)
+	}
+	var rows [][]cell
+	for _, by := range order {
+		ls := left[by]
+		slices.SortStableFunc(ls, func(a, b api.Lease) int { return cmp.Compare(b.Waiting, a.Waiting) })
+		var names []string
+		var secs int64 // until the last of them is free without a commit
+		for _, l := range ls {
+			secs = max(secs, l.LeftSecs)
+			switch {
+			case l.Waiting > 0:
+				names = append(names, fmt.Sprintf("%s (%d waiting)", l.Path, l.Waiting))
+			case len(names) < 3:
+				names = append(names, l.Path)
+			}
+		}
+		files := strings.Join(names, ", ")
+		if more := len(ls) - len(names); more > 0 {
+			files += fmt.Sprintf(" and %d more", more)
+		}
+		who := holderCell(s, st, ls[0])
+		who.text = "  " + who.text
+		rows = append(rows, []cell{who, {by.branch, s.dim}, {dur(secs) + " left", s.dim}, {files, nil}})
+	}
+	return rows
 }
 
 func recordLine(s style, r api.Record) string {
@@ -244,7 +301,7 @@ func renderClaim(env *Env, resp api.ClaimResponse, dryRun bool) {
 			for _, h := range pr.Holders {
 				state := "held"
 				if h.Parked {
-					state = "parked (uncommitted work, no active agent)"
+					state = "parked (uncommitted changes nobody is working on; a commit frees it)"
 				}
 				printf(env, "%s  %s is %s by %s on %s for %s: %q\n", s.red("denied:"), pr.Path, state, s.bold(h.Name), h.Branch, dur(h.HeldSecs), h.Intent)
 			}

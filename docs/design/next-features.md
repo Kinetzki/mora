@@ -358,6 +358,7 @@ Failure path: the hub stops answering → three polls fail → the hook exits 0 
 | D7 | Rename the module? | Keep `mora` | No `go install` from GitHub; users download or clone |
 | D8 | Confirm the design and its defaults? | "Proceed" | A1 to A22 accepted; skipped test files added |
 | D9 | Add messages between sessions, without waking idle ones? | "Implement it" | R8. An agent may answer or release a file on its own; replies are limited |
+| D10 | What happens to files with uncommitted changes when a session finishes? | Free for your sessions | **Built** outside the slices. Goes past D1 for a session that has finished: its own user's sessions can take such files, and teammates wait for the commit. D1 still holds while it works |
 
 ## 8. Assumptions
 

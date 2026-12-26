@@ -43,7 +43,7 @@ func TestRoleText(t *testing.T) {
 		wantNoText(t, "Claude Code", got, "read-only", "finished", "still hold")
 		got = roleText(with(claude, func(r *state.RoleInfo) { r.Agent = "codex" }), nil, cfg)
 		wantText(t, "Codex", got, "Requests reach you with your user's next prompt", roleRule)
-		wantNoText(t, "Codex", got, listenCommand)
+		wantNoText(t, "Codex", got, api.ListenCommand)
 	})
 
 	t.Run("T-AGENTTEXT-03: finished work names who, which files and what came of it", func(t *testing.T) {
@@ -55,12 +55,14 @@ func TestRoleText(t *testing.T) {
 			{By: "alice (claude 1)", Files: []string{"a.go", "b.go"}, Summary: `renamed "login"`, Age: 90 * time.Second},
 			{By: "alice", Files: many, Commit: "abc1234", Age: time.Second},
 			{By: "alice (claude 3)", Files: []string{"c.go"}},
+			{By: "alice (claude 4)", Files: []string{"d.go"}, Left: true},
 		})
 		wantText(t, "the text", got,
 			`which your role, the "test runner", watches for:`,
 			`- 1m ago, alice (claude 1) is done with a.go, b.go. Summary: "renamed 'login'"`+"\n",
 			"- under a minute ago, alice committed abc1234: f0.go, f1.go, f2.go, f3.go, f4.go, f5.go, f6.go, f7.go, f8.go, f9.go and 20 more\n",
 			"alice (claude 3) is done with c.go\n",
+			"alice (claude 4) ended its turn and left uncommitted changes in d.go\n",
 			"without asking your user first")
 		if got := finishedText("test runner", nil); got != "" {
 			t.Errorf("no work says %q", got)
@@ -97,7 +99,7 @@ func TestRoleText(t *testing.T) {
 
 	t.Run("T-AGENTTEXT-06: a watching role says what starts it and how often", func(t *testing.T) {
 		watching := with(claude, func(r *state.RoleInfo) { r.Watch = true })
-		wantText(t, "Claude Code", roleText(watching, nil, cfg), "released its last file or something was committed in this clone", "for 30 seconds", "at most 10 times in 30 minutes")
+		wantText(t, "Claude Code", roleText(watching, nil, cfg), "is done with files it changed or something was committed in this clone", "for 30 seconds", "or 2 minutes after its turn ended", "at most 10 times in 30 minutes")
 		got := roleText(with(watching, func(r *state.RoleInfo) { r.Agent = "cursor" }), nil, cfg)
 		wantText(t, "Cursor", got, "watch does nothing in this agent")
 		wantNoText(t, "Cursor", got, "at most 10 times")

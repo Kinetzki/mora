@@ -9,6 +9,7 @@ mora gives everyone's agents a shared view of who is changing what:
 - **Claim before edit.** An agent claims the files it's about to change, with a one-line intent. Teammates' agents can see the claims.
 - **Blocked edits.** An edit to a file someone else holds is denied. The agent is told who holds it, on which branch, and why.
 - **Hand-off.** The holder's agent is told who needs the file and why, so it can let go early. When it does, whoever was waiting is told, along with a summary of what changed. Before editing, the next agent is also told whether to pull or merge first.
+- **Nothing stays locked by accident.** Two minutes after a session finishes, mora lets go of its files. Only uncommitted changes keep a file blocked, and only for teammates.
 - **Messages.** An agent can leave a message for another session, or for whoever holds a file.
 - **Roles.** Tell a session that it's your test runner, researcher or reviewer. Your other sessions can ask it for work, and in Claude Code it starts on that by itself.
 - **Parallel agents.** Two agents in your own clone, such as two Claude Code windows, are kept apart the same way.
@@ -157,8 +158,8 @@ The host's options:
 | `--port` | `7420` | `0` picks a free port |
 | `--cross-branch` | `deny` | `deny` or `warn`, for files held on another branch |
 | `--integration` | the remote's default branch | The branch work merges into, used to tell when a change has landed |
-| `--idle-ttl` | `15m` | Idle time before an agent's lease ends |
-| `--parked-ttl` | `4h` | How long uncommitted work with no active agent stays held |
+| `--idle-ttl` | `15m` | Idle time before the files of an agent that is at work are let go |
+| `--parked-ttl` | `4h` | How long uncommitted changes nobody is working on keep a file blocked for teammates |
 | `--invite-ttl`, `--invite-uses` | `8h`, unlimited | How long the invite link works, and for how many people |
 | `--agents` | `auto` | Agents to wire: `auto`, `none`, or a list like `claude,codex` |
 | `--foreground` | off | Keep the hub in this terminal, showing activity, until Ctrl+C |
@@ -267,7 +268,7 @@ The agent records that role, and every other session sees it. From then on you c
 
 - **It starts by itself (Claude Code).** The session leaves `mora agent listen` running in the background. That command ends when there is work, which starts the session. Then it does the work, answers, and waits again. In Codex and Cursor, requests are read when you next type there.
 - **Allow its commands once.** Claude Code asks before it runs `mora agent listen` and the commands the role needs, and nobody is there to answer when the session starts by itself. Choose "don't ask again" for them.
-- **What starts it:** a message from another of *your* sessions. If you asked it to watch, as above, also work they finish: a session released its last file, or something was committed in your clone. It waits until nothing more was finished for 30 seconds. Finished work starts your sessions at most 10 times in 30 minutes.
+- **What starts it:** a message from another of *your* sessions. If you asked it to watch, as above, also work they finish: a session released its last file, or ended its turn without releasing what it changed, or something was committed in your clone. It waits until nothing more was finished for 30 seconds. Finished work starts your sessions at most 10 times in 30 minutes.
 - **Teammates can ask too, but you decide.** Their requests never start it. They show up when you next type in that session, and the agent is told to ask you before it runs or changes anything for them.
 - **It can be read-only.** Say "you're the reviewer, don't change any files", and mora denies that session's edits. The agent can't lift that itself. You can: start a new conversation (`/clear`), or run `mora role drop "claude 2"` in your own terminal. Its shell commands can still change files; mora only points that out afterwards.
 - **It ends with the conversation.** Resuming keeps the role, and a new conversation ends it. So do 4 hours without a sign of the session, unless the role is read-only.
@@ -299,13 +300,17 @@ Working on:
 FILE        HOLDER            BRANCH  STATE              HELD  LEFT  INTENT
 src/api.go  alice (claude 1)  main    editing            4m    15m   add pagination to the list endpoint
 src/ui.tsx  bob (claude 1)    main    held (1 waiting)   1m    14m   new filter bar
+
+Uncommitted changes nobody is working on. A commit frees the files for teammates:
+  alice (claude 2)  main  3h51m left  src/cart.ts, src/checkout.ts, src/tax.ts and 4 more
 ```
 
 The STATE column means:
 - **`held`**: claimed, with no changes reported yet.
 - **`editing`**: the holder has uncommitted changes.
-- **`parked`**: uncommitted changes, but the agent is gone. The file stays held so nobody overwrites the work.
 - **`(n waiting)`**: someone was denied the file and will be told when it frees up.
+
+The last list is what sessions left uncommitted when they finished. Your own sessions can take those files, because they work in the same folder and see the changes. Teammates' agents are denied them until you commit. `--json` names every file.
 
 A person marked **`[no agent hooks yet]`** hasn't had a single agent hook call in. Their edits aren't protected; see [Troubleshooting](#troubleshooting).
 
@@ -324,7 +329,7 @@ You yourself are never blocked by your own agents: `mora agent` from a terminal 
 | Command | Use it when |
 |---|---|
 | `mora invite [--expires 2h] [--uses 5]` | You need another link; `--revoke <code>\|all` cancels links |
-| `mora unlock <files...>` | A file is stuck, say someone's laptop died with it parked |
+| `mora unlock <files...>` | A file is stuck, say someone's laptop died with uncommitted changes in it |
 | `mora kick <name>` | Someone left without `mora leave`, or shouldn't be in the session. Their files are released and every open invite link stops working, so they can't rejoin with the one they had; run `mora invite` for a new link |
 | `mora end` | The session is over for everyone. If the hub already died (say the machine restarted), it clears the leftover session |
 
@@ -397,11 +402,14 @@ Output is coloured when it goes to a terminal. Set `NO_COLOR=1` to turn colour o
 - **Subagents don't change files.** In Claude Code, mora denies an edit made by a subagent. A subagent's shell command can't be checked before it runs, so a file it changes is claimed as usual and called out to the agent.
 - **Claims are all-or-nothing and never wait.** If one file is taken, nothing is claimed, and the agent is told when it frees up. `mora agent wait` waits instead, for up to 30 minutes (`--timeout`), but claims nothing: when several agents wait for one file, the first to claim it gets it.
 - **Shared files are never held.** See [Shared files](#shared-files).
-- **Leases end on their own.**
-  - A lease ends when its agent has done nothing for 15 minutes, and after 4 hours at most. Any hook call or claim from the agent counts as activity and keeps *all* of its files, so a long task doesn't lose the files it touched first. Only reading the board (`check_workspace_intents`) doesn't count.
-  - A commit frees the committed files of agents that are no longer running. A commit never takes files from an agent that is still working, even when your other agent's `git add -A` swept them up. In that case the committing agent's pre-commit hook warns that the files belong to another agent in the clone.
-  - When an agent's conversation ends, its untouched files are freed after a 2-minute grace period. Edited files are *parked*: still held, for up to 4 hours, so nobody overwrites work that only exists in one clone.
-  - A commit, a release or the host's `mora unlock` frees a parked file.
+- **A finished session lets go of its files.** Two minutes after an agent's turn or conversation ends:
+  - Files it didn't change, or already committed, are free for everyone.
+  - Files with uncommitted changes are free for your own sessions. The next one that takes such a file is told whose changes are in it. Teammates stay blocked for up to 4 hours, until you commit or undo the changes, an agent releases the file, or the host runs `mora unlock`.
+  - If you type in the session before the 2 minutes are over, it keeps everything. If you come back later, the agent is told which files it no longer holds, so it claims them again.
+- **A working session keeps its files.**
+  - A turn isn't finished while something the agent started still runs, such as a test run or a dev server. mora can't tell either when you stop an agent with Esc. Its files are then let go after 15 minutes without a sign of it, and after 4 hours at most.
+  - Any edit, prompt or claim counts as a sign and keeps *all* of its files, so a long task doesn't lose the files it touched first. Only reading the board (`check_workspace_intents`) doesn't count.
+  - A commit never takes files from an agent that is still working, even when your other agent's `git add -A` swept them up. In that case the committing agent's pre-commit hook warns that the files belong to another agent in the clone.
 - **Branches:**
   - On the same branch, a held file is always denied. So is a file another of your agents holds in your clone.
   - Across branches, the host chooses `deny` (the default) or `warn`.
@@ -462,7 +470,8 @@ Start with **`mora doctor`** in the affected clone.
 | A session with a role starts, then stops halfway | It ran a command that isn't allowed yet, or an allowed one with something added | Allow the command it asks about |
 | A session can't edit anything, and its role is read-only | That is what read-only means | `mora role drop "claude 2"` in your own terminal, or a new conversation |
 | Everything says the session ended | The host stopped or restarted | Get a new link and `mora join` it; your modified files are claimed again |
-| A file stays held by someone who's gone | Their agent crashed with uncommitted work (*parked*) | The host runs `mora unlock <file>`, or `mora kick <name>` |
+| A file stays blocked though no session works on it | It has uncommitted changes in someone's clone: see the last list in `mora status` | They commit or undo the changes. If they're gone, the host runs `mora unlock <file>`, or `mora kick <name>` |
+| A session has finished, but its files take 15 minutes to be let go | Something it started still runs, such as a dev server, or it was stopped with Esc. Or the host's mora, or this clone's, is older | Nothing to do: they go by themselves. To speed it up, tell the session to release its files |
 | Two windows in one clone aren't told apart | Claude Code is wired with `--claude-mcp local`, or the windows started before you upgraded mora | Edit hooks still keep them apart. For MCP claims too, switch with `mora install claude --claude-mcp project` and restart the windows |
 | Codex/Cursor in two clones on one machine act as the same person | Their MCP config is per user (`~/.codex/config.toml`, `~/.cursor/mcp.json`), so it holds one token: the last clone to join. Hooks are per clone and still act for the right person; only the MCP tools (claim, release, plan, check, message) go out under the last join's name | Use separate machines (or Claude Code, whose MCP entry is per clone) for the second identity |
 
@@ -488,7 +497,7 @@ Start with **`mora doctor`** in the affected clone.
 - **Asking for a file depends on the holder's agent.** It hears the request at its next edit, prompt or mora call, and decides itself whether it is done with the file. An idle agent hears nothing until you prompt it.
 - **Messages can take a while, and can get lost.** An idle agent without a role reads one only when you prompt it. That goes for an answer too: a session that asked your test runner sees the result at its next edit, prompt or mora call. If a window crashed, another of that person's sessions gets its messages after 30 minutes. A subagent that calls a mora tool can use up a message meant for the main conversation.
 - **Roles are tested with Claude Code only.** In Codex and Cursor, whether mora recognises the session that takes one depends on how they run shell commands, which is untested.
-- **Some agents can't say which window they are.** Codex, Cursor, and Claude Code set up with `--claude-mcp local`, send messages in their person's name only, such as `bob` instead of `bob (codex 1)`.
+- **Some agents can't say which window they are.** Codex, Cursor, and Claude Code set up with `--claude-mcp local`, send messages in their person's name only, such as `bob` instead of `bob (codex 1)`. A file they claimed but never changed is let go 15 minutes after the claim, also when the session finished earlier.
 - **Whole-file locks.** Two people changing different functions of one file are still serialized.
 
 The full design, including edge cases and race handling, is in [docs/flow.md](docs/flow.md).

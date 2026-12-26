@@ -66,6 +66,42 @@ func TestParse(t *testing.T) {
 			want:    Input{Session: "s", Cwd: "/repo"},
 		},
 		{
+			// Captured from Claude Code 2.1.358, like the next one.
+			name: "claude finished its turn", adapter: Claude{}, event: Stop,
+			payload: `{"session_id":"s","transcript_path":"/t/s.jsonl","cwd":"/repo","prompt_id":"p1","permission_mode":"default","effort":{"level":"medium"},"hook_event_name":"Stop","stop_hook_active":false,"last_assistant_message":"done.","background_tasks":[],"session_crons":[]}`,
+			want:    Input{Session: "s", Cwd: "/repo", Source: "finished"},
+		},
+		{
+			name: "claude waits for its own command", adapter: Claude{}, event: Stop,
+			payload: `{"session_id":"s","cwd":"/repo","hook_event_name":"Stop","stop_hook_active":false,"last_assistant_message":"started.","background_tasks":[{"id":"b1","type":"shell","status":"running","description":"Sleep for 6 seconds in background","command":"sleep 6"}],"session_crons":[]}`,
+			want:    Input{Session: "s", Cwd: "/repo"},
+		},
+		{
+			name: "claude with a role waits for its next job", adapter: Claude{}, event: Stop,
+			payload: `{"session_id":"s","cwd":"/repo","background_tasks":[{"id":"b1","type":"shell","status":"running","command":"mora agent listen"}]}`,
+			want:    Input{Session: "s", Cwd: "/repo", Source: "finished"},
+		},
+		{
+			name: "claude with a role waits for a subagent too", adapter: Claude{}, event: Stop,
+			payload: `{"session_id":"s","cwd":"/repo","background_tasks":[{"id":"a1","type":"subagent","status":"running","agent_type":"Explore"},{"id":"b1","type":"shell","status":"running","command":"mora agent listen"}]}`,
+			want:    Input{Session: "s", Cwd: "/repo"},
+		},
+		{
+			name: "claude doesn't say what still runs", adapter: Claude{}, event: Stop,
+			payload: `{"session_id":"s","cwd":"/repo","hook_event_name":"Stop"}`,
+			want:    Input{Session: "s", Cwd: "/repo", Source: "finished"},
+		},
+		{
+			name: "codex finished its turn", adapter: Codex{}, event: Stop,
+			payload: `{"session_id":"thr_1","cwd":"/repo","hook_event_name":"Stop"}`,
+			want:    Input{Session: "thr_1", Cwd: "/repo", Source: "finished"},
+		},
+		{
+			name: "cursor finished its turn", adapter: Cursor{}, event: Stop,
+			payload: `{"conversation_id":"conv-1","generation_id":"gen-1","hook_event_name":"stop","workspace_roots":["/repo"],"status":"completed"}`,
+			want:    Input{Session: "conv-1", Cwd: "/repo", ToolUseID: "gen-1", Source: "finished"},
+		},
+		{
 			name: "codex is never taken for a subagent", adapter: Codex{}, event: PreEdit,
 			payload: `{"session_id":"thr_1","cwd":"/repo","tool_name":"Write","agent_id":"main","tool_input":{"file_path":"a.go"}}`,
 			want:    Input{Session: "thr_1", Cwd: "/repo", Paths: []string{"a.go"}},

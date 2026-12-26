@@ -119,26 +119,41 @@ func runSimulation(t *testing.T, data []byte) {
 	tickets := map[instanceKey]uint64{}
 	for step := 0; !r.done() && step < 400; step++ {
 		g := simGuests[r.pick(len(simGuests))]
-		op := r.pick(22)
+		op := r.pick(23)
 		locked := map[instanceKey]string{}
 		for k, role := range s.roles {
 			if role.ReadOnly {
 				locked[k] = role.Name
 			}
 		}
+		// The hub does this first in every hook and tool call.
+		working := func(inst InstanceID, sid SessionID) InstanceID {
+			if _, known := s.guests[g]; known {
+				if err := s.AgentActive(now, g, inst, sid); err != nil {
+					t.Fatalf("step %d: %v", step, err)
+				}
+			}
+			return inst
+		}
 		var err error
 		switch op {
-		case 0: // claim_scope or mora claim
-			_, err = s.Claim(now, ClaimRequest{Guest: g, Instance: r.instance(), Branch: r.branch(), Paths: r.paths(false), Intent: "task"})
+		case 0: // claim_scope
+			_, err = s.Claim(now, ClaimRequest{Guest: g, Instance: working(r.instance(), ""), Branch: r.branch(), Paths: r.paths(false), Intent: "task"})
 		case 1: // mora agent claim --for
 			_, err = s.Claim(now, ClaimRequest{Guest: g, Branch: r.branch(), Paths: r.paths(false), Intent: "by hand",
 				Source: SourceCLI, Hold: time.Duration(r.pick(6)) * 30 * time.Minute})
 		case 2: // pre-edit hook
-			_, err = s.Claim(now, ClaimRequest{Guest: g, Session: r.session(), Instance: r.instance(), Agent: "claude-code", Branch: r.branch(), Paths: r.paths(false), Edit: true})
+			sid := r.session()
+			_, err = s.Claim(now, ClaimRequest{Guest: g, Session: sid, Instance: working(r.instance(), sid), Agent: "claude-code", Branch: r.branch(), Paths: r.paths(false), Edit: true})
 		case 3: // mora check
 			_, err = s.Claim(now, ClaimRequest{Guest: g, Branch: r.branch(), Paths: r.paths(false), DryRun: true, Edit: r.flag(), Wait: r.flag(), Instance: r.instance()})
 		case 4: // post-edit or shell-diff
-			_, err = s.ReportEdits(now, EditReport{Guest: g, Session: r.session(), Instance: r.instance(), Branch: r.branch(), Paths: r.paths(false)})
+			sid := r.session()
+			inst := working(r.instance(), sid)
+			if r.flag() {
+				inst = "" // a shell diff names no agent
+			}
+			_, err = s.ReportEdits(now, EditReport{Guest: g, Session: sid, Instance: inst, Branch: r.branch(), Paths: r.paths(false)})
 		case 5:
 			req := ReleaseRequest{Guest: g, Instance: r.instance(), Paths: r.paths(false), All: r.flag(), Force: r.next()%4 == 0}
 			if r.flag() {
@@ -263,6 +278,17 @@ func runSimulation(t *testing.T, data []byte) {
 				}
 				told[k][f.Commit] = true
 			}
+		case 22: // a turn ends, or the next one starts
+			sid, inst := r.session(), r.instance()
+			if r.flag() {
+				err = s.EndTurn(now, g, inst, sid)
+				break
+			}
+			for _, p := range s.TakeLetGo(now, g, sid) {
+				if l := s.ownLease(p.Key(), g); l != nil && !l.Parked && l.Instance == s.InstanceOf(g, sid) {
+					t.Fatalf("step %d: %s is told that %s was let go, and its agent holds it", step, sid, p)
+				}
+			}
 		}
 		// Only its user lifts a read-only mark: by dropping it (20), or by ending
 		// its conversation (9, 11, 15).
@@ -321,6 +347,8 @@ func invariantViolation(s *State, now time.Time) string {
 				return fmt.Sprintf("parked lease on %s has no uncommitted work", key)
 			case l.Source == SourceCLI && l.Hold <= 0:
 				return fmt.Sprintf("CLI lease on %s has no hold time", key)
+			case l.Source == SourceAgent && !l.Parked && s.lastAtWork(l) != nil && l.Deadline.After(now.Add(s.cfg.Grace)):
+				return fmt.Sprintf("%s keeps %s for %v after its turn ended", s.who(l), key, l.Deadline.Sub(now))
 			}
 			for sid := range l.Sessions {
 				if s.sessions[sessionKey{l.Owner, sid}] == nil {
@@ -403,6 +431,11 @@ func invariantViolation(s *State, now time.Time) string {
 	for k := range s.released {
 		if s.guests[k.guest] == nil {
 			return fmt.Sprintf("files released by unknown guest %s are kept", k.guest)
+		}
+	}
+	for k, sess := range s.sessions {
+		if sess.restedAt.After(now) {
+			return fmt.Sprintf("%s's conversation %s finished its turn in the future", k.guest, k.id)
 		}
 	}
 	for id, g := range s.guests {

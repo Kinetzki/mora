@@ -10,6 +10,7 @@ import (
 	"unicode"
 
 	"mora/internal/api"
+	"mora/internal/pathkey"
 	"mora/internal/state"
 )
 
@@ -61,7 +62,7 @@ func ago(secs int64) string {
 func holderLine(path string, hd api.Holder) string {
 	state := "held"
 	if hd.Parked {
-		state = "parked (uncommitted work, no active agent)"
+		state = "parked (uncommitted changes nobody is working on; a commit frees it)"
 	}
 	return fmt.Sprintf("%s is %s by %s on %s for %s: %s", path, state, holderName(hd), branchOr(hd.Branch), ago(hd.HeldSecs), quote(hd.Intent))
 }
@@ -148,8 +149,45 @@ func shellWord(p string) (string, bool) {
 	return "'" + p + "'", true
 }
 
-// wantedText tells an agent who waits for files it holds; empty when nobody does.
+// listed joins names, and says how many more there are past most of them.
+func listed(names []string, most int) string {
+	text := strings.Join(names[:min(len(names), most)], ", ")
+	if more := len(names) - most; more > 0 {
+		text += fmt.Sprintf(" and %d more", more)
+	}
+	return text
+}
+
+// letGoText tells an agent that it lost files after its last turn. It would
+// otherwise go on changing them, through its shell above all, where nothing
+// checks beforehand.
+func letGoText(files []pathkey.Ref) string {
+	if len(files) == 0 {
+		return ""
+	}
+	return "mora: your last turn ended a while ago, so you no longer hold these files, and others may have changed them since: " + listed(displays(files), 10) +
+		". Before you change one, by shell command too, call claim_scope for it and read it again."
+}
+
+// wantedText tells an agent who waits for files it holds, and for files with
+// uncommitted changes in its clone that nobody works on; empty when nobody does.
 func wantedText(wants []state.Want) string {
+	var held, left []state.Want
+	for _, w := range wants {
+		if w.Left {
+			left = append(left, w)
+		} else {
+			held = append(held, w)
+		}
+	}
+	return joinText(
+		askersText("mora: others are waiting for files you hold:", held,
+			"Release each one as soon as you are done with it, with a summary, even if the rest of your task isn't finished. If you still need it, carry on: they wait."),
+		askersText("mora: others are waiting for files with uncommitted changes in this clone that no session is working on:", left,
+			"Only a commit gets those changes to them and frees the files. Ask your user whether to make one."))
+}
+
+func askersText(head string, wants []state.Want, tail string) string {
 	if len(wants) == 0 {
 		return ""
 	}
@@ -163,28 +201,18 @@ func wantedText(wants []state.Want) string {
 		}
 		files[a] = append(files[a], w.Path.Display())
 	}
-	const most = 5
 	var b strings.Builder
-	b.WriteString("mora: others are waiting for files you hold:\n")
+	b.WriteString(head + "\n")
 	for _, a := range order {
-		list := files[a]
-		names := strings.Join(list[:min(len(list), most)], ", ")
-		if more := len(list) - most; more > 0 {
-			names += fmt.Sprintf(" and %d more", more)
-		}
-		fmt.Fprintf(&b, "- %s needs %s", a.by, names)
+		fmt.Fprintf(&b, "- %s needs %s", a.by, listed(files[a], 5))
 		if a.why != "" {
 			b.WriteString(" for: " + quote(a.why))
 		}
 		b.WriteString("\n")
 	}
-	b.WriteString("Release each one as soon as you are done with it, with a summary, even if the rest of your task isn't finished. If you still need it, carry on: they wait.")
+	b.WriteString(tail)
 	return b.String()
 }
-
-// The command a session with a role runs in its background to be started when
-// there is work.
-const listenCommand = "mora agent listen"
 
 // startsItself reports whether a background command that ends starts a new turn
 // in that agent. Only of Claude Code is that known. agent is what its hooks call
@@ -206,15 +234,16 @@ func roleText(role state.RoleInfo, holding []string, cfg state.Config) string {
 	fmt.Fprintf(&b, "Role recorded: this session is the %s now. The other sessions see that and can ask you for work that fits.\n", quote(role.Role))
 	starts := startsItself(role.Agent, role.Instance)
 	if starts {
-		b.WriteString("- Now run " + listenCommand + " as a background shell command. It waits without using you and ends when there is work for you, which starts you again and says what to do. You can end your turn meanwhile.\n" +
+		b.WriteString("- Now run " + api.ListenCommand + " as a background shell command. It waits without using you and ends when there is work for you, which starts you again and says what to do. You can end your turn meanwhile.\n" +
 			"- Tell your user to allow that command, and the ones your role needs, without a question each time. You would stop at the question with nobody there to answer it. Then run them exactly as they were allowed, because anything added to one brings the question back.\n")
 	} else {
 		b.WriteString("- Nothing starts you by itself here. Requests reach you with your user's next prompt, or your next edit or mora call.\n")
 	}
 	switch {
 	case role.Watch && starts:
-		fmt.Fprintf(&b, "- You also start when another of your user's sessions has released its last file or something was committed in this clone, once nothing more was finished for %d seconds. That happens at most %d times in %d minutes, and work finished after that waits.\n",
-			int(cfg.StartQuiet.Seconds()), cfg.StartQuota, int(cfg.StartWindow.Minutes()))
+		fmt.Fprintf(&b, "- You also start when another of your user's sessions is done with files it changed or something was committed in this clone, once nothing more was finished for %d seconds. "+
+			"A session is done with its files when it has released the last one, or %d minutes after its turn ended. You start for that at most %d times in %d minutes, and work finished after that waits.\n",
+			int(cfg.StartQuiet.Seconds()), int(cfg.Grace.Minutes()), cfg.StartQuota, int(cfg.StartWindow.Minutes()))
 	case role.Watch:
 		b.WriteString("- So you aren't started for finished work either. Tell your user that watch does nothing in this agent.\n")
 	}
@@ -237,7 +266,7 @@ func liftText(instance string) string {
 }
 
 func droppedText(was state.RoleInfo) string {
-	return fmt.Sprintf("%s (%s) is no longer the %s. If %s still runs there, it ends by itself.", was.Name, was.Instance, quote(was.Role), listenCommand)
+	return fmt.Sprintf("%s (%s) is no longer the %s. If %s still runs there, it ends by itself.", was.Name, was.Instance, quote(was.Role), api.ListenCommand)
 }
 
 // listenText is what the command that waited for work prints when there is some.
@@ -245,7 +274,7 @@ func listenText(role string, res state.ListenResult) string {
 	return joinText(
 		inboxText(api.InboxResponse{Messages: toMessages(res.Messages), More: res.More}, role),
 		finishedText(role, res.Finished),
-		"When you are done with this, start "+listenCommand+" as a background shell command again. Nothing starts you until you do.")
+		"When you are done with this, start "+api.ListenCommand+" as a background shell command again. Nothing starts you until you do.")
 }
 
 // finishedText names the work a session that watches was started for; empty when
@@ -254,19 +283,17 @@ func finishedText(role string, work []state.Finished) string {
 	if len(work) == 0 {
 		return ""
 	}
-	const most = 10
 	var b strings.Builder
 	b.WriteString("mora: finished work, which your role, the " + quote(role) + ", watches for:\n")
 	for _, f := range work {
-		files := strings.Join(f.Files[:min(len(f.Files), most)], ", ")
-		if more := len(f.Files) - most; more > 0 {
-			files += fmt.Sprintf(" and %d more", more)
-		}
 		did := "is done with"
-		if f.Commit != "" {
+		switch {
+		case f.Commit != "":
 			did = "committed " + f.Commit + ":"
+		case f.Left:
+			did = "ended its turn and left uncommitted changes in"
 		}
-		fmt.Fprintf(&b, "- %s ago, %s %s %s", ago(secs(f.Age)), f.By, did, files)
+		fmt.Fprintf(&b, "- %s ago, %s %s %s", ago(secs(f.Age)), f.By, did, listed(f.Files, 10))
 		if f.Summary != "" {
 			b.WriteString(". Summary: " + quote(f.Summary))
 		}
@@ -349,7 +376,7 @@ func inboxText(in api.InboxResponse, role string) string {
 func ownRoleText(r api.Role) string {
 	text := "This session is " + roleLine(r) + "\n" + roleRule
 	if startsItself(r.Agent, r.Instance) && !r.Listening {
-		text += "\n" + listenCommand + " isn't running. Start it as a background shell command, or work reaches you only when your user is here."
+		text += "\n" + api.ListenCommand + " isn't running. Start it as a background shell command, or work reaches you only when your user is here."
 	}
 	if r.ReadOnly {
 		text += "\nmora denies your edits and claims. " + liftText(r.Instance)
@@ -421,7 +448,7 @@ func briefing(st api.StatusResponse, dirtyRecords map[string][]api.Record, me st
 	fmt.Fprintf(&b, "\n\nYou are %s in session %s hosted by %s. Cross-branch edits: %s. Integration branch: %s.",
 		st.You, st.SessionID, st.HostName, st.CrossBranch, branchOr(st.IntegrationBranch))
 	if me != "" {
-		fmt.Fprintf(&b, " You are agent %s; %s may run other agents in this clone, and their files are off limits to you too.", quote(me), st.You)
+		fmt.Fprintf(&b, " You are agent %s; %s may run other agents in this clone, and the files they hold are off limits to you too.", quote(me), st.You)
 	}
 	var people []string
 	for _, g := range st.Guests {
@@ -462,9 +489,17 @@ func briefing(st api.StatusResponse, dirtyRecords map[string][]api.Record, me st
 		b.WriteString("\n\nWhat other sessions are for (message_session takes a role as well as a name):\n" + strings.Join(roles, "\n"))
 	}
 
-	var mine, theirs []string
+	var mine, theirs, leavers []string
+	left := map[string][]string{} // files with uncommitted changes in this clone, by the agent that left them
 	for _, l := range st.Leases {
 		self := l.Name == st.You
+		if self && l.Parked {
+			if left[l.Instance] == nil {
+				leavers = append(leavers, l.Instance)
+			}
+			left[l.Instance] = append(left[l.Instance], l.Path)
+			continue
+		}
 		holder := holderName(api.Holder{Name: l.Name, Agent: l.Instance, Self: self})
 		own := self && (l.Instance == "" || l.Instance == me || me == "")
 		if own {
@@ -472,7 +507,7 @@ func briefing(st api.StatusResponse, dirtyRecords map[string][]api.Record, me st
 		}
 		line := fmt.Sprintf("- %s: %s on %s, %s", l.Path, holder, branchOr(l.Branch), quote(l.Intent))
 		if l.Parked {
-			line += " (parked: uncommitted, no active agent)"
+			line += " (parked: uncommitted changes nobody is working on)"
 		}
 		if own {
 			mine = append(mine, line)
@@ -487,6 +522,19 @@ func briefing(st api.StatusResponse, dirtyRecords map[string][]api.Record, me st
 	}
 	if len(mine) > 0 {
 		b.WriteString("\n\nFiles you hold:\n" + strings.Join(mine, "\n"))
+	}
+	if len(leavers) > 0 {
+		b.WriteString("\n\nUncommitted changes in this clone that no session is working on. They block your teammates until they are committed. You can take these files: read one before you change it, and keep what is in it.")
+		for _, by := range leavers {
+			b.WriteString("\n- " + listed(left[by], 20))
+			switch by {
+			case "":
+			case me:
+				b.WriteString(" (left by you)")
+			default:
+				b.WriteString(" (left by " + by + ")")
+			}
+		}
 	}
 	var plans []string
 	for _, p := range st.Plans {

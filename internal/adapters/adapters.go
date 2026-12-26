@@ -53,7 +53,8 @@ type Input struct {
 	// spawned, which shares its parent's process and so its identity at the hub.
 	Subagent bool
 	// Source says what a SessionStart began with (startup, resume, clear,
-	// compact), or that nobody typed a Prompt (api.SourceWake).
+	// compact), that nobody typed a Prompt (api.SourceWake), or that a Stop
+	// left nothing running (api.SourceFinished).
 	Source string
 }
 

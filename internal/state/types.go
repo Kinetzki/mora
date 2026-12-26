@@ -72,6 +72,9 @@ type Session struct {
 	Instance InstanceID // the running agent the conversation belongs to, when known
 	Agent    string
 	EndedAt  time.Time // zero while live; ended sessions linger for Config.Grace
+
+	restedAt time.Time     // when its turn ended with nothing of it still running; zero while it is at work
+	letGo    []pathkey.Ref // the files it lost because of that, until it has been told
 }
 
 func (s *Session) live() bool { return s.EndedAt.IsZero() }
@@ -91,7 +94,7 @@ type Lease struct {
 	GrantedAt time.Time
 	Deadline  time.Time // when an idle lease ends, or when a parked lease expires
 	Edited    bool      // the owner's clone has uncommitted changes to the file
-	Parked    bool      // edited, no live agent, still held so nobody overwrites the work
+	Parked    bool      // edited, no agent working on it, still held so nobody overwrites the work
 	Diffstat  string    // last reported change size, the fallback summary
 	Sessions  map[SessionID]struct{}
 }
@@ -148,6 +151,7 @@ type Want struct {
 	Path pathkey.Ref
 	By   string // who waits, such as "bob (claude 1)"
 	Why  string // what they want it for; "" when they didn't say
+	Left bool   // no agent works on the file; its uncommitted changes are what holds it
 }
 
 // Outcome is what happened to one path in a claim or edit report.

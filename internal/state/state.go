@@ -97,9 +97,17 @@ func (s *State) Config() Config { return s.cfg }
 func (s *State) Advance(now time.Time) { s.advance(now) }
 
 func (s *State) advance(now time.Time) {
+	s.expireLeases(now) // first: of a session that finished its turn and closed, that it finished is what counts
 	s.expireSessions(now)
-	s.expireLeases(now)
 	s.expireSoftState(now)
+}
+
+// lapse says whose agent loses files it didn't release, and why.
+type lapse struct {
+	guest  GuestID
+	inst   InstanceID // "" means the developer
+	why    string     // goes on after the agent's name, such as "ended its session"
+	rested SessionID  // the conversation whose turn ended, when that is why
 }
 
 // expireSessions forgets agent sessions whose grace period is over. A lease
@@ -120,16 +128,19 @@ func (s *State) expireSessions(now time.Time) {
 			delete(s.released, gone)
 			s.endRole(now, gone, "", "", "its session ended")
 		}
+		var lost []*Lease
 		for _, l := range s.leasesOf(k.guest) {
 			_, attached := l.Sessions[k.id]
 			delete(l.Sessions, k.id)
-			if l.Source != SourceAgent || s.hasSession(l, true) {
+			if l.Parked || l.Source != SourceAgent || s.hasSession(l, true) {
 				continue
 			}
-			if attached || (agentGone && l.Instance == sess.Instance) {
-				s.letGo(now, l, "its agent session ended")
+			// The lease may have passed on to another agent since.
+			if attached && !heldByOtherAgent(l, sess.Instance) || (agentGone && l.Instance == sess.Instance) {
+				lost = append(lost, l)
 			}
 		}
+		s.letGo(now, lapse{guest: k.guest, inst: sess.Instance, why: "ended its session"}, lost)
 	}
 }
 
@@ -145,23 +156,47 @@ func (s *State) instanceActive(guest GuestID, id InstanceID) bool {
 }
 
 func (s *State) expireLeases(now time.Time) {
+	lost, forgotten := map[lapse][]*Lease{}, map[lapse][]*Lease{}
 	for _, key := range slices.Sorted(maps.Keys(s.leases)) {
-		for _, l := range slices.Clone(s.leases[key]) {
-			if now.Before(l.Deadline) {
-				continue
+		for _, l := range s.leases[key] {
+			switch {
+			case now.Before(l.Deadline):
+			case l.Parked:
+				by := lapse{guest: l.Owner, inst: l.Instance}
+				forgotten[by] = append(forgotten[by], l)
+			default:
+				by := s.lapseOf(l)
+				lost[by] = append(lost[by], l)
 			}
-			if l.Parked {
-				s.free(now, l, "", EventLeaseExpired, fmt.Sprintf(
-					"%s's parked lease on %s expired; uncommitted work may still be in their clone", s.who(l), l.Path))
-				continue
-			}
-			reason := "its agent did nothing for " + shortDur(s.cfg.ActiveTTL)
-			if !l.Deadline.Before(l.GrantedAt.Add(s.cfg.MaxAge)) {
-				reason = "it reached the " + shortDur(s.cfg.MaxAge) + " lease limit"
-			}
-			s.letGo(now, l, reason)
 		}
 	}
+	for _, by := range slices.SortedFunc(maps.Keys(lost), compareLapses) {
+		s.letGo(now, by, lost[by])
+	}
+	for _, by := range slices.SortedFunc(maps.Keys(forgotten), compareLapses) {
+		s.end(now, forgotten[by], Event{Type: EventLeaseExpired, Message: fmt.Sprintf(
+			"%s's uncommitted changes in %s no longer block anyone: nobody touched them for %s. They may still be in %s's clone",
+			s.agentName(by.guest, by.inst), fileList(refsOf(forgotten[by])), shortDur(s.cfg.ParkedTTL), s.name(by.guest))})
+	}
+}
+
+// lapseOf says why l, whose time is up, ends.
+func (s *State) lapseOf(l *Lease) lapse {
+	by := lapse{guest: l.Owner, inst: l.Instance, why: "has been idle for " + shortDur(s.cfg.ActiveTTL)}
+	sess := s.lastAtWork(l)
+	switch {
+	case l.Source == SourceCLI:
+		by.why = "let a claim run out"
+	case sess != nil:
+		by.inst, by.why, by.rested = cmp.Or(l.Instance, sess.Instance), "finished its turn", sess.ID
+	case !l.Deadline.Before(l.GrantedAt.Add(s.cfg.MaxAge)):
+		by.why = "reached the " + shortDur(s.cfg.MaxAge) + " limit"
+	}
+	return by
+}
+
+func compareLapses(a, b lapse) int {
+	return cmp.Or(cmp.Compare(a.guest, b.guest), cmp.Compare(a.inst, b.inst), cmp.Compare(a.why, b.why), cmp.Compare(a.rested, b.rested))
 }
 
 // shortDur renders a duration the way people write it: 15m, 4h, 1h30m.
@@ -198,30 +233,56 @@ func (s *State) expireSoftState(now time.Time) {
 	}
 }
 
-// letGo ends a lease that lost its reason to exist. Work that only exists in
-// the owner's clone keeps the file held (parked) so nobody overwrites it.
-func (s *State) letGo(now time.Time, l *Lease, reason string) {
-	switch {
-	case l.Parked:
-		return
-	case l.Edited:
-		s.park(now, l, reason)
-	default:
-		s.free(now, l, "", EventLeaseExpired, fmt.Sprintf("%s's lease on %s ended: %s", s.who(l), l.Path, reason))
+// letGo ends leases that lost their reason to exist, with one event for the
+// files that are free now and one for those that aren't. Work that only exists
+// in the owner's clone keeps its file held (parked) so nobody overwrites it.
+// Parking a file frees it for the owner's own agents: they share the clone.
+func (s *State) letGo(now time.Time, by lapse, ls []*Lease) {
+	var left []pathkey.Ref
+	var unchanged []*Lease
+	for _, l := range ls {
+		if !l.Edited {
+			unchanged = append(unchanged, l)
+			continue
+		}
+		s.recordRelease(now, l, "")
+		l.Parked, l.Deadline, l.Instance = true, now.Add(s.cfg.ParkedTTL), cmp.Or(l.Instance, by.inst)
+		left = append(left, l.Path)
 	}
-}
 
-func (s *State) park(now time.Time, l *Lease, reason string) {
-	l.Parked = true
-	l.Deadline = now.Add(s.cfg.ParkedTTL)
-	s.recordRelease(now, l, "")
-	s.emit(now, Event{
-		Type:  EventLeaseParked,
-		Keys:  []string{l.Path.Key()},
-		Paths: []string{l.Path.Display()},
-		Message: fmt.Sprintf("%s's uncommitted changes to %s stay held (parked): %s. Commit, release or unlock the file to free it",
-			s.who(l), l.Path, reason),
-	})
+	who, name := s.agentName(by.guest, by.inst), s.name(by.guest)
+	var ev Event
+	if by.rested != "" && by.inst != "" {
+		// That agent is told in other words, at its next prompt (TakeLetGo).
+		ev.Actor, ev.ActorInstance = by.guest, by.inst
+	}
+	if len(left) > 0 {
+		ev.Type = EventLeaseParked
+		ev.Message = fmt.Sprintf("%s %s with uncommitted changes in %s. Until they are committed, released or unlocked, only %s's sessions can take them",
+			who, by.why, fileList(left), name)
+		s.emitAbout(now, left, ev)
+		for _, p := range left {
+			ws := s.waiters[p.Key()]
+			for w, entry := range ws {
+				entry.told = false // what they need now is a commit, which any of the owner's sessions can see to
+				ws[w] = entry
+			}
+			s.notifyWaiters(now, p, ev.Actor, ev.ActorInstance,
+				fmt.Sprintf("%s is free for %s's sessions: %s left uncommitted changes in it and isn't working on it now", p, name, who))
+		}
+	}
+	if len(unchanged) > 0 {
+		ev.Type = EventLeaseExpired
+		ev.Message = fmt.Sprintf("%s %s, which frees %s", who, by.why, fileList(refsOf(unchanged)))
+		s.end(now, unchanged, ev)
+	}
+
+	if sess := s.sessions[sessionKey{by.guest, by.rested}]; sess != nil {
+		sess.letGo = slices.Concat(sess.letGo, left, refsOf(unchanged))
+		if by.inst != "" { // or a session that watches could be started by its own work
+			s.letGoOf(now, instanceKey{by.guest, by.inst}, left, Finished{Left: len(left) > 0})
+		}
+	}
 }
 
 // free removes a lease, reports it, and tells the waiting guests it no longer
@@ -232,19 +293,33 @@ func (s *State) free(now time.Time, l *Lease, actor GuestID, typ EventType, msg 
 
 // freeBy is free when one of actor's running agents (inst) ends the lease.
 func (s *State) freeBy(now time.Time, l *Lease, actor GuestID, inst InstanceID, typ EventType, msg string) {
-	key := l.Path.Key()
-	s.leases[key] = slices.DeleteFunc(s.leases[key], func(x *Lease) bool { return x == l })
-	if len(s.leases[key]) == 0 {
-		delete(s.leases, key)
+	s.end(now, []*Lease{l}, Event{Type: typ, Actor: actor, ActorInstance: inst, Message: msg})
+}
+
+// end removes leases, reports them in one event, and tells whoever waits for
+// one of the files that it no longer blocks. A holder can be left even so: with
+// cross-branch edits allowed, one on another branch.
+func (s *State) end(now time.Time, ls []*Lease, ev Event) {
+	for _, l := range ls {
+		key := l.Path.Key()
+		s.leases[key] = slices.DeleteFunc(s.leases[key], func(x *Lease) bool { return x == l })
+		if len(s.leases[key]) == 0 {
+			delete(s.leases, key)
+		}
 	}
-	s.emit(now, Event{Type: typ, Actor: actor, ActorInstance: inst, Keys: []string{key}, Paths: []string{l.Path.Display()}, Message: msg})
-	s.notifyWaiters(now, l.Path, actor, inst)
+	s.emitAbout(now, refsOf(ls), ev)
+	for _, l := range ls {
+		msg := fmt.Sprintf("%s is free again", l.Path)
+		if len(s.leases[l.Path.Key()]) > 0 {
+			msg = fmt.Sprintf("%s is free again on your branch; it is still being edited on another", l.Path)
+		}
+		s.notifyWaiters(now, l.Path, ev.Actor, ev.ActorInstance, msg)
+	}
 }
 
 // notifyWaiters tells the agents that nothing blocks any more, and ends their
-// wait. Holders can be left even so: with cross-branch edits allowed, the ones
-// on other branches than the waiter's.
-func (s *State) notifyWaiters(now time.Time, p pathkey.Ref, actor GuestID, inst InstanceID) {
+// wait.
+func (s *State) notifyWaiters(now time.Time, p pathkey.Ref, actor GuestID, inst InstanceID, msg string) {
 	guests := map[GuestID]bool{}
 	for w := range s.waiters[p.Key()] {
 		g, err := s.guest(w.guest)
@@ -258,10 +333,6 @@ func (s *State) notifyWaiters(now time.Time, p pathkey.Ref, actor GuestID, inst 
 	}
 	if len(guests) == 0 {
 		return
-	}
-	msg := fmt.Sprintf("%s is free again", p)
-	if len(s.leases[p.Key()]) > 0 {
-		msg = fmt.Sprintf("%s is free again on your branch; it is still being edited on another", p)
 	}
 	if guests[actor] && inst == "" {
 		actor = "" // the developer freed it while one of their agents waits: guests don't hear of their own actions
@@ -278,7 +349,8 @@ func (s *State) notifyWaiters(now time.Time, p pathkey.Ref, actor GuestID, inst 
 }
 
 // TakeWanted returns the files the guest's agent inst holds that someone waits
-// for, each wait once: the agent that hears of it can let the file go early.
+// for, each wait once: the agent that hears of it can let the file go early. A
+// wait counts anew when the file is left with uncommitted changes.
 // It reads the leases rather than the feed, so an agent never hears of a file
 // it has released since. A file no agent is named on, or whose agent is gone,
 // is for any of the guest's agents to deal with.
@@ -300,7 +372,7 @@ func (s *State) TakeWanted(now time.Time, guest GuestID, inst InstanceID) []Want
 			}
 			entry.told = true
 			ws[w] = entry
-			out = append(out, Want{Path: l.Path, By: s.agentName(w.guest, w.inst), Why: entry.why})
+			out = append(out, Want{Path: l.Path, By: s.agentName(w.guest, w.inst), Why: entry.why, Left: l.Parked})
 		}
 	}
 	slices.SortFunc(out, func(a, b Want) int {
@@ -329,13 +401,56 @@ func (s *State) waitsFor(key string, l *Lease) bool {
 	return false
 }
 
-// renew pushes a lease's deadline out, never past its maximum age.
+// renew pushes a lease's deadline out, never past its maximum age. An agent
+// that has finished its turn gets no more than the grace period, even when
+// another one's shell has just changed the file.
 func (s *State) renew(now time.Time, l *Lease) {
 	hold := s.cfg.ActiveTTL
-	if l.Source == SourceCLI {
+	switch {
+	case l.Source == SourceCLI:
 		hold = l.Hold
+	case s.lastAtWork(l) != nil:
+		hold = s.cfg.Grace
 	}
 	l.Deadline = minTime(now.Add(hold), l.GrantedAt.Add(s.cfg.MaxAge))
+}
+
+// letRest leaves only the grace period to those of the guest's files that no
+// agent is at work on any more. Call it when a conversation stops working, or
+// turns out to belong to another agent.
+func (s *State) letRest(now time.Time, guest GuestID) {
+	for _, l := range s.leasesOf(guest) {
+		if !l.Parked && l.Source == SourceAgent && s.lastAtWork(l) != nil {
+			l.Deadline = minTime(l.Deadline, now.Add(s.cfg.Grace))
+		}
+	}
+}
+
+// follows reports whether l lives on what the agent inst does in its
+// conversation sid: that agent holds it, or that conversation is attached to it
+// while no other agent is named on it, as on a shell diff's.
+func follows(l *Lease, inst InstanceID, sid SessionID) bool {
+	_, attached := l.Sessions[sid]
+	return inst != "" && l.Instance == inst || attached && (inst == "" || l.Instance == "")
+}
+
+// lastAtWork returns the conversation that worked on l last, once every one that
+// did has finished its turn. It is nil while one is at work, and when the hub
+// knows of none.
+func (s *State) lastAtWork(l *Lease) *Session {
+	var last *Session
+	for k, sess := range s.sessions {
+		switch {
+		case k.guest != l.Owner || !follows(l, sess.Instance, k.id):
+		case sess.restedAt.IsZero():
+			if sess.live() {
+				return nil
+			}
+		case last == nil || cmp.Or(sess.restedAt.Compare(last.restedAt), cmp.Compare(sess.ID, last.ID)) > 0:
+			last = sess
+		}
+	}
+	return last
 }
 
 func (s *State) holdFor(d time.Duration) time.Duration {
@@ -366,8 +481,8 @@ func (s *State) holdersOf(key string, caller GuestID, inst InstanceID, branch st
 }
 
 // heldByOtherAgent reports whether l is held by one of its owner's running
-// agents other than inst. A lease held by the developer, or parked after its
-// agent went away, passes to whichever of their agents touches it next.
+// agents other than inst. A lease held by the developer, or parked once its
+// agent worked on it no more, passes to whichever of their agents touches it next.
 func heldByOtherAgent(l *Lease, inst InstanceID) bool {
 	return inst != "" && l.Instance != "" && l.Instance != inst && !l.Parked
 }
@@ -574,6 +689,31 @@ func validObjectID(id string) bool {
 }
 
 func shortSHA(sha string) string { return sha[:min(len(sha), 7)] }
+
+func refsOf(ls []*Lease) []pathkey.Ref {
+	out := make([]pathkey.Ref, len(ls))
+	for i, l := range ls {
+		out[i] = l.Path
+	}
+	return out
+}
+
+// fileList names files in a sentence: all of them up to three, and else how many
+// there are and the first three.
+func fileList(files []pathkey.Ref) string {
+	const show = 3
+	var names []string
+	for _, p := range files[:min(len(files), show)] {
+		names = append(names, p.Display())
+	}
+	switch n := len(files); {
+	case n > show:
+		return fmt.Sprintf("%d files (%s and %d more)", n, strings.Join(names, ", "), n-show)
+	case n > 1:
+		return strings.Join(names[:n-1], ", ") + " and " + names[n-1]
+	}
+	return names[0]
+}
 
 func compareSessionKeys(a, b sessionKey) int {
 	return cmp.Or(cmp.Compare(a.guest, b.guest), cmp.Compare(a.id, b.id))

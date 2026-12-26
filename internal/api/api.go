@@ -344,7 +344,7 @@ type FeedResponse struct {
 type HookRequest struct {
 	Session  string            `json:"session"`
 	Agent    string            `json:"agent"`
-	Source   string            `json:"source,omitempty"` // session-start: how the conversation began, such as startup or resume; prompt: SourceWake when the user didn't type it
+	Source   string            `json:"source,omitempty"` // session-start: how the conversation began, such as startup or resume; prompt: SourceWake when the user didn't type it; stop: SourceFinished
 	Branch   string            `json:"branch,omitempty"`
 	Paths    []string          `json:"paths,omitempty"`
 	Dirty    []string          `json:"dirty,omitempty"`    // stop, session-start: files modified vs HEAD
@@ -355,6 +355,15 @@ type HookRequest struct {
 // SourceWake marks a prompt that no user typed: a background command of the
 // agent's ended, which started a turn.
 const SourceWake = "wake"
+
+// SourceFinished marks the end of a turn that left nothing running, so the agent
+// does nothing until someone prompts it. Without it the agent may only be
+// waiting for its own background work, and an older mora can't tell.
+const SourceFinished = "finished"
+
+// ListenCommand is what a session with a role runs in its background to be
+// started when there is work.
+const ListenCommand = "mora agent listen"
 
 // HookResponse tells the hook what to say to the agent. Context is plain text
 // for the agent; Deny blocks the edit with Reason.

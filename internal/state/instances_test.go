@@ -235,14 +235,9 @@ func TestABusyAgentKeepsAllItsFiles(t *testing.T) {
 	if l := f.lease("alice", "early.tsx"); l == nil || !l.Parked {
 		t.Fatalf("early.tsx = %+v after its agent went idle, want parked", l)
 	}
-	var parked []string
-	for e := range f.s.feed.after(0) {
-		if e.Type == EventLeaseParked {
-			parked = append(parked, e.Message)
-		}
-	}
-	if len(parked) == 0 || !strings.HasPrefix(parked[0], "alice (claude 1)'s uncommitted changes to early.tsx stay held (parked): its agent did nothing for 15m.") {
-		t.Fatalf("parked events = %q", parked)
+	const says = "alice (claude 1) has been idle for 15m with uncommitted changes in early.tsx."
+	if parked := f.messages(EventLeaseParked); !slices.ContainsFunc(parked, func(m string) bool { return strings.HasPrefix(m, says) }) {
+		t.Fatalf("parked events = %q, want one that starts with %q", parked, says)
 	}
 }
 

@@ -20,12 +20,13 @@ This document fixes the runtime flow, the lease state machine, the per-agent hoo
 - **Rule files in the clone.** `mora install` writes each agent's standing rules (one task per session, no file changes from subagents) where that agent reads them. This reverses the earlier "no instruction files in the repo".
 - **Shared files never lock.** Lockfiles, generated files and whatever the repository's `.mora.json` lists can't be held by anyone. Teammates are told of changes instead.
 - **Claims never wait.** `mora agent wait` is a separate command that returns once files are free, and it claims nothing.
+- **A finished session keeps no files.** Two minutes after a turn ends with nothing of it still running, mora lets go of that agent's files. Files with uncommitted changes stay blocked for teammates, who can't see those changes yet, and are free for the user's own sessions, which share the clone. See [Turn end](#7-turn-end-release-commit-push).
 - **Sessions can leave each other a message.** It is for a named session, a role or whoever holds a file, and is read when that session next calls in. It wakes nobody but a session with a role that waits for work. An agent may answer it or release a file. Anything else a message asks for goes to its user first.
 - **A session can have a role,** such as test runner, when its user asks it to. The others see it. What its user's own sessions ask of it, and what they finish when it watches for that, starts it, and it does the work without asking. A teammate's request waits for its user. A role can be read-only, which only the user can lift.
 - **CLI for people**: setup, monitoring and management. Agents claim and release through MCP and hooks; the same operations stay available as the hidden `mora agent …` for agents that only have a shell, with `--json` output and fixed exit codes.
 
 **Defaults this plan picks** (change at approval if wrong)
-- Parked leases (uncommitted work, no live agent) still block others; the host can force-release.
+- Parked leases (uncommitted work no agent is working on) still block teammates; the host can force-release.
 - Owner = developer, not clone.
 - Git backstop warns.
 - Hub restart = everyone re-joins, with no disk snapshot.
@@ -41,8 +42,9 @@ This document fixes the runtime flow, the lease state machine, the per-agent hoo
 - **A role belongs to one running agent too,** never to the developer, and to the conversation it was given in; see [Session roles](#session-roles).
 - **The hub is the only clock.** Deadlines use **wall-clock** time (Go's monotonic clock may not advance while a Windows or macOS host sleeps). Clients send durations, never timestamps.
 - **What renews a lease.** Activity of the agent holding it.
-  - Every hook call, and every MCP call except `check_workspace_intents`, renews **all** of that agent's leases, not only the file it touched. A long task keeps the files it edited first, and a lease idles out only when its agent has really done nothing for the idle time.
-  - Feed polling, `mora agent wait`, `mora agent listen` and `check_workspace_intents` never renew.
+  - Every hook call but session start and session end, and every MCP call except `check_workspace_intents`, renews **all** of that agent's leases, not only the file it touched. A long task keeps the files it edited first, and a lease idles out only when its agent has really done nothing for the idle time.
+  - A finished turn leaves them the grace period only (2 min), until the agent shows a sign of work again.
+  - Feed polling, `mora agent wait`, `mora agent listen` and `check_workspace_intents` never renew. Neither does a session start: a conversation that opens, resumes or compacts may be waiting for its user.
   - Each lease also has a max age.
 - **The hub never receives prompts, diffs or file contents.** It sees paths, the lines agents write for each other (tasks, roles, intents, plans, summaries, messages), shas, blob ids and diffstat counts only. Of a prompt it learns one thing: whether Claude Code wrote it to start itself. The hook decides that on the developer's machine.
 - **Correctness comes from lease state.** Every claim and hook response carries it; notices are hints.
@@ -98,6 +100,7 @@ This document fixes the runtime flow, the lease state machine, the per-agent hoo
   - my task, or a line asking for `start_task`; what teammates and my other agents are working on;
   - my role, with a line to start `mora agent listen` when it isn't running; the roles of others;
   - my leases, others' leases and plans;
+  - files with uncommitted changes in this clone that no session is working on, which I may take;
   - change records for my dirty files;
   - notices the conversation hasn't read yet, when it goes on after `resume` or `compact`.
 - The CLI emits it as `additionalContext` (Claude Code, Codex) or `additional_context` (Cursor). Cursor drops a text over 10,000 UTF-16 units whole, so the adapter cuts it short and says so.
@@ -123,7 +126,8 @@ This document fixes the runtime flow, the lease state machine, the per-agent hoo
 - **Asking for a file.** The agent that holds a file is told who waits for it and what for, so it can release the file before its whole task is finished.
   - What for: the denied claim's intent, else the waiting agent's task.
   - Told once per wait, however often the claim is retried. A wait lapses 15 min after its last denial or `wait` call; the next one is a new request.
-  - The request is read from the lease, not from the feed: a file released meanwhile is no longer asked for. Another of the developer's agents isn't told about it, unless the holding agent is gone.
+  - The request is read from the lease, not from the feed: a file released meanwhile is no longer asked for. Another of the developer's agents isn't told about it, unless the holding agent is gone or has finished.
+  - When the file is left with uncommitted changes, whichever of the owner's agents calls in next is told once more, in other words: only a commit frees it, so ask your user whether to make one.
   - It comes with replies the main conversation reads: prompt, session start, pre-edit, post-edit and every MCP answer. Shell-diff replies leave it out, since they may go to a subagent.
   - `FILE_WANTED` shows the request in `mora watch`; notices skip it.
 - **`message_session(to | holder_of, message)`**: a message for another session; see [Messages between sessions](#messages-between-sessions).
@@ -151,9 +155,10 @@ This document fixes the runtime flow, the lease state machine, the per-agent hoo
 5. `POST /v1/hook/pre-edit {session, agent, branch, paths}`, with the running agent in the `Mora-Agent` header, all-or-nothing under the mutex:
    - **My role is read-only**: deny, claim nothing, whoever holds the file. The reason says to report the change instead, and how the user lifts it.
    - **Shared**: allow, claim nothing.
-   - **Held by another guest on my branch, or parked**: deny. The reason gives holder, branch, intent, how long, and a parked hint ("ask Alice to commit or release; the host can force-release"). Join the waiters.
+   - **Held by another guest on my branch, or parked by one**: deny. The reason gives holder, branch, intent and how long, and says of a parked file that a commit frees it. Join the waiters.
    - **Held only on other branches**: in `deny` mode, deny as above. In `warn` mode, grant a co-lease for my branch and send `OVERLAP_WARNING` to me and each holder.
    - **Held by me**: renew, attach the session, mark **edited**.
+   - **Parked by me or another of my user's agents**: take it over. When another agent left it, the reply warns that the file holds that agent's uncommitted changes, to be read first and kept.
    - **Free**: auto-claim with intent "(edited without declared intent)" plus a reminder to use `claim_scope`.
 6. **Stale-base warning (client, never blocks).** For each granted path that has a change record by someone else, classify the record against this clone using the branch table in "Same branch vs separate branches" below.
 7. **Render the verdict.**
@@ -181,13 +186,21 @@ This document fixes the runtime flow, the lease state machine, the per-agent hoo
 - **Stop** (non-blocking, no forced continuation):
   - Report the `git diff --stat` of my dirty leased files; it is the fallback summary.
   - Report a git-status snapshot. Leases whose files were reverted become not-edited. When `git status` fails, the hook sends nothing: an empty list would read as "everything was reverted" and free the leases that protect uncommitted work.
+  - Say whether the turn is **finished**, meaning that nothing the agent started still runs (`source: "finished"`). Claude Code lists what does in `background_tasks`: shell commands, subagents, monitors. A `mora agent listen` in that list doesn't count, because it only waits for the next job, and neither does a scheduled wakeup such as `/loop`'s. Of Codex and Cursor nothing is known that starts another turn without the user, so every turn there counts as finished.
+- **A finished turn lets the agent's files go** after the grace period (2 min):
+  - unchanged, reverted or committed → **free**;
+  - changed and uncommitted → **parked**. It blocks teammates only: the first of the user's own agents to touch it takes it over.
+  - Any sign of work before that gives the files their full time back: the next prompt, an edit, a mora call. So does another conversation of the same agent that is still at work, such as a second chat in one Cursor window.
+  - Everyone else hears one line for what is free now and one for what was left, however many files it is.
+  - The agent itself is told at its next prompt which files it no longer holds. It would otherwise go on changing them through its shell, where nothing checks first.
+  - A turn that isn't finished, or whose hook doesn't say so because one side runs an older mora, leaves the files the idle time (15 min).
 - **`release_scope(paths, summary)`**:
   - Writes a change record `{guest, summary, branch, diffstat, at}`; the commit and blob follow from post-commit.
   - Emits `LOCK_RELEASED` and **sends targeted notices to waiters**.
   - **Nudges the releasing agent** when teammates can't get the work yet: files released with uncommitted edits ("commit and push them now, or tell the user to"), and files committed during the lease that mora hasn't seen pushed ("push it so teammates can pull it").
   - Releasing what you don't hold is a no-op.
   - If my lease already expired and someone else holds the path: leave their lease untouched, **still write the change record and notify the new holder**.
-  - A release that leaves its agent holding nothing means that agent is done, which starts [sessions that watch for it](#session-roles).
+  - A release that leaves its agent holding nothing means that agent is done, which starts [sessions that watch for it](#session-roles). So does letting go of files a finished session had changed.
 - **pre-commit**: staged files (for a rename, both names) held by another guest → warning. It never blocks; a host option that makes it block is *planned*.
 - **post-commit**: `POST /v1/git/commit {sha, branch, files:[{path, blob}]}`.
   - Attaches the commit and blob to my change records and leases.
@@ -200,7 +213,7 @@ This document fixes the runtime flow, the lease state machine, the per-agent hoo
 - **SessionEnd** (Codex allows 1–3 s, so fire-and-forget with a 1 s timeout; Cursor's is fire-and-forget too) detaches the session.
 - After a **grace period** (~2 min, for resume or a second window), each lease with no live session:
   - not edited → **free**;
-  - edited and uncommitted → **parked**. It stays held by the guest, with a parked TTL of about 4 h.
+  - edited and uncommitted → **parked**. It stays blocked for teammates, with a parked TTL of about 4 h, and passes to the first of the guest's own agents that touches it.
 - **SubagentStop never releases.**
 - Parked clears on the owner's commit, a revert reported by git status, a release, leave, kick, the host's `mora unlock`, or the parked TTL. A change record "uncommitted in Alice's clone" is written when needed.
 - **`mora leave` / host `mora kick`**: release everything (records for edited files) and revoke the token. Kick also revokes every open invite, since the link the guest joined with would let them straight back in; the host makes a new one with `mora invite`.
@@ -258,7 +271,7 @@ A task says what a session is doing now. A role says what it is for, so the othe
 - **Who sees it.** Everyone: in the briefing, `check_workspace_intents`, `mora role`, `mora status` and a `ROLE_UPDATED` notice. They also see whether the session waits for work right now.
 - **Starting by itself.** The reply to `set_role` tells the session to run `mora agent listen` in the background and end its turn. The command asks the hub every 2 s and ends when there is work, which it prints. In Claude Code a background command that ends starts a turn, so the session does the work and runs the command again. Of Codex and Cursor that isn't known, so sessions there are told that requests reach them with the next prompt, edit or mora call.
   - **A message** from another session of the same user starts it.
-  - **Finished work** starts it when the role was given with `watch`: another of the user's sessions released its last file, or something was committed in the clone. The session is told who, which files, and the summary or commit. It starts once nothing more was finished for 30 s, so a release and its commit start it once, and gets all that was finished meanwhile (the newest 20).
+  - **Finished work** starts it when the role was given with `watch`: another of the user's sessions released its last file, or ended its turn 2 minutes ago without releasing what it had changed, or something was committed in the clone. The session is told who, which files, and the summary or commit, or that the changes are uncommitted. It starts once nothing more was finished for 30 s, so a release and its commit start it once, and gets all that was finished meanwhile (the newest 20).
   - **Nothing a teammate does** starts it: neither their messages nor their work.
   - **There is a limit.** Finished work starts one person's sessions at most 10 times in 30 minutes. Two sessions that watch and edit would otherwise keep each other going. What is finished after that waits until a start is allowed again.
   - The newest command counts, and an older one is told so and ends. A command whose agent is gone ends as well, because it would take work that nobody then does. When the hub stops answering, it tries for a minute and exits with 4.
@@ -274,6 +287,7 @@ Known gaps:
 - **The answer wakes nobody** when the session that asked has no role. It is read at that session's next prompt, edit or mora call.
 - **Codex and Cursor are untested here.** A role needs a call that says which window it comes from. Their MCP calls don't, so they are told to use `mora agent role`, and whether their shell runs under the same process as their hooks isn't known.
 - An agent that only has a shell gets no role, because nothing tells its windows apart.
+- A session that stops to ask its user something looks finished too. When the answer takes longer than 2 minutes, a session that watches may start on half-done work.
 
 ## Same branch vs separate branches
 
@@ -331,7 +345,7 @@ People don't claim or release by hand: their agents do, through MCP tools and ho
 | | `mora join <link> [--name N] [--agents claude,codex,cursor\|none]`, `mora leave` | Join or leave |
 | | `mora install <claude\|codex\|cursor\|git>`, `mora uninstall …` | Wire or unwire one integration without re-joining |
 | | `mora instructions` | Prints the protocol text for agents that only have a shell |
-| Monitoring | `mora status [--mine] [--watch]` | Board: who is working on which task, leases, holder, branch, age, intent, plans, recent changes |
+| Monitoring | `mora status [--mine] [--watch]` | Board: who is working on which task, leases, holder, branch, age, intent, uncommitted files nobody is working on, plans, recent changes |
 | | `mora watch` | Live event feed in the terminal (polls `/v1/feed`) |
 | | `mora log [path]` | Change records for one file or the whole session |
 | | `mora role` | What each agent session is for, and whether it waits for work |
@@ -378,15 +392,18 @@ People don't claim or release by hand: their agents do, through MCP tools and ho
 | held | git-status report shows the file clean | held (not edited) | — |
 | held | its conversation resumes in another agent | held (by that agent) | — |
 | held | release_scope | free | change record; `LOCK_RELEASED`; waiter notices |
-| held, not edited | active TTL, max age, grace after last session ends, kick | free | `LEASE_EXPIRED` |
+| held | its agent's turn ended with nothing still running | held (grace period left) | — |
+| held, grace period left | any sign of work by its agent | held (renewed) | — |
+| held, not edited | active TTL, max age, grace after the turn or the last session ended, kick | free | `LEASE_EXPIRED` |
 | held, edited | same triggers | parked | change record "uncommitted"; `LEASE_PARKED` |
+| parked | claim or edit by any of its owner's agents | held (by that agent) | a warning about the changes in it, and `LOCK_ACQUIRED`, when another agent left it |
 | parked | owner commit or revert, release, leave, kick, host unlock, parked TTL | free | change record; event; waiter notices |
 | any | host `mora unlock` | free | event |
 | all | hub restart | gone | rehydrate on rejoin |
 
 Shared files are never in this table: they are always free.
 
-**Defaults**: active TTL 15 min of inactivity (`--idle-ttl`), parked TTL 4 h (`--parked-ttl`), max age 4 h, grace 2 min.
+**Defaults**: active TTL 15 min of inactivity (`--idle-ttl`), parked TTL 4 h (`--parked-ttl`), max age 4 h, grace 2 min (after a finished turn or a closed session).
 
 In `warn` mode a path can carry one co-lease per branch; each co-lease moves through this table on its own, and a waiter is told as soon as none of the remaining ones blocks it. The all-or-nothing rule for a multi-path claim still applies per call.
 
@@ -423,6 +440,12 @@ In `warn` mode a path can carry one co-lease per branch; each co-lease moves thr
 - **Cursor sessionStart racing the first tool call**: lazy registration.
 
 ## Edge cases
+- **A finished turn mora doesn't see as finished.** Files are then let go of after the idle time (15 min) instead of 2 min:
+  - after Esc or an API error, because Claude Code runs no Stop hook then;
+  - while a command the agent left in the background still runs, such as a dev server;
+  - when `git status` fails at the end of the turn;
+  - for a file that was claimed over MCP and never changed, when the call doesn't say which window made it (Codex, Cursor, Claude Code's `local` mode).
+- **A turn that goes on after Stop**, because another Stop hook told the agent to continue: mora learns of it at the next edit, mora call or command that changes a file. Files are let go of when that takes longer than 2 minutes.
 - **Renames**: claim source and destination together. **Deletes**: claimed and recorded. **New files**: lease the not-yet-existing path.
 - **A repository inside the clone** (vendored, not a submodule): git lists it as `dir/`. It is no file, so it is left out of every report.
 - **Worktrees and second clones of one developer**: same owner, so mora doesn't keep them apart. Warn or deny across worktrees comes later.
@@ -458,7 +481,8 @@ In `warn` mode a path can carry one co-lease per branch; each co-lease moves thr
 
    Captured from Claude Code 2.1.358, run the way its VS Code extension runs it:
    - when a background command ends in an idle session, a turn starts, and `UserPromptSubmit` fires with a `prompt` that begins with `<task-notification>` and no field that says so;
-   - the command runs under the same `claude` process as the session's hooks.
+   - the command runs under the same `claude` process as the session's hooks;
+   - `Stop` carries `background_tasks`, which lists a command that still runs and is empty when nothing does.
 
    Read from the source of Cursor 3.22.12, not captured: the Write path field, the tool names (`Write`, `Delete`, `Shell`), and which hooks can add context.
 

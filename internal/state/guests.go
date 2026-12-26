@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"mora/internal/pathkey"
 	"mora/internal/textsafe"
 )
 
@@ -108,7 +109,7 @@ func (s *State) StartSession(now time.Time, guest GuestID, id SessionID, inst In
 		return fmt.Errorf("%w: bad agent instance id", ErrInvalidRequest)
 	}
 	s.useBranch(g, branch)
-	s.ensureSession(g, id, inst, s.clean(agent))
+	s.ensureSession(now, g, id, inst, s.clean(agent))
 	return nil
 }
 
@@ -191,6 +192,7 @@ func (s *State) AgentActive(now time.Time, guest GuestID, inst InstanceID, sid S
 	if !validInstanceID(inst) || (sid != "" && !validSessionID(sid)) {
 		return fmt.Errorf("%w: bad agent instance or session id", ErrInvalidRequest)
 	}
+	s.wake(guest, inst, sid)
 	if t := s.tasks[instanceKey{guest, inst}]; t != nil {
 		t.Deadline = now.Add(s.cfg.MaxAge)
 	}
@@ -199,15 +201,78 @@ func (s *State) AgentActive(now time.Time, guest GuestID, inst InstanceID, sid S
 		r.conversation = cmp.Or(r.conversation, sid)
 	}
 	for _, l := range s.leasesOf(guest) {
-		if l.Parked || l.Source != SourceAgent {
-			continue
-		}
-		_, attached := l.Sessions[sid]
-		if (inst != "" && l.Instance == inst) || (sid != "" && attached && (inst == "" || l.Instance == "")) {
+		if !l.Parked && l.Source == SourceAgent && follows(l, inst, sid) {
 			s.renew(now, l)
 		}
 	}
 	return nil
+}
+
+// wake notes that the conversation sid is at work. A tool call names none: it
+// comes from one that is at work or, when none of the agent's is, from any.
+func (s *State) wake(guest GuestID, inst InstanceID, sid SessionID) {
+	if sess := s.sessions[sessionKey{guest, sid}]; sess != nil {
+		sess.restedAt = time.Time{}
+	}
+	if sid != "" || inst == "" {
+		return
+	}
+	var resting []*Session
+	for k, sess := range s.sessions {
+		switch {
+		case k.guest != guest || sess.Instance != inst || !sess.live():
+		case sess.restedAt.IsZero():
+			return
+		default:
+			resting = append(resting, sess)
+		}
+	}
+	for _, sess := range resting {
+		sess.restedAt = time.Time{}
+	}
+}
+
+// EndTurn notes that the conversation id of the guest's agent inst finished its
+// turn, with nothing it started still running. It does nothing until someone
+// prompts it, so its files are let go of after the grace period, unless another
+// conversation of the same agent is at work. A sign of work before that, such as
+// the next prompt, gives them their full time back (AgentActive).
+func (s *State) EndTurn(now time.Time, guest GuestID, inst InstanceID, id SessionID) error {
+	s.advance(now)
+	g, err := s.guest(guest)
+	if err != nil {
+		return err
+	}
+	if !validSessionID(id) {
+		return ErrBadSessionID
+	}
+	if !validInstanceID(inst) {
+		return fmt.Errorf("%w: bad agent instance id", ErrInvalidRequest)
+	}
+	sess := s.sessions[sessionKey{guest, id}]
+	if sess == nil { // one that ended meanwhile stays ended
+		sess = s.ensureSession(now, g, id, inst, "")
+	}
+	sess.restedAt, sess.letGo = now, nil
+	s.letRest(now, guest)
+	return nil
+}
+
+// TakeLetGo returns the files that were let go of because the conversation id
+// had finished its turn, once. It believes it still holds them. Those it has
+// taken again since aren't named.
+func (s *State) TakeLetGo(now time.Time, guest GuestID, id SessionID) []pathkey.Ref {
+	s.advance(now)
+	sess := s.sessions[sessionKey{guest, id}]
+	if sess == nil {
+		return nil
+	}
+	files := slices.DeleteFunc(sess.letGo, func(p pathkey.Ref) bool {
+		l := s.ownLease(p.Key(), guest)
+		return l != nil && !l.Parked && l.Instance == sess.Instance
+	})
+	sess.letGo = nil
+	return files
 }
 
 // EndSession starts the grace period after which the session's leases are
@@ -220,11 +285,12 @@ func (s *State) EndSession(now time.Time, guest GuestID, id SessionID) error {
 	}
 	if sess, ok := s.sessions[sessionKey{guest, id}]; ok && sess.live() {
 		sess.EndedAt = now
+		s.letRest(now, guest)
 	}
 	return nil
 }
 
-func (s *State) ensureSession(g *Guest, id SessionID, inst InstanceID, agent string) *Session {
+func (s *State) ensureSession(now time.Time, g *Guest, id SessionID, inst InstanceID, agent string) *Session {
 	k := sessionKey{g.ID, id}
 	sess, ok := s.sessions[k]
 	if !ok {
@@ -235,9 +301,10 @@ func (s *State) ensureSession(g *Guest, id SessionID, inst InstanceID, agent str
 	if agent != "" {
 		sess.Agent = agent
 	}
-	if inst != "" {
+	if inst != "" && inst != sess.Instance {
 		sess.Instance = inst
 		s.ensureInstance(g.ID, inst)
+		s.letRest(now, g.ID)
 	}
 	return sess
 }

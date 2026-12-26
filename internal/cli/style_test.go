@@ -17,7 +17,8 @@ func sampleStatus() api.StatusResponse {
 		Guests: []api.Guest{{Name: "alice", Host: true, Hooks: true}, {Name: "bob"}},
 		Leases: []api.Lease{
 			{Path: "src/api.go", Name: "alice", Instance: "claude 1", Branch: "main", Intent: "pagination", Edited: true, HeldSecs: 240, LeftSecs: 900},
-			{Path: "src/a-much-longer-file-name.tsx", Name: "bob", Branch: "main", Intent: "filters", Parked: true, Waiting: 2, HeldSecs: 60, LeftSecs: 14000},
+			{Path: "src/a-much-longer-file-name.tsx", Name: "bob", Branch: "main", Intent: "filters", Waiting: 2, HeldSecs: 60, LeftSecs: 800},
+			{Path: "src/left.go", Name: "bob", Instance: "claude 1", Branch: "main", Intent: "sorting", Edited: true, Parked: true, HeldSecs: 60, LeftSecs: 14000},
 		},
 	}
 }
@@ -49,6 +50,41 @@ func TestStatusColorsKeepColumnsAligned(t *testing.T) {
 	}
 	if len(intentCols) != 3 || intentCols[0] != intentCols[1] || intentCols[1] != intentCols[2] {
 		t.Fatalf("INTENT column starts at %v; want one column:\n%s", intentCols, plain.String())
+	}
+}
+
+func TestStatusGroupsWhatNobodyWorksOn(t *testing.T) {
+	left := func(path, name, instance string, waiting int, secs int64) api.Lease {
+		return api.Lease{Path: path, Name: name, Instance: instance, Branch: "main", Edited: true, Parked: true, Waiting: waiting, LeftSecs: secs}
+	}
+	board := func(leases ...api.Lease) string {
+		var out bytes.Buffer
+		st := sampleStatus()
+		st.Leases = leases
+		renderStatus(&Env{Stdout: &out}, st)
+		_, files, _ := strings.Cut(out.String(), "\n\n") // what follows the people
+		return files
+	}
+	const head = "Uncommitted changes nobody is working on. A commit frees the files for teammates:\n"
+
+	if got, want := board(
+		left("a.go", "alice", "claude 2", 0, 600),
+		left("b.go", "alice", "claude 2", 0, 14280),
+		left("c.go", "bob", "", 0, 600),
+		left("d.go", "alice", "claude 2", 0, 600),
+		left("e.go", "alice", "claude 2", 0, 600),
+		left("wanted.go", "alice", "claude 2", 1, 600),
+	), head+
+		"  alice (claude 2)  main  3h58m left  wanted.go (1 waiting), a.go, b.go and 2 more\n"+
+		"  bob               main  10m left    c.go\n"; got != want {
+		t.Errorf("only files left behind:\n%s\nwant:\n%s", got, want)
+	}
+	got := board(api.Lease{Path: "held.go", Name: "bob", Branch: "main", Intent: "filters"}, left("a.go", "alice", "", 0, 600))
+	if !strings.HasPrefix(got, "FILE") || !strings.HasSuffix(got, "filters\n\n"+head+"  alice  main  10m left  a.go\n") {
+		t.Errorf("held files and files left behind:\n%s", got)
+	}
+	if got := board(); got != "Nobody holds any file.\n" {
+		t.Errorf("no files:\n%s", got)
 	}
 }
 

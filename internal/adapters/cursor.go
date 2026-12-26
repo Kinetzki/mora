@@ -8,6 +8,8 @@ import (
 	"path/filepath"
 	"strings"
 	"unicode/utf16"
+
+	"mora/internal/api"
 )
 
 // Cursor is the Cursor editor's agent. Its hooks receive conversation_id and
@@ -41,11 +43,14 @@ func (Cursor) Parse(e Event, payload []byte) (Input, error) {
 	if in.ToolUseID == "" {
 		in.ToolUseID = p.GenerationID // pairs before/after shell hooks of one generation
 	}
-	if e == PreEdit || e == PostEdit {
+	switch e {
+	case PreEdit, PostEdit:
 		in.Paths = pathsFromToolInput(p.ToolInput)
 		if p.FilePath != "" && len(in.Paths) == 0 {
 			in.Paths = []string{p.FilePath}
 		}
+	case Stop:
+		in.Source = api.SourceFinished // nothing but its user is known to start another turn
 	}
 	return in, nil
 }

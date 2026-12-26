@@ -62,6 +62,14 @@ func (s *State) emit(now time.Time, e Event) {
 	s.feed.push(e)
 }
 
+// emitAbout is emit for an event about files.
+func (s *State) emitAbout(now time.Time, files []pathkey.Ref, e Event) {
+	for _, p := range files {
+		e.Keys, e.Paths = append(e.Keys, p.Key()), append(e.Paths, p.Display())
+	}
+	s.emit(now, e)
+}
+
 // feed is a fixed-size ring of events. Each guest may only occupy a share of
 // it, so one noisy or hostile guest can't push everyone else's events out.
 // A guest at its share loses its own oldest event to each new one: dropping

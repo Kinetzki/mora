@@ -10,6 +10,8 @@ Agreed on 2026-12-27, with D1 to D9 (§7), and built the same day, all six slice
 **Changed while building:**
 - A15: a turn the session started itself can be recognised, so nothing has to be guessed about "the first prompt after an automatic start".
 - R9: a role session's teammates' messages are also held back when its conversation is compacted, because that can happen in the middle of a turn it started itself.
+
+**Changed since:** a session that ends its turn without releasing what it changed counts as done with it after 2 minutes, because mora then lets those files go ([flow.md](../flow.md#7-turn-end-release-commit-push)). It starts a watching session like a release does.
 - A4: switching to another conversation in the same window ends the role too, not only `/clear`.
 
 **Defaults accepted with the design:** A1 to A21 (§8). The ones most likely to need changing:
@@ -234,7 +236,7 @@ internal/                                                   * = new
 | Watching, finished work pending, nothing new for 30 s, under 10 automatic starts in 30 minutes | start with all of it |
 | The same, at the limit | wait; kept until a start is allowed (D9) |
 
-- **Finished** means a release that leaves its releaser holding nothing, or a commit (D8), by this user's sessions only (A7). The 30 s of quiet make a release and the commit that follows it one start (A20).
+- **Finished** means a release that leaves its releaser holding nothing, changed files let go of after their session's turn ended, or a commit (D8), by this user's sessions only (A7). The 30 s of quiet make a release and the commit that follows it one start (A20).
 - **Data owned:** per watcher: pending work (20 at most, oldest dropped), ticket, last check-in. Per person: times of automatic starts. Per session still holding files: what it has released so far.
 - **Invariants:** I4: a message and a piece of work are each handed out once. I5: at most 10 automatic starts per person in 30 minutes. I6: a poll renews no lease (A18).
 - **Depends on:** Roles, Messages

@@ -196,7 +196,7 @@ func (s *State) StartConversation(now time.Time, guest GuestID, inst InstanceID,
 	case source == "compact", // the same one, whatever its id is now
 		source == "resume" && r.conversation == "",
 		source != "clear" && r.conversation == id:
-		r.conversation = id
+		r.conversation, r.Deadline = id, now.Add(s.cfg.MaxAge)
 	default:
 		s.endRole(now, k, guest, inst, "another conversation started there")
 	}
