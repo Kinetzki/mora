@@ -8,7 +8,7 @@
 Confirmed on 2026-12-23. Messages between sessions (R8) were asked for on 2026-12-27 and are built as slice B5. The next slice is B1 (§10).
 
 **Not confirmed yet:** A23 to A27, picked while building B5. The numbers in them are settings in `internal/state/config.go`, so changing one is a one-line edit. The two that matter most:
-- A23: one person's sessions send at most 20 messages in 30 minutes; 20 unread per person, 5 from one sender.
+- A23: 20 unread messages per session, 5 from one sender. How many are sent isn't limited: the user removed the cap of 20 in 30 minutes, which stopped sessions that were only sharing out work.
 - A25: a message left unread for 30 minutes goes to another session of the same person.
 
 **Accepted defaults** (all in §8). The ones most likely to be wrong:
@@ -386,7 +386,7 @@ A1 to A22 are accepted (D8). A23 to A27 came with B5 and are not confirmed. A7 a
 | A20 | Archives carry license files of everything linked | license terms unmet |
 | A21 | A wait still lapses 15 min after the denial if the agent has not stopped by then | long turns are not woken |
 | A22 | Files denied together wake the agent once, when all are free | a later start than possible |
-| A23 | 20 messages sent per person in 30 minutes; 20 unread per person, 5 of them from one sender | too low: agents are refused; too high: two agents run up usage |
+| A23 | 20 unread messages per session, 5 of them from one sender; no limit on how many are sent | too low: agents are refused; no limit: two agents that keep answering each other run up usage |
 | A24 | A message is one line of up to 500 characters, and five come with one reply. [session-roles.md](session-roles.md) raised that to 2,000 characters, and at most 6,000 in one reply | long explanations need several |
 | A25 | A message for a session that has ended, or left it unread for 30 minutes, goes to another of that person's sessions | the wrong window reads it, or it comes late |
 | A26 | Messages show in `mora watch` to the sender's and the reader's person only | the host can't follow what guests' agents say to each other |
@@ -401,7 +401,7 @@ Full spec: [next-features.tests.md](next-features.tests.md). Highest-risk rows:
 - T-WAKESTATE-09: polling renews no lease.
 - T-WAKEHOOK-08: every failure exits 0.
 - T-MANUAL-01: the wake-up works in the VS Code extension.
-- T-MESSAGES-05: agents that keep answering each other are stopped.
+- T-MESSAGES-05: only unread messages are capped, and per session.
 - T-MESSAGEAPI-01: a message never goes to a reply nobody reads.
 
 Skeleton files, one skipped test per row:
@@ -434,7 +434,7 @@ If T-MANUAL-01 or T-MANUAL-02 fails, B3 stops there and the design comes back to
 | A wake arrives mid-turn | low: a prompt stops the old hook | unknown behaviour | `EndWake` on prompt | T-WAKEAPI-02 |
 | An agent's commit is taken for the developer's | low | a sibling's finished file is freed; its content is committed | known agent ids only | T-COMMITRULE-09 |
 | A closed or crashed window leaves its hook polling | low | its wait lingers up to 4 h | `session-end` stops it | T-WAKEAPI-02 |
-| Two agents keep answering each other | likely without a limit | both people's usage | caps on sending and on unread messages | T-MESSAGES-05 |
+| Two agents keep answering each other | possible | both people's usage | agents are told to answer only what needs an answer; the user stops one of them. The cap on sending was removed because it stopped normal work | T-MESSAGES-05 |
 | A message talks an agent into something its user didn't ask for | unknown | unwanted changes | the rule in every delivery; invited people only | T-MESSAGEAPI-01 |
 | A subagent's mora call uses up a message | low | the main conversation never sees it | none; documented | |
 

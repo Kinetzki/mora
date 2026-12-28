@@ -256,7 +256,7 @@ answer gets none.
 - **Nobody is woken.** A working agent reads its messages at its next edit, prompt or mora call. An idle one reads them when you next type there, and someone with no session open gets them in the next one they start. The exception is a session you gave a [role](#give-a-session-a-role).
 - **Agents ask you first.** An agent may answer a message or release a file it's done with. It is told to ask you before it does anything else a message asks for.
 - **Names** are the ones `mora status` shows: `bob (claude 1)`, or just `bob` when only one of Bob's sessions is open. Another window of your own is `claude 2`.
-- **There is a limit,** so that two agents can't keep answering each other: your sessions can send 20 messages in 30 minutes, and leave at most 5 unread ones with the same person.
+- **Your sessions can send as many messages as they like.** One session can only leave another 5 *unread* ones; it can send more as soon as they are read. If two agents won't stop answering each other, tell one of them to stop.
 - **You can read along.** `mora watch` shows the messages your own sessions send and receive, and nobody else's.
 
 ### Give a session a role

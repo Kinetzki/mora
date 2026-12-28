@@ -380,7 +380,7 @@ Failure path: the hub stops answering → the command retries for a minute → e
 | A18 | Listening doesn't count as activity, so files a waiting session holds still lapse | a role session loses files while it waits | yes |
 | A19 | The session that asked isn't woken: it reads the answer at its next edit, mora call or prompt | an idle asker sits on the result until you prompt it | yes |
 | A20 | A watching session starts after 30 s with nothing new finished | hand-offs are slower; a commit made later starts it again | yes |
-| A21 | The existing limit of 20 messages per person in 30 minutes covers requests and answers too | a busy hand-off hits it | yes |
+| A21 | Requests and answers count towards the limit on messages. That limit is only on unread ones since 2026-12-29 | a busy hand-off hits it | yes |
 
 ## 9. Test Plan
 
@@ -421,7 +421,7 @@ Where the tests are:
 | Two watching sessions loop | medium | usage | 10 automatic starts per 30 minutes | T-STARTRULES-10 |
 | A test runner runs while another session is still editing | medium | wrong failures | it starts when a session is done, and says which | T-STARTRULES-04 |
 | A read-only session changes a file through its shell | medium | the change happens | warned afterwards; the role reply says so | T-READONLYGATE-03 |
-| Two role sessions keep messaging each other | medium | usage | the existing limit of 20 messages in 30 minutes | T-E2E-06 |
+| Two role sessions keep messaging each other | medium | usage | none in mora since the user removed the send limit: agents are told to answer only what needs an answer, and the user stops one of them | T-E2E-06 |
 | A crashed window keeps its role | low | requests wait | the board says not listening; `mora role drop` | T-ROLES-12 |
 
 - **Rollout:** nothing changes until a role is given. A newer clone with an older host is told the host is older.

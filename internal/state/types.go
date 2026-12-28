@@ -61,7 +61,6 @@ type Guest struct {
 	JoinedAt   time.Time
 	LastBranch string // used when a call, such as an MCP tool call, carries no branch
 
-	sent   []time.Time // when their sessions sent messages, for Config.MessageQuota
 	starts []time.Time // when finished work started one of their sessions, for Config.StartQuota
 }
 

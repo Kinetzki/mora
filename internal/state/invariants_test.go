@@ -77,7 +77,6 @@ func simConfig(mode byte) Config {
 	cfg.MaxRecordsPerPath = 2
 	cfg.MaxInbox = 4
 	cfg.MaxInboxPerSender = 2
-	cfg.MessageQuota = 5
 	cfg.MessagesPerReply = 2
 	if mode&4 != 0 {
 		cfg.MaxReplyLen = 12 // "message 7" fits, two of them don't
@@ -222,6 +221,7 @@ func runSimulation(t *testing.T, data []byte) {
 				who, _, _ := strings.Cut(to.Name, " ")
 				unread[who+" "+req.Text] = instanceKey{g, req.Instance}
 			}
+			checkInboxCaps(t, s, step, instanceKey{g, req.Instance}, req.Text)
 		case 18: // any answer an agent reads
 			inst, take := r.instance(), s.TakeMessages
 			if r.flag() {
@@ -439,9 +439,6 @@ func invariantViolation(s *State, now time.Time) string {
 		}
 	}
 	for id, g := range s.guests {
-		if len(g.sent) > s.cfg.MessageQuota {
-			return fmt.Sprintf("%s has sent %d messages, over the quota", id, len(g.sent))
-		}
 		if len(g.starts) > s.cfg.StartQuota {
 			return fmt.Sprintf("finished work started %s's sessions %d times, over the quota", id, len(g.starts))
 		}
@@ -450,15 +447,11 @@ func invariantViolation(s *State, now time.Time) string {
 		if s.guests[id] == nil {
 			return fmt.Sprintf("unknown guest %s has messages", id)
 		}
-		if len(inbox) == 0 || len(inbox) > s.cfg.MaxInbox {
-			return fmt.Sprintf("%s has an inbox of %d messages", id, len(inbox))
+		if len(inbox) == 0 {
+			return fmt.Sprintf("%s has an empty inbox left", id)
 		}
-		from := map[GuestID]int{}
 		for _, l := range inbox {
-			from[l.from.guest]++
 			switch {
-			case from[l.from.guest] > s.cfg.MaxInboxPerSender:
-				return fmt.Sprintf("%s has %d unread messages from %s", id, from[l.from.guest], l.from.guest)
 			case l.text == "" || len([]rune(l.text)) > s.cfg.MaxMessageLen || l.sender == "":
 				return fmt.Sprintf("%s has a malformed message %q from %q", id, l.text, l.sender)
 			case l.from.guest == id && l.to == "":
@@ -508,4 +501,30 @@ func FuzzStateInvariants(f *testing.F) {
 	f.Add([]byte{1, 0, 2, 7, 1, 9, 4, 1, 4, 3, 9, 5, 2, 6, 1})
 	f.Add([]byte("claim-edit-park-commit-release"))
 	f.Fuzz(func(t *testing.T, data []byte) { runSimulation(t, data) })
+}
+
+// checkInboxCaps looks at the inboxes a message was just left in. It can't be
+// an invariant of every state: a conversation that resumes in a new window
+// takes its unread messages along to that window's own.
+func checkInboxCaps(t *testing.T, s *State, step int, from instanceKey, text string) {
+	t.Helper()
+	for guest, inbox := range s.inbox {
+		for _, l := range inbox {
+			if l.text != text {
+				continue
+			}
+			unread, yours := 0, 0
+			for _, other := range inbox {
+				if other.to == l.to {
+					unread++
+					if other.from == from {
+						yours++
+					}
+				}
+			}
+			if unread > s.cfg.MaxInbox || yours > s.cfg.MaxInboxPerSender {
+				t.Fatalf("step %d: %s (agent %q) has %d unread messages, %d of them from %v", step, guest, l.to, unread, yours, from)
+			}
+		}
+	}
 }

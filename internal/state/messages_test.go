@@ -285,12 +285,15 @@ func TestMessageLimits(t *testing.T) {
 			f.message("bob", bob1, "alice (claude 1)", "ping")
 		}
 		seq := f.s.feed.lastSeq()
-		refused(t, send(f, "bob", "", "alice (claude 2)"), "alice has 5 unread messages, 5 of them from you") // whichever of bob's sessions sends it, and to whichever of alice's
+		refused(t, send(f, "bob", bob1, "alice (claude 1)"), "alice (claude 1) has 5 unread messages, 5 of them from you")
 		if f.s.feed.lastSeq() != seq {
 			t.Fatal("a refused message was announced")
 		}
 		if err := send(f, "carol", "", "alice (claude 1)"); err != nil {
 			t.Fatalf("bob's messages keep carol's out: %v", err)
+		}
+		if err := send(f, "bob", bob1, "alice (claude 2)"); err != nil {
+			t.Fatalf("a full inbox closes alice's other window too: %v", err)
 		}
 		f.reads("alice", alice1)
 		if err := send(f, "bob", bob1, "alice (claude 1)"); err != nil {
@@ -303,30 +306,32 @@ func TestMessageLimits(t *testing.T) {
 			f.message("bob", bob1, "alice (claude 1)", "ping")
 			f.message("carol", "", "alice (claude 1)", "ping")
 		}
-		refused(t, send(f, "bob", bob1, "alice (claude 1)"), "alice has 6 unread messages, 3 of them from you")
+		refused(t, send(f, "bob", bob1, "alice (claude 1)"), "alice (claude 1) has 6 unread messages, 3 of them from you")
 	})
-	t.Run("two agents that keep answering each other", func(t *testing.T) {
+	t.Run("none on how many are sent", func(t *testing.T) {
 		f := newMessageFixture(t)
-		rounds := 0
-		for ; rounds < 100; rounds++ {
-			if err := send(f, "bob", bob1, "alice (claude 1)"); err != nil {
-				refused(t, err, "20 in the last 30m")
-				break
-			}
+		for range 200 {
+			f.message("bob", bob1, "alice (claude 1)", "ping")
 			f.reads("alice", alice1)
-			if err := send(f, "alice", alice1, "bob"); err != nil {
-				t.Fatal(err)
-			}
+			f.message("alice", alice1, "bob", "ping")
 			f.reads("bob", bob1)
-			f.tick(10 * time.Second)
+			f.tick(time.Second)
 		}
-		if rounds != f.s.cfg.MessageQuota {
-			t.Fatalf("they went on for %d rounds, want %d", rounds, f.s.cfg.MessageQuota)
+	})
+	t.Run("one person's five sessions working together", func(t *testing.T) {
+		f := newMessageFixture(t)
+		windows := []InstanceID{alice1, alice2, "claude:6:6", "claude:7:7", "claude:8:8"}
+		for i, w := range windows[2:] {
+			f.window("alice", fmt.Sprint("a", i+3), w)
 		}
-		refused(t, send(f, "alice", alice2, "bob"), "your sessions have sent 20") // a second window has no allowance of its own
-		f.tick(f.s.cfg.MessageWindow)
-		if err := send(f, "bob", bob1, "alice (claude 1)"); err != nil {
-			t.Fatalf("after the window: %v", err)
+		for range 3 { // 60 messages, none of them read yet
+			for from, w := range windows {
+				for to := range windows {
+					if from != to {
+						f.message("alice", w, fmt.Sprint("claude ", to+1), "done with my part")
+					}
+				}
+			}
 		}
 	})
 }

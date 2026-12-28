@@ -32,7 +32,7 @@ Decisions the user has made, so don't relitigate them:
 - **Claims never wait.** `mora agent wait` polls until nothing blocks the files, for an agent's background shell. It claims and renews nothing.
 - **A finished session keeps no files.** Two minutes (`Grace`) after a turn ends with nothing of it still running, mora lets go of that agent's files. Unchanged and committed ones are free. Uncommitted ones are parked: free for its user's own sessions, which share the clone, and blocked for teammates until a commit.
 - **The holder's agent is asked for its file** automatically, once per wait, with the waiter's intent or task. It decides itself when to release.
-- **Sessions can leave each other a message** of up to 2,000 characters, for a named session, a role or whoever holds a file. It wakes nobody but a session with a role. An agent may answer one or release a file on its own, and asks its user before anything else. Sending is limited, or two agents could keep answering each other.
+- **Sessions can leave each other a message** of up to 2,000 characters, for a named session, a role or whoever holds a file. It wakes nobody but a session with a role. An agent may answer one or release a file on its own, and asks its user before anything else. **How many are sent is not limited**: the user had the cap of 20 in 30 minutes removed, because it stopped normal work. Only unread ones are capped.
 - **A session can have a role** (test runner, researcher, anything) when its user asks it to.
   - It starts by itself on what its user's *own* sessions ask, and with `watch` on what they finish (10 starts in 30 minutes at most), and does that without asking. In Claude Code only.
   - A teammate's request never starts it and stays out of the turns it started itself: it waits for its user.
@@ -183,7 +183,7 @@ go test -run '^$' -fuzz '^FuzzStateInvariants$' -fuzztime 60s ./internal/state  
 12. **Messages** (`messages.go`). One inbox per guest. Each letter in it is for one of their agents, or for whichever calls in next ("").
     - `TakeMessages` hands a letter over once. Another of the guest's agents gets it only when the agent it was for has no conversation left, or has left it unread for `MessageWait`: a window that crashed never says so.
     - A letter for your own other window is never handed back to the one that wrote it.
-    - `SendMessage` refuses a text that is too long instead of cutting it. Its caps count what is unread, and what a guest's agents sent within `MessageWindow`.
+    - `SendMessage` refuses a text that is too long instead of cutting it. Its caps count only what one session has unread, in all and from one other session. Per person, five sessions sharing out work ran into them.
     - A name is a session or a person first, then a role: the sender's own session with it, else a teammate's.
     - `MESSAGE_SENT` is targeted at the two people, for `mora watch`; `Notices` skips it.
 

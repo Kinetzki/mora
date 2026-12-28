@@ -36,8 +36,7 @@ type Config struct {
 	RecordTTL time.Duration // how long a change record drives stale-base warnings
 	WaiterTTL time.Duration // how long a denial counts for waiter and stalemate tracking
 
-	MessageWait   time.Duration // how long a message waits for the session it names before the person's other sessions get it
-	MessageWindow time.Duration // the time MessageQuota is counted over
+	MessageWait time.Duration // how long a message waits for the session it names before the person's other sessions get it
 
 	ListenFor   time.Duration // how long after it last asked for work a session counts as listening
 	StartQuiet  time.Duration // nothing new may have been finished for this long before a watching session starts, so a release and its commit start it once
@@ -54,9 +53,8 @@ type Config struct {
 	MaxRecordsPerPath  int
 	EventBuffer        int // events kept for notices and the feed
 	EventQuotaPerGuest int // most events one guest may have in the buffer at once
-	MaxInbox           int // unread messages one guest may have
-	MaxInboxPerSender  int // how many of those may come from one guest
-	MessageQuota       int // messages one guest's sessions may send within MessageWindow
+	MaxInbox           int // unread messages one session may have
+	MaxInboxPerSender  int // how many of those may come from one other session
 	MessagesPerReply   int // unread messages handed over at once; the rest follow with the next reply
 	MaxMessageLen      int // runes in one message
 	MaxReplyLen        int // runes of message text handed over at once, though always one message: Cursor drops a long text whole
@@ -76,8 +74,7 @@ func DefaultConfig() Config {
 		RecordTTL: 24 * time.Hour,
 		WaiterTTL: 15 * time.Minute,
 
-		MessageWait:   30 * time.Minute,
-		MessageWindow: 30 * time.Minute,
+		MessageWait: 30 * time.Minute,
 
 		ListenFor:   10 * time.Second,
 		StartQuiet:  30 * time.Second,
@@ -96,7 +93,6 @@ func DefaultConfig() Config {
 		EventQuotaPerGuest: 400,
 		MaxInbox:           20,
 		MaxInboxPerSender:  5,
-		MessageQuota:       20,
 		MessagesPerReply:   5,
 		MaxMessageLen:      2000,
 		MaxReplyLen:        6000,

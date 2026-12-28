@@ -52,9 +52,8 @@ type letter struct {
 
 // SendMessage leaves a message for another session, which reads it the next
 // time it calls in. Only a session with a role that waits for work is started by
-// one, and only by its own user's sessions (Listen). What waits in an inbox is
-// capped, and so is what one guest's sessions send over time. Two agents that
-// keep answering each other would otherwise use up both people's allowance.
+// one, and only by its own user's sessions (Listen). How much is sent
+// isn't limited, only how much one session leaves unread with another.
 func (s *State) SendMessage(now time.Time, req MessageRequest) ([]Recipient, error) {
 	s.advance(now)
 	g, err := s.guest(req.Guest)
@@ -83,7 +82,7 @@ func (s *State) SendMessage(now time.Time, req MessageRequest) ([]Recipient, err
 	if err != nil {
 		return nil, err
 	}
-	if err := s.mayMessage(now, g, to); err != nil {
+	if err := s.mayMessage(from, to); err != nil {
 		return nil, err
 	}
 
@@ -91,7 +90,6 @@ func (s *State) SendMessage(now time.Time, req MessageRequest) ([]Recipient, err
 	for _, k := range to {
 		l := letter{from: from, sender: s.agentName(from.guest, from.id), to: k.id, path: req.HolderOf.Display(), text: text, at: now}
 		s.inbox[k.guest] = append(s.inbox[k.guest], l)
-		g.sent = append(g.sent, now)
 		r := Recipient{Name: s.agentName(k.guest, k.id), Open: s.open(k), Own: k.guest == g.ID}
 		if role := s.roles[k]; role != nil {
 			r.Role, r.Listening = role.Name, s.listening(now, role)
@@ -162,23 +160,24 @@ func (s *State) takeMessages(now time.Time, guest GuestID, inst InstanceID, ownO
 	return msgs, left
 }
 
-// mayMessage checks the caps for one message to each of to, before any is sent.
-func (s *State) mayMessage(now time.Time, g *Guest, to []instanceKey) error {
-	g.sent = slices.DeleteFunc(g.sent, func(at time.Time) bool { return !now.Before(at.Add(s.cfg.MessageWindow)) })
-	if len(g.sent)+len(to) > s.cfg.MessageQuota {
-		return fmt.Errorf("%w: your sessions have sent %d in the last %s, and %d is the most, so that agents don't keep answering each other. Tell your user if it can't wait",
-			ErrMessageLimit, len(g.sent), shortDur(s.cfg.MessageWindow), s.cfg.MessageQuota)
-	}
+// mayMessage checks that each of to has room for one more message from from,
+// before any is sent. The caps are per session, not per person: someone who
+// runs five leaves a lot of messages between them.
+func (s *State) mayMessage(from instanceKey, to []instanceKey) error {
 	for _, k := range to {
-		unread, yours := len(s.inbox[k.guest]), 0
+		unread, yours := 0, 0
 		for _, l := range s.inbox[k.guest] {
-			if l.from.guest == g.ID {
+			if l.to != k.id {
+				continue
+			}
+			unread++
+			if l.from == from {
 				yours++
 			}
 		}
 		if unread >= s.cfg.MaxInbox || yours >= s.cfg.MaxInboxPerSender {
 			return fmt.Errorf("%w: %s has %d unread messages, %d of them from you. Wait until they are read, or tell your user",
-				ErrMessageLimit, s.name(k.guest), unread, yours)
+				ErrMessageLimit, s.agentName(k.guest, k.id), unread, yours)
 		}
 	}
 	return nil
