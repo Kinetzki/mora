@@ -54,7 +54,7 @@ This document fixes the runtime flow, the lease state machine, the per-agent hoo
 
 ### 1. Host starts (`mora host`)
 1. Resolve the repo root and the fingerprint (the root commit shas only; see Decided).
-2. Pick a LAN IP. Prefer RFC1918 and skip virtual adapters (WSL `vEthernet`, Hyper-V, Docker); an override flag exists. Bind **that IP + 127.0.0.1**, never `0.0.0.0`. Use a fixed default port with an override. Print a Windows-firewall note (Private profile).
+2. Pick a LAN IP. Prefer RFC1918 and skip virtual adapters (WSL `vEthernet`, Hyper-V, Docker); an override flag exists. Bind **that IP + 127.0.0.1**, never `0.0.0.0`. The default port is 7420. When it is taken, usually by another project's session, the next free one of the 20 after it is used; a port given with `--port` is never replaced. Print a Windows-firewall note (Private profile).
 3. Create a session epoch id, an admin token and an invite (≥128-bit `crypto/rand`, expiry plus max uses, revocable).
 4. Print `http://<lan-ip>:<port>/j/<invite>` with a plain-HTTP warning: use only a trusted LAN or a VPN (Tailscale/WireGuard encrypt).
 5. Read `.mora.json` from the clone's root, if there is one (see [Shared files](#shared-files)). A file mora can't use stops `mora host` with an error, before any hub starts.
@@ -352,7 +352,7 @@ People don't claim or release by hand: their agents do, through MCP tools and ho
 | | `mora doctor`, `mora whoami`, `mora version` | Checks every link in the chain (PATH, hub, version, hooks, git hooks); identity |
 | Management | `mora role drop <session>` | Take back the role of one of your own sessions. No agent can do that for a read-only one |
 | Management (host) | `mora invite [--expires 2h] [--uses 5]`, `mora invite --revoke ID` | New or revoked invite links |
-| | `mora kick <name>`, `mora unlock <paths>`, `mora end` | Remove a guest, free files whoever holds them (a parked lease, a crashed agent), end the session |
+| | `mora kick <name>`, `mora unlock <paths>`, `mora end` | Remove a guest, free files whoever holds them (a parked lease, a crashed agent), end the session. `mora end` also clears the session of a hub that died, even if another project's hub has its port by now |
 | Agents (hidden) | `mora agent task "<one line>"` | Say what this session is working on (`start_task`). The task goes to the agent whose shell ran the command when the hub knows that agent, else to the developer |
 | | `mora agent claim <paths> --intent "…" [--for 1h]` | All-or-nothing claim. `--for` holds it without agent activity (capped at max age); re-running renews |
 | | `mora agent wait <paths> [--timeout 30m]` | Return once nothing blocks the files (0), or when time is up (3). For the agent's background shell; claims nothing |

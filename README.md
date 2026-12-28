@@ -110,6 +110,7 @@ mora init
 6. **Who will join:** *Teammates on my network* or *Just me, on this machine*.
 
 You get an invite link like `http://192.168.1.20:7420/j/…`, and your terminal back.
+- **Several projects at once:** each session on a machine has its own port. The first gets 7420 and the next ones the free ports after it, and the link always has the right one.
 - **The hub runs in the background.** It keeps running after you close the terminal, and every other `mora` command works meanwhile.
 - **Watching it:** `mora watch` follows activity live, and `mora status` shows the board.
 - **Ending it:** `mora end` ends the session.
@@ -155,7 +156,7 @@ The host's options:
 | Flag | Default | Meaning |
 |---|---|---|
 | `--listen` | your LAN address | Address teammates connect to; `127.0.0.1` for this machine only |
-| `--port` | `7420` | `0` picks a free port |
+| `--port` | `7420`, or the next free one | The port to listen on. One you pick is never replaced: if it's taken, hosting stops. `0` picks any free port |
 | `--cross-branch` | `deny` | `deny` or `warn`, for files held on another branch |
 | `--integration` | the remote's default branch | The branch work merges into, used to tell when a change has landed |
 | `--idle-ttl` | `15m` | Idle time before the files of an agent that is at work are let go |

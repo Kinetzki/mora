@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"flag"
 	"fmt"
 	"net"
 	"net/http"
@@ -39,7 +40,7 @@ func runHost(ctx context.Context, env *Env, args []string) error {
 	fs := newFlags(env, "host", "[flags]")
 	name := fs.String("name", "", "your display name (default: git user.name)")
 	listen := fs.String("listen", "", "address teammates connect to (default: your LAN address; 127.0.0.1 for this machine only)")
-	port := fs.Int("port", defaultPort, "port to listen on (0 picks a free one)")
+	port := fs.Int("port", defaultPort, "port to listen on (0 picks any free one). Without it, the next free port is used when this one is taken")
 	crossBranch := fs.String("cross-branch", "deny", "files held on another branch: deny, or warn and allow")
 	integration := fs.String("integration", "", "branch work merges into (default: the remote's default branch)")
 	inviteTTL := fs.Duration("invite-ttl", hub.DefaultInviteTTL, "how long the invite link works")
@@ -54,6 +55,8 @@ func runHost(ctx context.Context, env *Env, args []string) error {
 	if _, err := parseFlags(fs, args); err != nil {
 		return err
 	}
+	portPicked := false
+	fs.Visit(func(f *flag.Flag) { portPicked = portPicked || f.Name == "port" })
 	if err := checkClaudeMCP(*claudeMCP); err != nil {
 		return err
 	}
@@ -100,20 +103,15 @@ func runHost(ctx context.Context, env *Env, args []string) error {
 		return hostInBackground(ctx, env, repo, args, *agents, *claudeMCP, *noRehydrate)
 	}
 
-	lnLAN, err := net.Listen("tcp", net.JoinHostPort(ip.String(), strconv.Itoa(*port)))
-	if err != nil {
-		return fmt.Errorf("can't listen on %s:%d (%v); pick another --port", ip, *port, err)
-	}
-	actualPort := lnLAN.Addr().(*net.TCPAddr).Port
-	listeners := []net.Listener{lnLAN}
+	addrs := []string{ip.String()}
 	if !ip.IsLoopback() {
-		lnLocal, err := net.Listen("tcp", net.JoinHostPort("127.0.0.1", strconv.Itoa(actualPort)))
-		if err != nil {
-			lnLAN.Close()
-			return fmt.Errorf("can't listen on 127.0.0.1:%d: %v", actualPort, err)
-		}
-		listeners = append(listeners, lnLocal)
+		addrs = append(addrs, "127.0.0.1")
 	}
+	listeners, err := hubListeners(addrs, *port, portPicked)
+	if err != nil {
+		return err
+	}
+	actualPort := listeners[0].Addr().(*net.TCPAddr).Port
 
 	publicURL := fmt.Sprintf("http://%s:%d", ip, actualPort)
 	h := hub.New(hub.Config{State: cfg, RepoFingerprint: fingerprint, IntegrationBranch: *integration, PublicURL: publicURL,
@@ -269,6 +267,40 @@ func listenIP(listen string) (net.IP, error) {
 		return nil, err
 	}
 	return best.IP, nil
+}
+
+// hubListeners opens the hub's port on every address. Each session on a
+// machine needs a port of its own, so unless the user picked this one, a taken
+// port means the next free one.
+func hubListeners(addrs []string, port int, picked bool) ([]net.Listener, error) {
+	listeners, err := listenOn(addrs, port)
+	if err == nil {
+		return listeners, nil
+	}
+	if picked {
+		return nil, fmt.Errorf("%w; pick another --port, or leave it out to get a free one", err)
+	}
+	for next := port + 1; next <= port+20; next++ {
+		if listeners, nextErr := listenOn(addrs, next); nextErr == nil {
+			return listeners, nil
+		}
+	}
+	return nil, fmt.Errorf("%w, nor on the 20 ports after it; pick one with mora host --port", err)
+}
+
+// listenOn opens the same port on every address, or on none.
+func listenOn(addrs []string, port int) ([]net.Listener, error) {
+	var listeners []net.Listener
+	for _, addr := range addrs {
+		ln, err := net.Listen("tcp", net.JoinHostPort(addr, strconv.Itoa(port)))
+		if err != nil {
+			closeAll(listeners)
+			return nil, fmt.Errorf("can't listen on %s:%d (%w)", addr, port, err)
+		}
+		listeners = append(listeners, ln)
+		port = ln.Addr().(*net.TCPAddr).Port // port 0 became a real one, which the next address must share
+	}
+	return listeners, nil
 }
 
 func closeAll(ls []net.Listener) {
@@ -489,11 +521,13 @@ func runEnd(ctx context.Context, env *Env, args []string) error {
 		return err
 	}
 	err = sess.Client(requestTimeout).Do(ctx, http.MethodPost, "/v1/admin/end", nil, nil)
-	if client.IsUnreachable(err) && sess.Host && !listening(ctx, sess.HubURL) && ctx.Err() == nil {
+	died := client.IsUnreachable(err) && !listening(ctx, sess.HubURL) && ctx.Err() == nil
+	if sess.Host && (died || client.IsSessionGone(err)) {
 		// The hub is gone (killed, or the machine restarted): only its
 		// session file is left, and it would make this clone look joined.
-		// A hub that is slow, or a request cut short by Ctrl+C, keeps it:
-		// removing it would leave a running hub nothing can stop.
+		// Another project's hub may have its port by now, and doesn't know
+		// this token. A hub that is slow, or a request cut short by Ctrl+C,
+		// keeps the file: removing it would leave a running hub nothing can stop.
 		if err := sess.Remove(); err != nil {
 			return err
 		}

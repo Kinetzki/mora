@@ -12,6 +12,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"mora/internal/client"
 )
 
 // inProcessHub stands in for the detached hub process: it runs `mora host`
@@ -186,4 +188,125 @@ func TestEndKeepsTheSessionOfAHubThatStillListens(t *testing.T) {
 	if _, err := os.Stat(file); err != nil {
 		t.Fatalf("mora end removed the session of a hub that still listens: %v", err)
 	}
+}
+
+func TestEndClearsADeadSessionWhosePortAnotherHubHas(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git not installed")
+	}
+	alice := newPerson(t, newOrigin(t), "alice")
+	startHost(t, alice)
+	other := newPerson(t, newOrigin(t), "alice")
+	link, _ := startHost(t, other)
+	base, _, err := client.ParseInvite(link)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pointSessionAt(t, alice, base) // as after a reboot, with the other project hosted first
+
+	if code, out, errOut := alice.run("", "end"); code != ExitOK || !strings.Contains(out, "wasn't running") {
+		t.Fatalf("end with another hub on the port: exit %d, %s %s", code, out, errOut)
+	}
+	if code, _, _ := alice.run("", "status"); code != ExitNotJoined {
+		t.Fatalf("the stale session survived mora end: status exit %d", code)
+	}
+	if out := other.mustRun("status"); !strings.Contains(out, "alice (you)") {
+		t.Fatalf("the other project's session was affected:\n%s", out)
+	}
+}
+
+func TestEndByAGuestWhoWasRemovedKeepsTheirSession(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git not installed")
+	}
+	origin := newOrigin(t)
+	alice, bob := newPerson(t, origin, "alice"), newPerson(t, origin, "bob")
+	link, _ := startHost(t, alice)
+	bob.mustRun("join", link, "--name", "bob", "--agents", "none")
+	alice.mustRun("kick", "bob")
+
+	if code, out, _ := bob.run("", "end"); code == ExitOK || strings.Contains(out, "wasn't running") {
+		t.Fatalf("a removed guest was told the hub had stopped: exit %d, %s", code, out)
+	}
+}
+
+func TestInitHostsBesideAnotherSession(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git not installed")
+	}
+	// If this fails, something else has the port, which is just as good.
+	if ln, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", defaultPort)); err == nil {
+		t.Cleanup(func() { ln.Close() })
+	}
+	alice := newPerson(t, newOrigin(t), "alice")
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	stopped := make(chan struct{})
+	var out, errOut syncBuffer
+	env := alice.env("1\nalice\n\n1\n2\n", &out, &errOut) // host, name, no agents, wait, just me
+	env.StartHub = inProcessHub(ctx, alice, stopped)
+
+	if code := Main(ctx, env, []string{"init"}); code != ExitOK {
+		t.Fatalf("mora init: exit %d\n%s\n%s", code, out.String(), errOut.String())
+	}
+	link := inviteRE.FindString(out.String())
+	if link == "" || strings.Contains(link, fmt.Sprintf(":%d/", defaultPort)) {
+		t.Fatalf("invite link %q; want one on another port\n%s", link, out.String())
+	}
+	if s := alice.mustRun("status"); !strings.Contains(s, "alice (you)") {
+		t.Fatalf("status on the other port:\n%s", s)
+	}
+	alice.mustRun("end")
+	select {
+	case <-stopped:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the hub didn't stop after mora end")
+	}
+}
+
+func TestHubListenersFindAPort(t *testing.T) {
+	busy, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { busy.Close() })
+	taken := busy.Addr().(*net.TCPAddr).Port
+	// 127.0.0.2 plays the LAN address. Its port is free, as it is beside a
+	// session hosted for this machine only.
+	lan := []string{"127.0.0.2", "127.0.0.1"}
+
+	t.Run("taken and not picked", func(t *testing.T) {
+		got, err := hubListeners(lan, taken, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { closeAll(got) })
+		first, second := got[0].Addr().(*net.TCPAddr).Port, got[1].Addr().(*net.TCPAddr).Port
+		if first != second || first <= taken || first > taken+20 {
+			t.Fatalf("ports %d and %d; want the same one, just after %d", first, second, taken)
+		}
+	})
+	t.Run("taken and picked", func(t *testing.T) {
+		got, err := hubListeners(lan, taken, true)
+		if err == nil {
+			closeAll(got)
+			t.Fatal("a port the user picked was replaced")
+		}
+		if want := fmt.Sprintf("127.0.0.1:%d", taken); !strings.Contains(err.Error(), want) || !strings.Contains(err.Error(), "--port") {
+			t.Fatalf("error %q should name %s and --port", err, want)
+		}
+		ln, err := net.Listen("tcp", fmt.Sprintf("127.0.0.2:%d", taken))
+		if err != nil {
+			t.Fatalf("the first address stayed open after the second failed: %v", err)
+		}
+		ln.Close()
+	})
+	t.Run("an address this machine doesn't have", func(t *testing.T) {
+		if got, err := hubListeners([]string{"192.0.2.1"}, taken, false); err == nil {
+			closeAll(got)
+			t.Fatal("listened on an address that isn't this machine's")
+		} else if !strings.Contains(err.Error(), "192.0.2.1") {
+			t.Fatalf("error %q should name the address", err)
+		}
+	})
 }

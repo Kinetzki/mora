@@ -131,7 +131,8 @@ go test -run '^$' -fuzz '^FuzzStateInvariants$' -fuzztime 60s ./internal/state  
   - The child runs in the clone's root (a Windows process's working directory can't be deleted) and writes `hostInfo` to the ready file once it listens. The parent then prints the banner and wires agents.
   - If the parent gives up (30 s, or Ctrl+C), it kills the child, so no hub comes up later unannounced.
   - Tests inject `Env.StartHub` or pass `--foreground`; never spawn the test binary.
-  - `mora end` clears the session of a hub that died, but only when nothing listens on its port and the request wasn't cancelled. A slow hub must keep its session file, or nothing could stop it.
+  - Several hubs run side by side, one per clone. `hubListeners` moves on from the default port when it is taken, never from one given with `--port`. So a dead hub's port may belong to another project's hub, which answers 401.
+  - `mora end` clears the session of a hub that died, but only when nothing listens on its port (and the request wasn't cancelled) or a hub there doesn't know the token. A slow hub must keep its session file, or nothing could stop it.
 - **Colour.** Use `env.out()` / `env.errs()` (`style.go`). They are off unless that stream is a terminal that takes escape codes and `NO_COLOR`/`TERM=dumb` are unset.
   - `terminalOutput` turns on escape codes in Windows consoles and reports whether that worked; a console that can't counts as plain, like a pipe.
   - Tables use `printTable`, which aligns by plain-text width; `text/tabwriter` counts escape codes and misaligns.
