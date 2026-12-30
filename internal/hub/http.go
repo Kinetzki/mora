@@ -35,6 +35,7 @@ func (h *Hub) Handler() http.Handler {
 	mux.HandleFunc("POST /v1/task", h.authed(h.handleTask))
 	mux.HandleFunc("POST /v1/role", h.authed(h.handleRole))
 	mux.HandleFunc("POST /v1/listen", h.authed(h.handleListen))
+	mux.HandleFunc("POST /v1/wake", h.authed(h.handleWake))
 	mux.HandleFunc("POST /v1/lane", h.authed(h.handleLane))
 	mux.HandleFunc("POST /v1/lane/leave", h.authed(h.handleLeaveLane))
 	mux.HandleFunc("POST /v1/message", h.authed(h.handleMessage))

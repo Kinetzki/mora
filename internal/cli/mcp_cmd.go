@@ -137,7 +137,7 @@ func (f *mcpForwarder) call(ctx context.Context, name string, args json.RawMessa
 	defer cancel()
 	transport := &mcp.StreamableClientTransport{
 		Endpoint:             strings.TrimSuffix(sess.HubURL, "/") + "/mcp",
-		HTTPClient:           &http.Client{Transport: hubAuth{token: sess.Token, agent: f.agent, branch: (&gitx.Repo{Root: f.root}).Branch()}},
+		HTTPClient:           &http.Client{Transport: hubAuth{token: sess.Token, agent: f.agent, branch: (&gitx.Repo{Root: f.root}).Branch(), wakes: f.env.startedAgain(f.root, f.agent)}},
 		MaxRetries:           -1,
 		DisableStandaloneSSE: true, // one call per connection; the hub sends nothing unprompted
 	}
@@ -163,9 +163,13 @@ func (f *mcpForwarder) call(ctx context.Context, name string, args json.RawMessa
 	return res, nil
 }
 
-// hubAuth adds the session token, the agent the calls are for and the
-// clone's branch (MCP tool calls carry none) to every request to the hub.
-type hubAuth struct{ token, agent, branch string }
+// hubAuth adds the session token, the agent the calls are for, the clone's
+// branch (MCP tool calls carry none) and whether that agent is started again once
+// files it was denied are free to every request to the hub.
+type hubAuth struct {
+	token, agent, branch string
+	wakes                bool
+}
 
 func (a hubAuth) RoundTrip(r *http.Request) (*http.Response, error) {
 	r = r.Clone(r.Context())
@@ -175,6 +179,9 @@ func (a hubAuth) RoundTrip(r *http.Request) (*http.Response, error) {
 	}
 	if a.branch != "" {
 		r.Header.Set(api.BranchHeader, url.PathEscape(a.branch))
+	}
+	if a.wakes {
+		r.Header.Set(api.WakesHeader, "1")
 	}
 	return http.DefaultTransport.RoundTrip(r)
 }

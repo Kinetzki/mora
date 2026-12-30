@@ -79,7 +79,7 @@ func TestStartTaskShowsWhoIsOnWhat(t *testing.T) {
 	got := start(two, "settings page")
 	wantText(t, "the second", got,
 		"What others are working on:\n- another agent working in this clone (claude 1): \"invite expiry\"\n",
-		"Files others hold right now (don't edit these):\n- bob (claude 1) on main, \"(edited without declared intent)\": docs/api.md\n- another agent working in this clone (claude 1) on main: invite.go, invite_test.go\n",
+		"Files others hold right now (don't edit these; to wait for one, claim it, and the denial says how you hear that it is free):\n- bob (claude 1) on main, \"(edited without declared intent)\": docs/api.md\n- another agent working in this clone (claude 1) on main: invite.go, invite_test.go\n",
 		"If one of them is already on your task, tell your user instead of doing it twice.")
 	wantNoText(t, "the second", got, "settings page\"", "own.go")
 

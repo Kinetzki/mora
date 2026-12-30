@@ -503,6 +503,31 @@ func TestDirtyLeavesOutLitter(t *testing.T) {
 	}
 }
 
+func TestDirtyOfSomeFiles(t *testing.T) {
+	r := newRepo(t)
+	for _, name := range []string{"Src/Api.ts", "app/[id]/page.tsx", "app/i/page.tsx", "clean.ts", "gone.ts", "other.ts"} {
+		write(t, r.Root, name, "one\n")
+	}
+	git(t, r.Root, "add", "-A")
+	git(t, r.Root, "commit", "-q", "-m", "one")
+	for _, name := range []string{"Src/Api.ts", "app/[id]/page.tsx", "app/i/page.tsx", "other.ts", "new.ts"} {
+		write(t, r.Root, name, "two\n")
+	}
+	if err := os.Remove(filepath.Join(r.Root, "gone.ts")); err != nil {
+		t.Fatal(err)
+	}
+	for _, tt := range []struct{ only, want []string }{
+		{[]string{"src/api.ts", "clean.ts"}, []string{"Src/Api.ts"}}, // as one agent wrote it, and as git has it
+		{[]string{"app/[id]/page.tsx"}, []string{"app/[id]/page.tsx"}},
+		{[]string{"gone.ts", "new.ts", "never.ts"}, []string{"gone.ts", "new.ts"}},
+		{[]string{"clean.ts"}, nil},
+	} {
+		if got, err := r.Dirty(tt.only...); err != nil || !slices.Equal(got, tt.want) {
+			t.Errorf("Dirty(%q) = %q, %v; want %q", tt.only, got, err, tt.want)
+		}
+	}
+}
+
 // Hooks list files while the agent or the user runs git. Refreshing the index
 // takes its lock, and a commit at that moment would fail.
 func TestDirtyDoesNotTouchTheIndex(t *testing.T) {

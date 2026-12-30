@@ -29,11 +29,14 @@ const (
 	// non-zero exit as an event of its own. It may have changed files too.
 	PostShellFailed Event = "post-shell-failed"
 	Stop            Event = "stop"
-	SessionEnd      Event = "session-end"
+	// Wake fires with Stop and goes on after the turn. It starts the next one
+	// once files the agent was denied are free.
+	Wake       Event = "wake"
+	SessionEnd Event = "session-end"
 )
 
 // Events lists every event in the order hook configs declare them.
-var Events = []Event{SessionStart, Prompt, PreEdit, PostEdit, PreShell, PostShell, PostShellFailed, Stop, SessionEnd}
+var Events = []Event{SessionStart, Prompt, PreEdit, PostEdit, PreShell, PostShell, PostShellFailed, Stop, Wake, SessionEnd}
 
 // ParseEvent validates an event name from the command line.
 func ParseEvent(s string) (Event, error) {
@@ -118,6 +121,10 @@ type Env struct {
 	// ClaudeMCP is how Claude Code reaches the hub: MCPProject or MCPLocal.
 	// "" keeps what the clone already uses; a new clone gets MCPProject.
 	ClaudeMCP string
+	// ClaudeWake says whether a Claude Code session is started again once files
+	// it was denied are free: WakeOn or WakeOff. "" keeps what the clone already
+	// does; a new clone gets WakeOff, since that is for its user to choose.
+	ClaudeWake string
 	// RunClaude runs the claude CLI with args in the repo root; nil means
 	// "not installed". Tests replace it.
 	RunClaude func(args ...string) (string, error)

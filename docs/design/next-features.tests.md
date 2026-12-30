@@ -2,7 +2,7 @@
 
 Design: [next-features.md](next-features.md)
 
-Rows marked "manual" are run by a person; the rest are automated. Rows about messages (B5) are built and name their Go tests in brackets.
+Rows marked "manual" are run by a person; the rest are automated. Rows about waking (B3, B4) and messages (B5) are built. Where a Go test doesn't carry the row's id, the row names it in brackets.
 
 ## VersionCheck
 
@@ -65,48 +65,62 @@ Rows marked "manual" are run by a person; the rest are automated. Rows about mes
 
 | ID | Given | When | Then | Probes | Level | Covers |
 |---|---|---|---|---|---|---|
-| T-WAKESTATE-01 | agent W was denied a file | it polls with ticket 0 | `waiting` with a ticket | | unit | R2 |
-| T-WAKESTATE-02 | W is waiting | the file is freed and W polls | `ready` with the path | release; commit; expiry; unlock; kick of the holder | unit | R2, F1 |
-| T-WAKESTATE-03 | W was told `ready` | it polls again | `none` | | unit | R4, A1 |
-| T-WAKESTATE-04 | two hooks of one agent | the older polls | `superseded`; the newer goes on | | unit | R4, A6 |
-| T-WAKESTATE-05 | an ended wait | another agent takes the file before W polls | `waiting`, not `ready` | | unit | R2, R4 |
-| T-WAKESTATE-06 | an ended wait | W claims the file, or `EndWake` runs, then W polls | `none` | | unit | R4, A1 |
-| T-WAKESTATE-07 | a wait a `mora agent wait` polled | the file frees within 10 s of that poll, or later | not ended within; ended later | 2 s; exactly 10 s; 60 s | unit | R4, A15 |
-| T-WAKESTATE-08 | the developer was denied | the file frees | no ended wait is recorded | | unit | R2, A19 |
-| T-WAKESTATE-09 | W holds another file and polls for longer than `ActiveTTL` | time passes | that lease still lapses | | unit | Q2, A17, CLAUDE |
-| T-WAKESTATE-10 | waits and a waiting hook | `EndWake` runs, the guest leaves, or nothing polls for `WaiterTTL` | the hook and ended waits are gone, and a blocked wait survives `EndWake`; polled waits outlive `WaiterTTL` | | unit | R2, A17, A21 |
-| T-WAKESTATE-11 | W was denied two files in one claim | one frees, W polls, then the other frees | `waiting` after the first; `ready` with both after the second | two separate claims give two wakes | unit | R4, A22 |
+| T-WAKESTATE-01 | agent W was denied a file | a new hook asks | `waiting` with a ticket, also when the file is free by then; its next question gets the answer | | unit | R2 |
+| T-WAKESTATE-02 | W is waiting | the file is freed and W's hook asks | `ready` with the path, what W wanted it for and how long it waited | release; commit; revert; expiry; unlock; kick of the holder | unit | R2, F1 |
+| T-WAKESTATE-03 | W was told `ready` | the hook asks again, W starts, and its turn ends without the file | the same answer again; then `none`, for this hook and the next | | unit | R4, A1 |
+| T-WAKESTATE-04 | two hooks of one agent | the older asks; W is prompted | `none` for the older, and for both after the prompt | | unit | R4, A6 |
+| T-WAKESTATE-05 | a free file W waits for | another agent takes it before W's hook asks | `waiting`, and that agent is told that W wants the file; `ready` once it is free again. A new denial wakes W again | | unit | R2, R4 |
+| T-WAKESTATE-06 | a free file W waits for | W takes it, another conversation starts there, W gets a read-only role, or W's window closes | `none`; nothing is left of a closed window | | unit | R4, A1, A31 |
+| T-WAKESTATE-07 | a `mora agent wait` asked about the file | the file is free and the hook asks | `waiting` within 10 s of that question, `ready` later; `none` once that command has told W | 2 s; exactly 10 s; 60 s; two files of one claim, one of them asked about | unit | R4, A15 |
+| T-WAKESTATE-08 | the developer was denied | the file frees | their wait is gone, and nobody is woken | | unit | R2, A19 |
+| T-WAKESTATE-09 | W holds another file and its hook asks for longer than `ActiveTTL` | time passes | that lease still lapses | | unit | Q2, A17, CLAUDE |
+| T-WAKESTATE-10 | waits and a waiting hook | the hook keeps asking for over an hour, W is prompted, the machine sleeps for 8 h, nobody asks for 15 minutes, or the guest leaves | the waits outlive the first three and lapse with the fourth; nothing is left of a guest who left | | unit | R2, A17 |
+| T-WAKESTATE-11 | W was denied two files in one claim, and a third in another | they are freed one by one | `waiting` until both of the first claim are free; the other claim doesn't wait for them | both claims free at once: one start, the longest wait first | unit | R4, A22 |
+| T-WAKESTATE-12 | W is at work | it reads in a notice that the file is free | `none`; but `ready` when the notice was left out for lack of room, or the file was taken and freed again since | | unit | R4, A1 |
+| T-WAKESTATE-13 | two agents wait for one file | it is freed | the first to ask is woken; the other when the first releases it, ends its turn without it, or hasn't taken it after 2 minutes | the first one holds it for over an hour; the first one reads a notice about it | unit | R2, A28 |
+| T-WAKESTATE-14 | W gets a role that isn't read-only, and works on for two hours after the denial | its turn ends and the file is free | `ready` | | unit | R2, A17, A31 |
+| T-WAKESTATE-15 | W's conversation is resumed in another window | the file is freed | the old window's hook is told `none`, the new one's `ready` | | unit | R2 |
+| T-WAKESTATE-16 | two waiting hooks | the hub is started anew from its saved state | they go on with their tickets, and who was woken still goes first | saved by a version that kept only the folded name (TestAWaitSavedByAnOlderMora) | unit | R2, R5, A28 |
 
 ## WakeAPI
 
 | ID | Given | When | Then | Probes | Level | Covers |
 |---|---|---|---|---|---|---|
-| T-WAKEAPI-01 | a denied agent | `/v1/wake` with its agent header | the state's answer as JSON | | integration | R2 |
-| T-WAKEAPI-02 | a polling hook | that agent's `prompt`, `session-start` or `session-end` hook arrives, then it polls | `superseded` or `none` | | integration | R4, A6 |
-| T-WAKEAPI-03 | a session | a bad request is posted | 400 or 401; no header gives `none` | bad session id; unknown field; no token; no header; malformed header | integration | R5 |
+| T-WAKEAPI-01 | a denied agent | its hook asks before and after the release | `waiting` with a ticket, then `ready` with the files and a text that names them, how long ago they were denied and what they were wanted for | denied by `claim_scope`; by an edit, which names no reason | integration | R2 |
+| T-WAKEAPI-02 | a waiting hook | the agent's next hook arrives, then the waiting one asks | `none` after a prompt, a closed window or another conversation; the wait itself is gone only with the last | compaction and a late `stop` change nothing; nor do other windows and other people | integration | R4, A6 |
+| T-WAKEAPI-03 | a session | a bad request is posted | 400 or 401; a call that names no known agent gets `none`, and takes nobody's answer | unknown field; no token; no header; malformed header; a terminal; another person's agent | integration | R5 |
+| T-WAKEAPI-04 | an agent that is woken, and one that isn't (TestADenialSaysHowTheAgentHearsThatTheFileIsFree) | each is denied a file | the first is told to end its turn, the second gets the `mora agent wait` command | `claim_scope`; an edit | integration | R2, R5, A14 |
 
 ## WakeHook
 
 | ID | Given | When | Then | Probes | Level | Covers |
 |---|---|---|---|---|---|---|
-| T-WAKEHOOK-01 | the hub answers `waiting` then `ready` | the hook runs | exit 2; stderr names the files; stdout empty | one path; several | integration | R2, F3 |
-| T-WAKEHOOK-02 | no session, an ended one, or a headless run | the hook runs | exit 0 without calling the hub | `sdk-cli`; `sdk-ts` | unit | R5, A14 |
-| T-WAKEHOOK-03 | the extension or a terminal | the hook runs | it polls | `claude-vscode`; unset | unit | R2, F7, A14 |
+| T-WAKEHOOK-01 | the hub answers `waiting` then `ready` | the hook runs | exit 2; stderr has the hub's text; stdout empty | one of the files has uncommitted changes: they are named; git can't tell: they aren't | integration | R2, F3 |
+| T-WAKEHOOK-02 | no session, an ended one, a headless run, or another agent program | the hook runs | exit 0 without calling the hub | `sdk-cli`; `sdk-ts`; `sdk-py`; a GitHub workflow; Cursor; `mora hook codex wake` | unit | R5, A14 |
+| T-WAKEHOOK-03 | the extension, the desktop app or a terminal | the hook runs | it polls | `claude-vscode`; `claude-desktop`; `cli`; unset under Claude Code's own process | unit | R2, F7, A14 |
 | T-WAKEHOOK-04 | no agent id can be found | the hook runs | exit 0 | | unit | R5 |
-| T-WAKEHOOK-05 | the hub answers `none` or `superseded` | the hook polls | exit 0, silent | | integration | R4, A6 |
-| T-WAKEHOOK-06 | a waiting hook | polls fail | two failures then an answer goes on; three in a row exit 0 | | integration | R5, A18 |
-| T-WAKEHOOK-07 | a waiting hook | the session file is removed or its token changes | exit 0 at the next poll | leave; kick; rejoin | integration | R5 |
-| T-WAKEHOOK-08 | an old hub, a gone session, a panic or bad stdin | the hook runs | exit 0, never 2 | 404; 401; panic; empty payload; BOM | unit | R5, F3 |
-| T-WAKEHOOK-09 | a hub that keeps answering `waiting` | 4 h pass | exit 0; calls are at least 2 s apart | | unit | A8, Q2 |
+| T-WAKEHOOK-05 | the hub answers `none` | the hook asks | exit 0 after one question, silent | | integration | R4, A6 |
+| T-WAKEHOOK-06 | a waiting hook | its window closes, or the hub is away | it ends with its window, in an outage too; it rides out 8 hours without a hub, and gives up after 30 questions when it never got an answer | the hub is back just before that; the hook is stopped | unit | R5, A18, F15 |
+| T-WAKEHOOK-07 | a waiting hook | the clone leaves, is kicked, or joins again | exit 0 at the next question, silent | leave; kick; rejoin | integration | R5 |
+| T-WAKEHOOK-08 | an old hub, a gone session, an unknown answer, a panic or bad stdin | the hook runs | exit 0, never 2 | 404; 401; 410; 500; panic; empty payload; a BOM before a good one | unit | R5, F3 |
+| T-WAKEHOOK-09 | a hub that keeps answering `waiting` | hours pass | it goes on with the ticket it got; questions are at least 2 s apart | | unit | A8, Q2 |
 
 ## ClaudeWiring
 
 | ID | Given | When | Then | Probes | Level | Covers |
 |---|---|---|---|---|---|---|
-| T-WIRING-01 | a new clone | Claude is installed with `on` | `Stop` holds the old hook and the wake hook with `asyncRewake` and timeout 14400 | | unit | R7, D5, A8 |
+| T-WIRING-01 | a new clone | Claude is installed with `on` | `Stop` holds the old hook and the wake hook with `asyncRewake` and timeout 86400; no other event runs it | | unit | R7, D5, A8 |
 | T-WIRING-02 | a clone with the wake hook, or without | it is reinstalled with no choice, `on` or `off` | no choice keeps it; `on` adds once; `off` removes it; other people's hooks stay | | unit | R7, D5 |
-| T-WIRING-03 | `mora init` with Claude Code chosen | the questions run | "No" is preselected; "Yes" wires the hook; without Claude it is not asked | host; join | integration | R7, D5 |
-| T-WIRING-04 | a clone with the wake hook on or off | `mora doctor`, uninstall, and `--claude-wake maybe` | doctor reports no drift; uninstall removes every mora hook; the bad value is a usage error | | unit | R7, D5 |
+| T-WIRING-03 | `mora init` with Claude Code chosen | the questions run | "Go on by itself" is preselected and wires the hook; "Wait for you" doesn't; without Claude Code it is not asked. `mora restart` keeps what was chosen since | host; join | integration | R7, D5, A29 |
+| T-WIRING-04 | a clone with the wake hook on or off | `mora doctor`, uninstall, and `--claude-wake maybe` | doctor says which it is and reports no drift, except for a changed timeout; uninstall removes every mora hook; the bad value is a usage error | `mora install`; `host`; `join` | unit | R7, D5 |
+
+## WaitCommand
+
+| ID | Given | When | Then | Probes | Level | Covers |
+|---|---|---|---|---|---|---|
+| T-WAIT-01 | a released file with uncommitted changes, and one without (TestWaitForTheCommit) | `mora agent wait --committed` runs for both, in the same clone and in a teammate's | exit 3 at the timeout, naming the first file and whose changes they are; exit 0 soon after the commit; without the flag it returns at once | `--json`; a broken git index: exit 1 | integration | R2, A30 |
+| T-WAIT-02 | files with changes and without (TestDirtyOfSomeFiles) | git is asked about some of them | only those are looked at | another letter case; `app/[id]/page.tsx`; a deleted, a new and an unknown file | unit | A30 |
+| T-WAIT-03 | a file two sessions changed and released, one after the other (TestCommitCompletesTheRecordOfEverySession) | it is committed | both change records get the commit | | unit | A30 |
 
 ## Messages
 
@@ -150,18 +164,21 @@ Rows marked "manual" are run by a person; the rest are automated. Rows about mes
 | T-SEAM-03 | S3 | a real hub and clone | PostCommit posts a commit | the hub frees what CommitRule says | integration | R1, F10 |
 | T-SEAM-04 | S4 | a commit posted with an agent header | the hub handles it | the state receives that agent and `StatusKnown` | integration | R1, F2 |
 | T-SEAM-05 | S5 | W waits on a file | a commit frees it | W's next poll is `ready` | unit | R1, R2 |
-| T-SEAM-06 | S6 | a real hub | the hook's requests are decoded | every field is accepted and answered | integration | R2 |
+| T-SEAM-06 | S6 | a real hub and a clone with the wake hook | a session is denied a file, ends its turn, and the file is released | the denial promises a start, the installed hook exits 2 with the text, and the edit is then allowed; a headless run and a clone without the hook get the `mora agent wait` command | integration | R2, R7 |
 | T-SEAM-07 | S7 | two guests | one polls | it never sees the other's waits | integration | R2 |
 | T-SEAM-08 | S8 | the installed command string | it is run as `mora` arguments | it reaches the wake hook | integration | R7, CLAUDE |
 | T-SEAM-09 | S9 | a real hub (TestMessagesReachTheMainConversationOnce) | a message sent over HTTP is read through a hook, then the hook runs again | the second reply doesn't have it | integration | R8 |
 | T-SEAM-10 | S10 | a host without the routes and the tool (TestMessagesWithAnOlderHost) | the commands run, and the tool is called through `mora mcp` | each says that the host's mora is older | integration | R5, R8 |
 | T-E2E-01 | R6 flow | manual: `main` as merged | the workflow is run with v0.1.0 | a downloadable release whose Windows binary hosts a session | e2e | R6, D3 |
 | T-E2E-02 | R1 flow | two clones, an agent holding a file in one | it edits and commits | a teammate's agent can claim the file at once | e2e | R1, D1 |
-| T-E2E-03 | R2 flow | W denied, its wake hook running | the holder commits | the hook exits 2 within 5 s and W's edit is then allowed | e2e | R2, Q1 |
-| T-E2E-04 | R2 failure path | a waiting hook | the hub ends | the hook exits 0 and nothing is woken | e2e | R5 |
+| T-E2E-03 | R2 flow | W denied, its wake hook running (TestEndToEnd) | the holder commits | the hook exits 2 and W's edit is then allowed, with the advice to fetch that commit | e2e | R2 |
+| T-E2E-04 | R2 failure path | waiting hooks of the host and of a guest | the session ends | each exits 0 once it hears of it or its clone leaves; nobody is woken | e2e | R5 |
 | T-E2E-05 | R8 flow | two people's agents in two clones (TestEndToEnd) | one asks whoever holds a file, the other answers | each reads the other's line at its next prompt or mora call, once | e2e | R8, D9 |
 | T-MANUAL-01 | S8 | manual: a throwaway `Stop` hook with `asyncRewake` in Claude Code in VS Code | it exits 2 after the turn has ended | a new turn starts by itself and shows the hook's text | e2e | R2, F3 |
-| T-MANUAL-02 | S8 | manual: a `Stop` hook with timeout 14400 | it waits 11 minutes, then exits 2 | the session still wakes | e2e | A8, F4 |
+| T-MANUAL-02 | S8 | manual: a `Stop` hook with a timeout of hours | it waits 11 minutes, then exits 2 | the session still wakes | e2e | A8, F4 |
+| T-MANUAL-03 | R2 flow | manual: a real Claude Code session with the installed hooks, denied a file another session holds | it ends its turn, the file is released, and nobody types anything | a turn starts within 5 s, and the session finishes its work on top of the other's | e2e | R2, Q1 |
+
+T-MANUAL-03 was run with the file committed, with uncommitted changes left in it, with a question typed while the session waited, and with the session's process killed, which ended the hook within 2 s.
 
 ## Coverage matrix
 
@@ -174,5 +191,5 @@ Rows marked "manual" are run by a person; the rest are automated. Rows about mes
 | R6 | T-VERSION-01 | | | | T-E2E-01 |
 | R7 | | | T-WIRING-01 | | T-SEAM-08 |
 | R8 | | | | T-MESSAGES-01 | T-E2E-05 |
-| Q1 | | | | | T-E2E-03 |
+| Q1 | | | | | T-MANUAL-03 |
 | Q2 | | | T-WAKESTATE-09 | | |

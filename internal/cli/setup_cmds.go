@@ -26,15 +26,15 @@ func runUninstall(_ context.Context, env *Env, args []string) error {
 func installOrUninstall(env *Env, args []string, install bool) error {
 	verb := map[bool]string{true: "install", false: "uninstall"}[install]
 	fs := newFlags(env, verb, "claude|codex|cursor|git|all ...")
-	claudeMCP := new(string)
+	claude := new(claudeChoice)
 	if install {
-		claudeMCP = claudeMCPFlag(fs)
+		claude = claudeFlags(fs)
 	}
 	pos, err := parseFlags(fs, args)
 	if err != nil {
 		return err
 	}
-	if err := checkClaudeMCP(*claudeMCP); err != nil {
+	if err := claude.check(); err != nil {
 		return err
 	}
 	if len(pos) == 0 {
@@ -80,9 +80,9 @@ func installOrUninstall(env *Env, args []string, install bool) error {
 		a, _ := adapters.Get(t)
 		var changes []adapters.Change
 		if install {
-			changes, err = a.Install(agentEnv(env, sess, *claudeMCP))
+			changes, err = a.Install(agentEnv(env, sess, *claude))
 		} else {
-			changes, err = a.Uninstall(agentEnv(env, sess, ""))
+			changes, err = a.Uninstall(agentEnv(env, sess, claudeChoice{}))
 		}
 		printChanges(env, t, changes)
 		if err != nil {
@@ -114,6 +114,8 @@ Use the mora command through your shell tool:
    so don't edit those files; pick other work or tell the user who holds them.
    If the task can't go on without them, wait in the background and claim them when it exits 0:
      mora agent wait <files...>
+   With --committed it also waits until nobody has uncommitted changes in them. Never write a
+   loop or a script of your own that waits.
    Files reported as "shared" (lockfiles, generated files) are never locked: edit them freely.
 3. Read any "staleWarnings" in the output: a teammate changed the file recently, and you may
    need to pull or merge first.
@@ -242,6 +244,11 @@ func doctorAgent(env *Env, repo *gitx.Repo, a adapters.Adapter, check func(bool,
 	case "codex":
 		note("codex: run /hooks inside Codex and trust the mora hooks, or they won't run")
 	case "claude":
+		if adapters.ClaudeWakes(wiring) {
+			check(true, "claude: a session that waits for a file starts again by itself once it is free", "")
+		} else {
+			note("claude: a session that waits for a file stays idle until you prompt it. To have it start again by itself: mora install claude --claude-wake on")
+		}
 		switch {
 		case adapters.ClaudeMCPMode(wiring) == adapters.MCPProject:
 			check(true, "claude reaches the hub through the mora server in .mcp.json (mora mcp)", "")

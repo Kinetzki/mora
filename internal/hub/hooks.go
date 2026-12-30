@@ -52,6 +52,7 @@ func (h *Hub) handleHook(_ http.ResponseWriter, r *http.Request, m *member) (any
 		}
 		if fresh {
 			h.st.EndTask(now, m.id, inst)
+			h.st.EndWaits(m.id, inst)
 		}
 		// A conversation that goes on (resumed, compacted) gets what it hasn't
 		// read yet; for a new one this opens its channel, with nothing unread.
@@ -65,13 +66,14 @@ func (h *Hub) handleHook(_ http.ResponseWriter, r *http.Request, m *member) (any
 		if err := h.st.StartSession(now, m.id, sid, inst, req.Agent, req.Branch); err != nil {
 			return nil, err
 		}
+		h.st.EndWake(m.id, inst)
 		typed := req.Source != api.SourceWake
 		return api.HookResponse{Context: joinText(
 			letGoText(h.st.TakeLetGo(now, m.id, sid)),
 			h.promptNews(m, channel, inst, typed),
 			h.saidOnce(m, inst, typed))}, nil
 	case "pre-edit":
-		return h.preEdit(m, req, inst)
+		return h.preEdit(m, req, inst, startedWhenFree(r.Header))
 	case "post-edit":
 		if req.Session == "" { // mora join reports what was modified before; no agent reads this
 			return h.found(m, req, "", 0)
@@ -91,6 +93,7 @@ func (h *Hub) handleHook(_ http.ResponseWriter, r *http.Request, m *member) (any
 		}
 		return api.HookResponse{}, h.st.EndTurn(now, m.id, inst, sid)
 	case "session-end":
+		h.st.EndWake(m.id, inst)
 		return api.HookResponse{}, h.st.EndSession(now, m.id, sid)
 	default:
 		return nil, fmt.Errorf("%w: unknown hook event %q", errBadRequest, event)
@@ -146,7 +149,7 @@ func ranFor(header http.Header) time.Duration {
 	return time.Duration(ms) * time.Millisecond
 }
 
-func (h *Hub) preEdit(m *member, req api.HookRequest, inst state.InstanceID) (api.HookResponse, error) {
+func (h *Hub) preEdit(m *member, req api.HookRequest, inst state.InstanceID, wakes bool) (api.HookResponse, error) {
 	paths, unusable := m.usablePaths(req.Paths)
 	if len(paths) == 0 {
 		return api.HookResponse{Context: unusable}, nil
@@ -168,7 +171,7 @@ func (h *Hub) preEdit(m *member, req api.HookRequest, inst state.InstanceID) (ap
 	}
 	results := toPathResults(res.Paths)
 	if !res.Granted {
-		return api.HookResponse{Deny: true, Reason: joinText(denyReason(results), unusable, h.saidOnce(m, inst, false)), Paths: results}, nil
+		return api.HookResponse{Deny: true, Reason: joinText(denyReason(results, wakes), unusable, h.saidOnce(m, inst, false)), Paths: results}, nil
 	}
 	notices := h.notices(m, sessionChannel(req.Session), inst, paths, true, 5)
 	return api.HookResponse{Context: joinText(warningsText(results), unusable, h.askForTask(m, inst), noticesText(notices), h.saidOnce(m, inst, false)), Paths: results}, nil

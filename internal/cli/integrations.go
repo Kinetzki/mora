@@ -19,17 +19,20 @@ import (
 	"mora/internal/gitx"
 )
 
+// claudeChoice is how the user wants Claude Code wired (see adapters.Env). What is
+// empty stays as the clone has it.
+type claudeChoice struct{ mcp, wake string }
+
 // agentEnv is where agent configs get written for this clone's session.
-// claudeMCP is adapters.MCPProject, adapters.MCPLocal, or "" for the clone's
-// current choice.
-func agentEnv(env *Env, sess *client.Session, claudeMCP string) adapters.Env {
+func agentEnv(env *Env, sess *client.Session, claude claudeChoice) adapters.Env {
 	ae := adapters.Env{
-		RepoRoot:  sess.RepoRoot,
-		UserHome:  env.UserHome,
-		CodexHome: env.Getenv("CODEX_HOME"),
-		HubURL:    sess.HubURL,
-		Token:     sess.Token,
-		ClaudeMCP: claudeMCP,
+		RepoRoot:   sess.RepoRoot,
+		UserHome:   env.UserHome,
+		CodexHome:  env.Getenv("CODEX_HOME"),
+		HubURL:     sess.HubURL,
+		Token:      sess.Token,
+		ClaudeMCP:  claude.mcp,
+		ClaudeWake: claude.wake,
 	}
 	if path := claudeCLI(env); path != "" {
 		ae.RunClaude = func(args ...string) (string, error) {
@@ -73,23 +76,33 @@ func bundledClaude(userHome string) string {
 	return newest
 }
 
-// claudeMCPFlag declares --claude-mcp for the commands that wire agents.
-func claudeMCPFlag(fs *flag.FlagSet) *string {
-	return fs.String("claude-mcp", "", "how Claude Code reaches the session: project (a .mcp.json entry that runs mora mcp; "+
+// claudeFlags declares --claude-mcp and --claude-wake for the commands that wire
+// agents.
+func claudeFlags(fs *flag.FlagSet) *claudeChoice {
+	c := &claudeChoice{}
+	fs.StringVar(&c.mcp, "claude-mcp", "", "how Claude Code reaches the session: project (a .mcp.json entry that runs mora mcp; "+
 		"works in the VS Code extension and the CLI) or local (claude mcp add). Default: what this clone uses already, else project")
+	fs.StringVar(&c.wake, "claude-wake", "", "on: a Claude Code session that ended its turn starts again by itself once files it was denied are free. "+
+		"off: it waits for you. Default: what this clone uses already, else off")
+	return c
 }
 
-func checkClaudeMCP(mode string) error {
-	switch mode {
+func (c claudeChoice) check() error {
+	switch c.mcp {
 	case "", adapters.MCPProject, adapters.MCPLocal:
+	default:
+		return usagef("--claude-mcp must be %s or %s", adapters.MCPProject, adapters.MCPLocal)
+	}
+	switch c.wake {
+	case "", adapters.WakeOn, adapters.WakeOff:
 		return nil
 	}
-	return usagef("--claude-mcp must be %s or %s", adapters.MCPProject, adapters.MCPLocal)
+	return usagef("--claude-wake must be %s or %s", adapters.WakeOn, adapters.WakeOff)
 }
 
 // installIntegrations wires the chosen agents and, with gitHooks, the git
 // hooks. which is "auto" (agents found on this machine), "none", or a list.
-func installIntegrations(env *Env, sess *client.Session, repo *gitx.Repo, which, claudeMCP string, gitHooks bool) {
+func installIntegrations(env *Env, sess *client.Session, repo *gitx.Repo, which string, claude claudeChoice, gitHooks bool) {
 	var agents []string
 	switch which {
 	case "", "auto":
@@ -107,7 +120,7 @@ func installIntegrations(env *Env, sess *client.Session, repo *gitx.Repo, which,
 			warnf(env, "  %v\n", err)
 			continue
 		}
-		changes, err := a.Install(agentEnv(env, sess, claudeMCP))
+		changes, err := a.Install(agentEnv(env, sess, claude))
 		if err != nil {
 			warnf(env, "  %s %v\n", env.errs().red(name+":"), err)
 			continue

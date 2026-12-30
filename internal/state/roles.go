@@ -97,6 +97,9 @@ func (s *State) SetRole(now time.Time, req RoleRequest) (holding []pathkey.Ref, 
 		}
 		s.emit(now, Event{Type: EventRoleUpdated, Actor: g.ID, ActorInstance: k.id, Message: msg})
 	}
+	if req.ReadOnly {
+		s.EndWaits(k.guest, k.id) // it may not change what it was waiting for
+	}
 	for _, l := range s.leasesOf(g.ID) {
 		if l.Instance == k.id && !l.Parked {
 			holding = append(holding, l.Path)

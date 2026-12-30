@@ -31,8 +31,10 @@ func TestTheHolderHearsWhoWaitsAndWhyOnce(t *testing.T) {
 		t.Fatalf("bob holds nothing, but hears %q", got)
 	}
 
-	f.tick(f.s.cfg.WaiterTTL)
-	f.take("alice", "main", "api.ts")
+	for range 2 {
+		f.pass(f.s.cfg.WaiterTTL/2, "", "")
+		f.take("alice", "main", "api.ts")
+	}
 	f.claim(ClaimRequest{Guest: "bob", Branch: "main", Paths: refs("api.ts"), Intent: "pagination again"})
 	if got := f.wanted("alice", ""); len(got) != 1 {
 		t.Fatalf("bob's new wait, after the first lapsed, gave %q", got)

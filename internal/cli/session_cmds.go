@@ -49,7 +49,7 @@ func runHost(ctx context.Context, env *Env, args []string) error {
 	parkedTTL := fs.Duration("parked-ttl", state.DefaultConfig().ParkedTTL, "how long uncommitted changes nobody is working on keep a file blocked for teammates")
 	agents := fs.String("agents", "auto", "agents to wire on this machine: auto, none, or a list like claude,codex")
 	noRehydrate := fs.Bool("no-rehydrate", false, "don't protect the files you already have modified")
-	claudeMCP := claudeMCPFlag(fs)
+	claude := claudeFlags(fs)
 	fresh := fs.Bool("new", false, "start a new session, even if the last one here never ended")
 	foreground := fs.Bool("foreground", false, "run the hub in this terminal until Ctrl+C, instead of in the background")
 	readyFile := fs.String("ready-file", "", "internal: where a background hub reports that it is up")
@@ -85,7 +85,7 @@ func runHost(ctx context.Context, env *Env, args []string) error {
 			*port, portPicked = last.Port, false
 		}
 	}
-	if err := checkClaudeMCP(*claudeMCP); err != nil {
+	if err := claude.check(); err != nil {
 		return err
 	}
 	cfg := state.DefaultConfig()
@@ -121,7 +121,7 @@ func runHost(ctx context.Context, env *Env, args []string) error {
 		return err
 	}
 	if !*foreground {
-		return hostInBackground(ctx, env, repo, args, *agents, *claudeMCP, *noRehydrate)
+		return hostInBackground(ctx, env, repo, args, *agents, *claude, *noRehydrate)
 	}
 
 	addrs := []string{ip.String()}
@@ -196,7 +196,7 @@ func runHost(ctx context.Context, env *Env, args []string) error {
 	} else {
 		claimModified(ctx, env, sess, repo, *noRehydrate) // before anyone can have the invite link
 		printHostBanner(env, info)
-		installIntegrations(env, sess, repo, *agents, *claudeMCP, true)
+		installIntegrations(env, sess, repo, *agents, *claude, true)
 		printf(env, "\n%s\n", env.out().dim("Press Ctrl+C to end the session. Activity:"))
 	}
 
@@ -407,12 +407,12 @@ func runJoin(ctx context.Context, env *Env, args []string) error {
 	name := fs.String("name", "", "your display name (default: git user.name)")
 	agents := fs.String("agents", "auto", "agents to wire: auto, none, or a list like claude,codex")
 	noRehydrate := fs.Bool("no-rehydrate", false, "don't protect the files you already have modified")
-	claudeMCP := claudeMCPFlag(fs)
+	claude := claudeFlags(fs)
 	pos, err := parseFlags(fs, args)
 	if err != nil {
 		return err
 	}
-	if err := checkClaudeMCP(*claudeMCP); err != nil {
+	if err := claude.check(); err != nil {
 		return err
 	}
 	if len(pos) != 1 {
@@ -461,7 +461,7 @@ func runJoin(ctx context.Context, env *Env, args []string) error {
 	printf(env, "Cross-branch edits: %s. Integration branch: %s.\n", resp.CrossBranch, resp.IntegrationBranch)
 
 	claimModified(ctx, env, sess, repo, *noRehydrate)
-	installIntegrations(env, sess, repo, *agents, *claudeMCP, true)
+	installIntegrations(env, sess, repo, *agents, *claude, true)
 	printf(env, "\nRestart any agent sessions that are already running so they load the new MCP server and hooks.\n")
 	return nil
 }

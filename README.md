@@ -9,6 +9,7 @@ mora gives everyone's agents a shared view of who is changing what:
 - **Claim before edit.** An agent claims the files it's about to change, with a one-line intent. Teammates' agents can see the claims.
 - **Blocked edits.** An edit to a file someone else holds is denied. The agent is told who holds it, on which branch, and why.
 - **Hand-off.** The holder's agent is told who needs the file and why, so it can let go early. When it does, whoever was waiting is told, along with a summary of what changed. Before editing, the next agent is also told whether to pull or merge first.
+- **Waiting sessions go on by themselves.** A Claude Code session that ended its turn because another one held a file starts again when the file is free, if you want that.
 - **Nothing stays locked by accident.** Two minutes after a session finishes, mora lets go of its files. Only uncommitted changes keep a file blocked, and only for teammates.
 - **Messages.** An agent can leave a message for another session, or for whoever holds a file.
 - **Roles.** Tell a session that it's your test runner, researcher or reviewer. Your other sessions can ask it for work, and in Claude Code it starts on that by itself.
@@ -106,8 +107,9 @@ mora init
 4. **How Claude Code connects** (only if you picked Claude Code). Both options work in the VS Code extension and the `claude` CLI.
    - **Through `.mcp.json`** (recommended). mora adds a server entry that just runs `mora mcp`. It holds no address or token, so it's safe to commit. It keeps working after you rejoin, without restarting Claude.
    - **Through `claude mcp add`.** This registers the hub for this folder only, in `~/.claude.json`.
-5. **A file held on another branch:** *Wait for it* (deny the edit, the default) or *Edit anyway* (allow it with a merge-conflict warning). On the same branch, a held file is always denied.
-6. **Who will join:** *Teammates on my network* or *Just me, on this machine*.
+5. **When a session had to stop for a file** (only if you picked Claude Code): *Go on by itself* once the file is free, or *Wait for you*. See [When a session waits for a file](#when-a-session-waits-for-a-file).
+6. **A file held on another branch:** *Wait for it* (deny the edit, the default) or *Edit anyway* (allow it with a merge-conflict warning). On the same branch, a held file is always denied.
+7. **Who will join:** *Teammates on my network* or *Just me, on this machine*.
 
 You get an invite link like `http://192.168.1.20:7420/j/…`, and your terminal back.
 - **Several projects at once:** each session on a machine has its own port. The first gets 7420 and the next ones the free ports after it, and the link always has the right one.
@@ -166,13 +168,14 @@ The host's options:
 | `--agents` | `auto` | Agents to wire: `auto`, `none`, or a list like `claude,codex` |
 | `--foreground` | off | Keep the hub in this terminal, showing activity, until Ctrl+C |
 | `--claude-mcp` | the clone's current choice, else `project` | `project` (`.mcp.json`) or `local` (`claude mcp add`) |
+| `--claude-wake` | the clone's current choice, else `off` | `on`: a Claude Code session that [waits for a file](#when-a-session-waits-for-a-file) starts again by itself. `off`: it waits for you |
 | `--no-rehydrate` | off | Don't protect the files you already have modified |
 
-`mora join` takes `--name`, `--agents`, `--claude-mcp` and `--no-rehydrate`, with the same meanings.
+`mora join` takes `--name`, `--agents`, `--claude-mcp`, `--claude-wake` and `--no-rehydrate`, with the same meanings.
 
 ### Upgrading
 
-Install the new version (`go install ./cmd/mora`). If you host, run `mora restart`: the hub switches to it and keeps the session. Then run `mora install` for each agent you use, in each clone, and restart the agents. `mora doctor` says when a clone's hooks or rules are from an older version: they still work, but can miss edits, warnings and habits that newer ones cover.
+Install the new version (`go install ./cmd/mora`). If you host, run `mora restart`: the hub switches to it and keeps the session. Then run `mora install` for each agent you use, in each clone, and restart the agents. `mora doctor` says when a clone's hooks or rules are from an older version: they still work, but can miss edits, warnings and habits that newer ones cover. In a clone you set up before sessions could [go on by themselves](#when-a-session-waits-for-a-file), that is off until you run `mora install claude --claude-wake on`.
 
 ### A brand-new repository
 
@@ -193,7 +196,7 @@ mora identifies a project by its first commit, so it can turn away someone who j
 - **When done,** the agent calls `release_scope` with a summary of what changed. If the change isn't committed and pushed yet, it's told to commit and push, because teammates can't get it until then.
 - **When someone needs a file it holds,** the agent is told at its next edit or prompt who is waiting and for what: `bob (claude 1) needs src/api.go for: "pagination"`. It's asked to release the file as soon as it's done with it, even if the rest of its task isn't.
 - **When another session needs to know something,** the agent can leave it a [message](#messages-between-sessions).
-- **When it can't go on without a blocked file,** it can run `mora agent wait <file>` in the background. The command exits once the file is free, which wakes the agent to pick the task up again. Claude Code asks you before running it, as for any shell command, unless you allow it.
+- **When it can't go on without a blocked file,** it does the rest, tells you what is left and ends its turn. How it goes on is up to you: see [When a session waits for a file](#when-a-session-waits-for-a-file).
 - **With each of your prompts,** the agent hears what the others did since the last one: tasks they started, claims, releases, conflicts, files freeing up. It is also reminded of the task it declared, in case you ask for something else now.
 
 A blocked edit looks like this to the agent, and to you in its output:
@@ -201,14 +204,36 @@ A blocked edit looks like this to the agent, and to you in its output:
 ```
 mora: this edit is blocked because a teammate holds the file.
 - src/api.go is held by alice (claude 1) on main for 4m: "add pagination to the list endpoint"
-Do not edit these files or work around this by writing them another way. Pick other work, or tell the
-user so they can coordinate with the holder, whose agent is told that you are waiting.
-If the task can't go on without them, run this as a background shell command and pick the task up
-again when it exits: mora agent wait src/api.go
-Exit code 0 means nothing blocks them any more: claim them, then edit.
+Do not edit these files or work around this by writing them another way. The holder's agent is told
+that you are waiting.
+Do the parts of your task that don't need them. Then tell your user what is left and end your turn:
+mora starts this session again when they are free. Don't sleep, poll or run a command to wait for that.
 ```
 
 The MCP tools are `start_task`, `claim_scope`, `release_scope`, `check_workspace_intents` (the board), `broadcast_plan` (announce files you expect to touch, without claiming them), `message_session` (leave a message for another session) and `set_role` (what this session is for). Claude Code makes an agent search for MCP tools before it can use them; mora has it load the five that every task needs from the start, all but `broadcast_plan` and `set_role`.
+
+### When a session waits for a file
+
+A session that was denied a file does what it can without it and ends its turn. In Claude Code, mora can start it again once the file is free, also when you aren't there:
+
+```
+mora: files you were waiting for are free now:
+- src/api.go, denied to you 12m ago when you wanted: "return 404 for unknown users"
+Call claim_scope for them, read them again because they may have changed, and finish what was left
+undone without them. If nothing was, or your user has asked for something else since, change nothing
+and end your turn.
+```
+
+- **It's your choice, per clone.** `mora init` asks. To change it later, run `mora install claude --claude-wake on` (or `off`). `mora doctor` says which it is.
+- **Once per wait.** Files denied together start the session once, when all of them are free. If several sessions wait for one file, they get it one after another.
+- **Typing in between is fine.** The session still starts for the file later, unless it got it meanwhile. A new conversation (`/clear`) forgets it, and so does closing the window.
+- **It survives** a restart of the hub, a lost connection and a machine that slept.
+- **Permission questions still wait for you,** as in any other turn.
+- **Claude Code shows "Stop hook feedback"** above such a turn, and calls it a "blocking error" when it tells the agent. That is its wording for a hook that starts a session. Nothing is wrong.
+
+Codex, Cursor and clones where it is off are given a command instead, `mora agent wait <file>`. The agent leaves it running in the background, and it ends when the file is free. Claude Code asks you before it runs the command, unless you allow it, and goes on when it ends.
+
+**Waiting for a commit.** Your own sessions share one folder, so a file can be free and still hold what another session hasn't committed. When a session needs that finished first, it runs `mora agent wait --committed <file>`, which ends once nobody has uncommitted changes in the file. You can just say "wait until the other session has committed `src/api.go`".
 
 ### Shared files
 
@@ -347,7 +372,7 @@ Uncommitted changes nobody is working on. A commit frees the files for teammates
 The STATE column means:
 - **`held`**: claimed, with no changes reported yet.
 - **`editing`**: the holder has uncommitted changes.
-- **`(n waiting)`**: someone was denied the file and will be told when it frees up.
+- **`(n waiting)`**: someone was denied the file. They are told when it frees up, or [start again by themselves](#when-a-session-waits-for-a-file).
 
 The last list is what sessions left uncommitted when they finished, and changes mora can't tie to one session. Your own sessions can take those files, because they work in the same folder and see the changes. Teammates' agents are denied them until you commit. `--json` names every file.
 
@@ -384,6 +409,7 @@ Give such an agent the text that `mora instructions` prints. It then uses:
 mora agent task "one line on the task"                       # what this session is working on
 mora agent claim <files...> --intent "what and why" --json   # exit 3 = someone holds a file
 mora agent wait <files...>                                   # returns once nobody holds them; run it in the background
+mora agent wait --committed <files...>                       # the same, and once all changes to them are committed
 mora agent release <files...> --summary "what changed"
 mora agent check <files...>                                  # would an edit be allowed? claims nothing
 mora agent plan <files...> --summary "the task"
@@ -420,7 +446,7 @@ Open Claude Code in each clone to see real agents coordinate. For Codex and Curs
 
 | Agent | Configuration | Notes |
 |---|---|---|
-| Claude Code | MCP server `mora`: a `.mcp.json` entry that runs `mora mcp`, approved in `.claude/settings.local.json`, or with `--claude-mcp local`, a `claude mcp add --scope local` registration in `~/.claude.json`. Hooks in `.claude/settings.local.json`. Rules in `.claude/rules/mora.md` | `local` mode uses the `claude` CLI on PATH or the one bundled with the editor extension; without either, mora prints the command to run |
+| Claude Code | MCP server `mora`: a `.mcp.json` entry that runs `mora mcp`, approved in `.claude/settings.local.json`, or with `--claude-mcp local`, a `claude mcp add --scope local` registration in `~/.claude.json`. Hooks in `.claude/settings.local.json`, with one more for a session that [waits for a file](#when-a-session-waits-for-a-file), if you chose that. Rules in `.claude/rules/mora.md` | `local` mode uses the `claude` CLI on PATH or the one bundled with the editor extension; without either, mora prints the command to run |
 | Codex | A marked `[mcp_servers.mora]` section in `~/.codex/config.toml` (or `$CODEX_HOME`); hooks in `.codex/hooks.json`. Rules in a marked block in the repository's `AGENTS.md` | Trust the hooks with `/hooks` in Codex. Cursor reads `AGENTS.md` too |
 | Cursor | `mcpServers.mora` in `~/.cursor/mcp.json`; hooks in `.cursor/hooks.json`. Rules in `.cursor/rules/mora.mdc`, always applied | |
 | git | `pre-commit`, `post-commit` and `pre-push` in `.git/hooks` (for a linked worktree, the main repository's `.git/hooks`, where git runs them from) | Existing hooks are kept and still run first. With `core.hooksPath` (husky, lefthook), mora prints the lines to add instead |
@@ -441,7 +467,7 @@ Output is coloured when it goes to a terminal. Set `NO_COLOR=1` to turn colour o
 - **One session, one task.** Each agent session declares one task and works on that. A new conversation starts with none; the task also goes when its agent is gone or silent for 4 hours. Tasks inform, they never block: files are still what is locked.
 - **A role stays when the task changes.** It says what a session can be asked for, and only that session's user gives or drops one. See [Give a session a role](#give-a-session-a-role).
 - **Subagents don't change files.** In Claude Code, mora denies an edit made by a subagent. A subagent's shell command can't be checked before it runs, so a file it changes is claimed as usual and called out to the agent.
-- **Claims are all-or-nothing and never wait.** If one file is taken, nothing is claimed, and the agent is told when it frees up. `mora agent wait` waits instead, for up to 30 minutes (`--timeout`), but claims nothing: when several agents wait for one file, the first to claim it gets it.
+- **Claims are all-or-nothing and never wait.** If one file is taken, nothing is claimed, and the agent is told when it frees up or [started again](#when-a-session-waits-for-a-file). `mora agent wait` waits instead, for up to 30 minutes (`--timeout`), but claims nothing: when several agents wait for one file, the first to claim it gets it.
 - **Shared files are never held.** See [Shared files](#shared-files).
 - **A finished session lets go of its files.** Two minutes after an agent's turn or conversation ends:
   - Files it didn't change, or already committed, are free for everyone.
@@ -490,7 +516,7 @@ Run `mora <command> -h` for a command's flags. Every command that prints data ta
 | 0 | OK |
 | 1 | Error |
 | 2 | Bad arguments |
-| 3 | Denied: someone else holds a file (for `mora agent wait`: still, when the time was up) |
+| 3 | Denied: someone else holds a file (for `mora agent wait`: still, when the time was up; with `--committed`, or its changes still aren't committed) |
 | 4 | The hub can't be reached |
 | 5 | Not joined, or the session ended |
 
@@ -511,6 +537,8 @@ Start with **`mora doctor`** in the affected clone.
 | `mora host` stops with an error about `.mora.json` | A misspelt field, broken JSON or a pattern mora can't use | Fix what the message names; see [Shared files](#shared-files) |
 | A file everyone touches keeps blocking people | mora doesn't know it is generated | Add it to `shared` in `.mora.json`, commit, and start a new session |
 | An agent or `mora agent …` says the host's mora is older | Only the guest was upgraded | The host installs the new version and hosts again |
+| A session that waited for a file doesn't go on when the file is free | The clone doesn't have that switched on, the session was stopped with Esc or by an API error, or it was started with `claude -p` | `mora doctor` says whether it is on; `mora install claude --claude-wake on` switches it on. After Esc or an error, type anything in the session |
+| A session starts by itself, with "Stop hook feedback" or "Stop hook blocking error" | A file it waited for is free, and that is how Claude Code words it | Nothing to do. `mora install claude --claude-wake off` stops it |
 | A session with a role doesn't start by itself | `mora role` says it isn't waiting for work: it is busy, or `mora agent listen` was never allowed | Look for an open permission question in that session, and choose "don't ask again". Otherwise tell it to run `mora agent listen` in the background |
 | A session with a role starts, then stops halfway | It ran a command that isn't allowed yet, or an allowed one with something added | Allow the command it asks about |
 | A session can't edit anything, and its role is read-only | That is what read-only means | `mora role drop "claude 2"` in your own terminal, or a new conversation |
@@ -540,6 +568,7 @@ Start with **`mora doctor`** in the affected clone.
 - **Subagent edits are blocked in Claude Code only.** Codex and Cursor don't document how a subagent's tool call can be recognised, so there the rule file asks and nothing enforces.
 - **Plans are per person, tasks per session.** Two of your sessions that both call `broadcast_plan` overwrite each other's plan.
 - **Asking for a file depends on the holder's agent.** It hears the request at its next edit, prompt or mora call, and decides itself whether it is done with the file. An idle agent hears nothing until you prompt it.
+- **Only a free file starts a waiting session,** and only in Claude Code. An answer to its question, or the result of a build in another session, doesn't, unless the session has a [role](#give-a-session-a-role).
 - **Messages can take a while, and can get lost.** An idle agent without a role reads one only when you prompt it. That goes for an answer too: a session that asked your test runner sees the result at its next edit, prompt or mora call. If a window crashed, another of that person's sessions gets its messages after 30 minutes. A subagent that calls a mora tool can use up a message meant for the main conversation.
 - **Roles are tested with Claude Code only.** In Codex and Cursor, whether mora recognises the session that takes one depends on how they run shell commands, which is untested.
 - **Some agents can't say which window they are.** Codex, Cursor, and Claude Code set up with `--claude-mcp local`, send messages in their person's name only, such as `bob` instead of `bob (codex 1)`. A file they claimed but never changed is let go 15 minutes after the claim, also when the session finished earlier.
@@ -584,7 +613,7 @@ go install -ldflags "-X mora/internal/cli.Version=dev-$(Get-Date -Format yyyy-MM
 
 ### Tests worth knowing
 
-- **`TestEndToEnd`** (`internal/cli/e2e_test.go`) runs a real hub in-process with three clones. It covers joining, claims, hooks, shared files, waiting, messages, commits, `init`, kick and end. Extend it when you add a user-facing flow.
+- **`TestEndToEnd`** (`internal/cli/e2e_test.go`) runs a real hub in-process with three clones. It covers joining, claims, hooks, shared files, waiting, a session that starts again for a file, messages, commits, `init`, kick and end. Extend it when you add a user-facing flow.
 - **`TestTwoAgentWindowsInOneClone`** covers parallel agents through `mora mcp` and hooks.
 - **`runSimulation`** (`internal/state/invariants_test.go`) drives random operation sequences and checks the state machine's guarantees after every step. Add new state operations to it.
 
@@ -592,8 +621,8 @@ go install -ldflags "-X mora/internal/cli.Version=dev-$(Get-Date -Format yyyy-MM
 
 - **Hook command strings never change.** They have the form `mora hook <agent> <event>`, and Codex asks for trust again whenever they do.
 - **`internal/api` is a contract.** Changing a field means bumping `api.Version`.
-- **New request metadata goes in optional headers** (`Mora-Agent`, `Mora-Branch`), so older hubs ignore it. A new operation gets its own route (`/v1/wait`), since the hub refuses unknown fields.
-- **Hooks and git hooks fail open:** they never exit with anything but success or a deliberate deny.
+- **New request metadata goes in optional headers** (`Mora-Agent`, `Mora-Branch`, `Mora-Wakes`), so older hubs ignore it. A new operation gets its own route (`/v1/wait`), since the hub refuses unknown fields.
+- **Hooks and git hooks fail open:** they never exit with anything but success, a deliberate deny or, for the hook that waits for files, the start of its session.
 - **Never add an automatic `git pull`.** It would change files under a running agent.
 
 [CLAUDE.md](CLAUDE.md) has the architecture notes and the decisions behind them; [docs/flow.md](docs/flow.md) has the full runtime design.

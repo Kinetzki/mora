@@ -2,14 +2,19 @@ package cli
 
 import (
 	"context"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"os/exec"
+	"path/filepath"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"mora/internal/api"
 	"mora/internal/pathkey"
 )
 
@@ -261,6 +266,51 @@ func TestAWindowCanWaitForTheOtherWindow(t *testing.T) {
 	}
 	if r := waitFor(t, done); r.code != ExitOK {
 		t.Fatalf("window 2: exit %d, %s, %s", r.code, r.out, r.err)
+	}
+}
+
+// A file can be free and still hold what another session has not committed.
+func TestWaitForTheCommit(t *testing.T) {
+	t.Parallel()
+	alice, bob := pair(t)
+	author, other := openWindow(alice, "claude:1:1", "a1"), openWindow(alice, "claude:2:2", "a2")
+	author.mustRun("agent", "claim", "src/a.go", "src/b.go", "--intent", "rename Foo")
+	writeFile(t, alice.root, "src/a.go", "package src // in progress\n")
+	author.hook("post-edit", map[string]any{"session_id": "a1", "tool_name": "Edit", "tool_input": map[string]any{"file_path": "src/a.go"}})
+	author.mustRun("agent", "release", "--all")
+
+	files := []string{"src/a.go", "src/b.go"}
+	other.mustRun(append([]string{"agent", "wait"}, files...)...)
+	for who, tt := range map[*person]string{
+		other: "src/a.go has uncommitted changes in this clone",
+		bob:   "alice hasn't committed the changes to src/a.go yet",
+	} {
+		code, out, errOut := who.run("", append([]string{"agent", "wait", "--committed", "--timeout", "0s"}, files...)...)
+		if code != ExitDenied || !strings.Contains(errOut, tt) || strings.Contains(errOut, "src/b.go") || !strings.Contains(out, "Still not committed after") {
+			t.Errorf("%s before the commit: exit %d\n%s\n%s", who.name, code, out, errOut)
+		}
+		code, out, _ = who.run("", append([]string{"agent", "wait", "--committed", "--timeout", "0s", "--json"}, files...)...)
+		var got api.ClaimResponse
+		if err := json.Unmarshal([]byte(out), &got); err != nil || code != ExitDenied || got.Granted || len(got.Paths) != 2 || !slices.Contains(got.Paths[0].Warnings, tt) {
+			t.Errorf("%s with --json: exit %d, %v\n%s", who.name, code, err, out)
+		}
+	}
+
+	others, bobs := startWait(other, append(files, "--committed")...), startWait(bob, append(files, "--committed")...)
+	time.Sleep(300 * time.Millisecond)
+	gitCmd(t, alice.root, "commit", "-qam", "rename Foo")
+	alice.mustRun("git", "post-commit")
+	for name, done := range map[string]<-chan waitResult{"alice's other window": others, "bob": bobs} {
+		if r := waitFor(t, done); r.code != ExitOK || !strings.Contains(r.out, "all changes to them are committed. Claim them before you edit") {
+			t.Errorf("%s after the commit: %+v", name, r)
+		}
+	}
+
+	if err := os.WriteFile(filepath.Join(alice.root, ".git", "index"), []byte("not an index"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if code, out, errOut := other.run("", "agent", "wait", "--committed", "src/a.go"); code != ExitError || strings.Contains(out, "are committed") || errOut == "" {
+		t.Errorf("git can't tell: exit %d, %q, %q", code, out, errOut)
 	}
 }
 

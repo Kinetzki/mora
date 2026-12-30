@@ -33,6 +33,7 @@ type client struct {
 	token string
 	name  string
 	agent string // the running agent the calls come from; "" for the developer
+	wakes bool   // that agent is started again once files it was denied are free
 }
 
 func newTestHub(t *testing.T, tweaks ...func(*Config)) *testHub {
@@ -71,6 +72,17 @@ func (th *testHub) tick(d time.Duration) {
 	th.now = th.now.Add(d)
 }
 
+// pass lets time go by with the hub running, whose sweeper calls in all the while.
+// After a tick alone it looks as if the machine had slept.
+func (th *testHub) pass(d time.Duration) {
+	for ; d > 0; d -= 10 * time.Second {
+		th.tick(min(d, 10*time.Second))
+		th.h.mu.Lock()
+		th.h.st.Advance(th.clock())
+		th.h.mu.Unlock()
+	}
+}
+
 // join redeems a fresh invite as name, with a clone at root.
 func (th *testHub) join(name, root string) *client {
 	th.t.Helper()
@@ -85,11 +97,12 @@ func (th *testHub) join(name, root string) *client {
 
 func (th *testHub) do(token, method, path string, body, out any) int {
 	th.t.Helper()
-	return th.send(token, "", method, path, body, out)
+	return (&client{th: th, token: token}).do(method, path, body, out)
 }
 
-// send sends a JSON request and decodes the response into out (if non-nil).
-func (th *testHub) send(token, agent, method, path string, body, out any) int {
+// do sends a JSON request and decodes the response into out (if non-nil).
+func (c *client) do(method, path string, body, out any) int {
+	th := c.th
 	th.t.Helper()
 	var rd io.Reader
 	if body != nil {
@@ -104,11 +117,14 @@ func (th *testHub) send(token, agent, method, path string, body, out any) int {
 		th.t.Fatal(err)
 	}
 	req.Header.Set(api.VersionHeader, api.Version)
-	if token != "" {
-		req.Header.Set("Authorization", "Bearer "+token)
+	if c.token != "" {
+		req.Header.Set("Authorization", "Bearer "+c.token)
 	}
-	if agent != "" {
-		req.Header.Set(api.AgentHeader, agent)
+	if c.agent != "" {
+		req.Header.Set(api.AgentHeader, c.agent)
+	}
+	if c.wakes {
+		req.Header.Set(api.WakesHeader, "1")
 	}
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
@@ -121,11 +137,6 @@ func (th *testHub) send(token, agent, method, path string, body, out any) int {
 		}
 	}
 	return resp.StatusCode
-}
-
-func (c *client) do(method, path string, body, out any) int {
-	c.th.t.Helper()
-	return c.th.send(c.token, c.agent, method, path, body, out)
 }
 
 func (c *client) claim(paths ...string) api.ClaimResponse {

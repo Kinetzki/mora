@@ -116,7 +116,11 @@ func runInit(ctx context.Context, env *Env, args []string) error {
 		if err != nil {
 			return canceled(p, err)
 		}
-		wiring = append(wiring, "--claude-mcp", how)
+		wake, err := askClaudeWake(p)
+		if err != nil {
+			return canceled(p, err)
+		}
+		wiring = append(wiring, "--claude-mcp", how, "--claude-wake", wake)
 	}
 
 	if mode == 1 {
@@ -164,6 +168,19 @@ func askClaudeMCP(env *Env, p prompter) (string, error) {
 		return "", err
 	}
 	return []string{adapters.MCPProject, adapters.MCPLocal}[how], nil
+}
+
+// askClaudeWake asks whether idle sessions are started again. It is a question
+// because such a turn uses the user's tokens with nobody there to watch it.
+func askClaudeWake(p prompter) (string, error) {
+	wake, err := p.Select("A Claude Code session ends its turn because another session holds a file it needs. Once the file is free, should it…", []option{
+		{Label: "Go on by itself", Hint: "mora starts it again, whether you are there or not (recommended)"},
+		{Label: "Wait for you", Hint: "it goes on when you prompt it"},
+	}, 0)
+	if err != nil {
+		return "", err
+	}
+	return []string{adapters.WakeOn, adapters.WakeOff}[wake], nil
 }
 
 // firstCommit handles a repository with no commits yet, before any other

@@ -126,11 +126,12 @@ func (s *sessionSaver) run(ctx context.Context) {
 }
 
 // flagsGiven writes the flags that were set the way a command line gives them,
-// without those that only concern one start of the hub.
+// without those that only concern one start of the hub, or that the clone's
+// agent configs keep and may have changed since.
 func flagsGiven(fs *flag.FlagSet) []string {
 	var out []string
 	fs.Visit(func(f *flag.Flag) {
-		if !slices.Contains([]string{"foreground", "ready-file", "new"}, f.Name) {
+		if !slices.Contains([]string{"foreground", "ready-file", "new", "claude-mcp", "claude-wake"}, f.Name) {
 			out = append(out, "--"+f.Name+"="+f.Value.String())
 		}
 	})

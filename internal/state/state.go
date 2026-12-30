@@ -39,11 +39,16 @@ type waiter struct {
 	inst  InstanceID
 }
 
-// wait is how a waiter's request for a path stands.
+// wait is how a waiter's request for a path stands. An agent's lasts until that
+// agent knows the file is free (see Wake), the developer's until it is.
 type wait struct {
-	at   time.Time // when it was last denied or still waiting; it lapses Config.WaiterTTL later
-	why  string    // what it wants the file for; "" when it didn't say
-	told bool      // the agent holding the file has been told
+	path   pathkey.Ref
+	at     time.Time // when the waiter last showed that it is still there; the wait lapses Config.WaiterTTL later
+	denied time.Time // when it was denied; files that one claim was denied have the same time
+	why    string    // what it wants the file for; "" when it didn't say
+	told   bool      // the agent holding the file has been told
+	asked  time.Time // when mora agent wait last asked about the file
+	woken  time.Time // when the agent was started because the file was free
 }
 
 // State is not safe for concurrent use; the hub serializes calls with one mutex.
@@ -62,6 +67,7 @@ type State struct {
 	roles      map[instanceKey]*Role      // what each running agent is for, when its user gave it a role
 	released   map[instanceKey][]string   // files an agent let go while it still holds others
 	lanes      map[laneKey]*lane          // what each guest's sessions take turns on
+	wakers     map[instanceKey]uint64     // the ticket of the command that waits for an idle agent's files, or atWork
 	cursors    map[cursorKey]uint64
 	feed       *feed
 	lastLease  uint64
@@ -87,6 +93,7 @@ func New(cfg Config) *State {
 		roles:      map[instanceKey]*Role{},
 		released:   map[instanceKey][]string{},
 		lanes:      map[laneKey]*lane{},
+		wakers:     map[instanceKey]uint64{},
 		cursors:    map[cursorKey]uint64{},
 		feed:       newFeed(cfg.EventBuffer, cfg.EventQuotaPerGuest),
 	}
@@ -102,13 +109,19 @@ func (s *State) Advance(now time.Time) { s.advance(now) }
 func (s *State) advance(now time.Time) {
 	// The hub's sweeper calls in every few seconds. After a longer silence it
 	// was the hub that didn't run, as when the machine slept, and the commands
-	// waiting or running in a lane had nobody to call.
+	// that wait for a file, or wait or run in a lane, had nobody to call.
 	if away := now.Sub(s.lastCall); !s.lastCall.IsZero() && away > s.cfg.LaneSilence/2 {
 		for _, ln := range s.lanes {
 			for _, u := range ln.queue {
 				if !u.hold || !u.begun {
 					u.seen = u.seen.Add(away)
 				}
+			}
+		}
+		for _, ws := range s.waiters {
+			for w, entry := range ws {
+				entry.at = entry.at.Add(away)
+				ws[w] = entry
 			}
 		}
 	}
@@ -143,6 +156,8 @@ func (s *State) expireSessions(now time.Time) {
 			gone := instanceKey{k.guest, sess.Instance}
 			delete(s.tasks, gone)
 			delete(s.released, gone)
+			delete(s.wakers, gone)
+			s.EndWaits(gone.guest, gone.id)
 			s.endRole(now, gone, "", "", "its session ended")
 			s.dropUserWord(gone)
 		}
@@ -330,19 +345,22 @@ func (s *State) end(now time.Time, ls []*Lease, ev Event) {
 	}
 }
 
-// notifyWaiters tells the agents that nothing blocks any more, and ends their
-// wait.
+// notifyWaiters tells the guests whose agents nothing blocks any more. A notice
+// reaches an agent only when it does something, so its wait goes on until then.
 func (s *State) notifyWaiters(now time.Time, p pathkey.Ref, actor GuestID, inst InstanceID, msg string) {
 	guests := map[GuestID]bool{}
-	for w := range s.waiters[p.Key()] {
-		g, err := s.guest(w.guest)
-		if err != nil {
-			continue // leaving: RemoveGuest drops its waits
+	ws := s.waiters[p.Key()]
+	for w, entry := range ws {
+		if s.guests[w.guest] == nil || s.blocked(p.Key(), w) { // a guest that is leaving: RemoveGuest drops its waits
+			continue
 		}
-		if _, blocking, _ := s.holdersOf(p.Key(), w.guest, w.inst, g.LastBranch); len(blocking) == 0 {
-			guests[w.guest] = true
+		guests[w.guest] = true
+		if w.inst == "" {
 			s.unwait(p.Key(), w)
+			continue
 		}
+		entry.told = false // whoever takes the file before that agent does has to be told
+		ws[w] = entry
 	}
 	if len(guests) == 0 {
 		return

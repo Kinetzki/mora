@@ -133,9 +133,10 @@ func boardText(st api.StatusResponse, dirtyRecords map[string][]api.Record, me s
 	return b.String()
 }
 
+// A session that only reads who holds a file, and waits, is in nobody's line.
 const (
 	tasksHead = "What others are working on:"
-	heldHead  = "Files others hold right now (don't edit these):"
+	heldHead  = "Files others hold right now (don't edit these; to wait for one, claim it, and the denial says how you hear that it is free):"
 )
 
 // othersText answers start_task with who else is at work here, on what and in

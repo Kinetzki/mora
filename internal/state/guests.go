@@ -61,6 +61,7 @@ func (s *State) RemoveGuest(now time.Time, id GuestID, reason string) error {
 	maps.DeleteFunc(s.roles, func(k instanceKey, _ *Role) bool { return k.guest == id })
 	maps.DeleteFunc(s.released, func(k instanceKey, _ []string) bool { return k.guest == id })
 	maps.DeleteFunc(s.lanes, func(k laneKey, _ *lane) bool { return k.guest == id })
+	maps.DeleteFunc(s.wakers, func(k instanceKey, _ uint64) bool { return k.guest == id })
 	maps.DeleteFunc(s.cursors, func(k cursorKey, _ uint64) bool { return k.guest == id })
 	delete(s.plans, id)
 	delete(s.inbox, id)
@@ -167,6 +168,7 @@ func (s *State) ResumeSession(now time.Time, guest GuestID, id SessionID, inst I
 		}
 		s.unwait(key, waiter{guest, from.id})
 	}
+	delete(s.wakers, from)
 	for i := range s.inbox[guest] {
 		if l := &s.inbox[guest][i]; l.to == from.id {
 			l.to = to.id
@@ -191,7 +193,7 @@ func (s *State) ResumeSession(now time.Time, guest GuestID, id SessionID, inst I
 // picks each one up again by touching it, so the lease age limit still holds.
 // Hooks and claims count as work; check_workspace_intents doesn't, so an
 // agent stuck polling the board still lets its files go. The agent's declared
-// task and its role live on the same signs of work.
+// task, its role and its waits live on the same signs of work.
 func (s *State) AgentActive(now time.Time, guest GuestID, inst InstanceID, sid SessionID) error {
 	s.advance(now)
 	if _, err := s.guest(guest); err != nil {
@@ -207,6 +209,13 @@ func (s *State) AgentActive(now time.Time, guest GuestID, inst InstanceID, sid S
 	if r := s.roles[instanceKey{guest, inst}]; r != nil {
 		r.Deadline = now.Add(s.cfg.MaxAge)
 		r.conversation = cmp.Or(r.conversation, sid)
+	}
+	me := waiter{guest, inst}
+	for _, ws := range s.waiters {
+		if w, waits := ws[me]; waits {
+			w.at = now
+			ws[me] = w
+		}
 	}
 	for _, l := range s.leasesOf(guest) {
 		if !l.Parked && l.Source == SourceAgent && follows(l, inst, sid) {

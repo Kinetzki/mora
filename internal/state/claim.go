@@ -89,11 +89,16 @@ func (s *State) Claim(now time.Time, req ClaimRequest) (ClaimResult, error) {
 		}
 		if !req.DryRun || req.Wait {
 			why := cmp.Or(s.clean(req.Intent), s.TaskOf(g.ID, req.Instance))
-			s.recordDenials(now, g, req.Instance, why, res.Paths)
+			s.recordDenials(now, g, req.Instance, why, req.DryRun, res.Paths)
 		}
 		return res, nil
 	}
 	if req.DryRun {
+		if req.Wait { // this answer tells the caller that the files are free
+			for _, p := range paths {
+				s.unwait(p.Key(), waiter{g.ID, req.Instance})
+			}
+		}
 		return res, nil
 	}
 	if s.leaseCount(g.ID)+added > s.cfg.MaxLeasesPerGuest {
@@ -352,8 +357,8 @@ func (s *State) emitConflict(now time.Time, g *Guest, inst InstanceID, p pathkey
 
 // recordDenials makes the denied agent a waiter on each denied path, says so
 // when it wasn't one, and reports any hold-and-want cycle that the denial
-// completes.
-func (s *State) recordDenials(now time.Time, g *Guest, inst InstanceID, why string, results []PathResult) {
+// completes. asks says that mora agent wait only asked again.
+func (s *State) recordDenials(now time.Time, g *Guest, inst InstanceID, why string, asks bool, results []PathResult) {
 	var keys, paths []string
 	for i := range results {
 		pr := &results[i]
@@ -366,8 +371,15 @@ func (s *State) recordDenials(now time.Time, g *Guest, inst InstanceID, why stri
 			s.waiters[pr.Path.Key()] = ws
 		}
 		before, waiting := ws[waiter{g.ID, inst}]
-		ws[waiter{g.ID, inst}] = wait{at: now, why: cmp.Or(why, before.why), told: before.told}
-		if !waiting {
+		next := wait{path: pr.Path, at: now, denied: now, why: cmp.Or(why, before.why), told: before.told}
+		if asks {
+			next.asked = now
+			if waiting {
+				next.denied = before.denied
+			}
+		}
+		ws[waiter{g.ID, inst}] = next
+		if !waiting || !before.woken.IsZero() {
 			keys, paths = append(keys, pr.Path.Key()), append(paths, pr.Path.Display())
 		}
 		for _, h := range pr.Holders {

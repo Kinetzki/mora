@@ -60,12 +60,15 @@ type savedInstance struct {
 }
 
 type savedWait struct {
-	Key   string     `json:"key"`
-	Guest GuestID    `json:"guest"`
-	Inst  InstanceID `json:"inst"`
-	At    time.Time  `json:"at"`
-	Why   string     `json:"why,omitempty"`
-	Told  bool       `json:"told,omitempty"`
+	Key    string      `json:"key"`
+	Path   pathkey.Ref `json:"path"` // zero when an older mora saved it
+	Guest  GuestID     `json:"guest"`
+	Inst   InstanceID  `json:"inst"`
+	At     time.Time   `json:"at"`
+	Denied time.Time   `json:"denied"`
+	Why    string      `json:"why,omitempty"`
+	Told   bool        `json:"told,omitempty"`
+	Woken  time.Time   `json:"woken,omitzero"`
 }
 
 type savedLetter struct {
@@ -171,7 +174,7 @@ func (s *State) Save() ([]byte, error) {
 	for _, key := range slices.Sorted(maps.Keys(s.waiters)) {
 		ws := s.waiters[key]
 		for _, w := range slices.SortedFunc(maps.Keys(ws), func(a, b waiter) int { return cmp.Or(cmp.Compare(a.guest, b.guest), cmp.Compare(a.inst, b.inst)) }) {
-			out.Waits = append(out.Waits, savedWait{key, w.guest, w.inst, minute(ws[w].at), ws[w].why, ws[w].told})
+			out.Waits = append(out.Waits, savedWait{key, ws[w].path, w.guest, w.inst, minute(ws[w].at), ws[w].denied, ws[w].why, ws[w].told, ws[w].woken})
 		}
 	}
 	for _, id := range slices.Sorted(maps.Keys(s.inbox)) {
@@ -214,8 +217,8 @@ func compareInstanceKeys(a, b instanceKey) int {
 }
 
 // Load brings back what Save wrote. While nobody was there to answer, nobody
-// could show signs of life either: agents that were at work get the grace period
-// to do so, and commands in a lane their full time.
+// could show signs of life either: agents that were at work or waited for a file
+// get the grace period to do so, and commands in a lane their full time.
 func Load(cfg Config, data []byte, now time.Time) (*State, error) {
 	var in saved
 	if err := json.Unmarshal(data, &in); err != nil {
@@ -295,7 +298,10 @@ func Load(cfg Config, data []byte, now time.Time) (*State, error) {
 		if s.waiters[w.Key] == nil {
 			s.waiters[w.Key] = map[waiter]wait{}
 		}
-		s.waiters[w.Key][waiter{w.Guest, w.Inst}] = wait{at: w.At, why: w.Why, told: w.Told}
+		if w.Path.IsZero() {
+			w.Path, w.Denied = p, w.At
+		}
+		s.waiters[w.Key][waiter{w.Guest, w.Inst}] = wait{path: w.Path, at: later(w.At, now.Add(cfg.Grace-cfg.WaiterTTL)), denied: w.Denied, why: w.Why, told: w.Told, woken: w.Woken}
 	}
 	if in.Stalemates != nil {
 		s.stalemates = in.Stalemates

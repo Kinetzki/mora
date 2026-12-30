@@ -48,7 +48,7 @@ func TestTheHoldersAgentIsAskedForItsFile(t *testing.T) {
 	bob := th.join("bob", "/home/bob/repo")
 	th.alice.hook("pre-edit", api.HookRequest{Session: "a1", Agent: "claude", Branch: "main", Paths: []string{"src/api.ts"}})
 	ask := func() {
-		th.tick(20 * time.Minute) // the last wait has lapsed
+		th.pass(20 * time.Minute) // the last wait has lapsed
 		th.alice.hook("pre-edit", api.HookRequest{Session: "a1", Agent: "claude", Branch: "main", Paths: []string{"src/api.ts"}})
 		bob.do(http.MethodPost, "/v1/claim", api.ClaimRequest{Paths: []string{"src/api.ts"}, Intent: "pagination", Branch: "main"}, nil)
 	}

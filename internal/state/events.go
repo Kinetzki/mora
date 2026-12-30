@@ -191,7 +191,8 @@ type NoticeBatch struct {
 // others. One of the guest's agents does hear what their other agents did.
 // Two kinds are left out, because the agent they concern is told directly: who
 // waits for a file (TakeWanted) and messages (TakeMessages).
-// A channel's first read starts it at the current end of the feed.
+// A channel's first read starts it at the current end of the feed. An agent that
+// reads here that a file is free waits for it no more.
 func (s *State) Notices(now time.Time, q NoticeQuery) (NoticeBatch, error) {
 	s.advance(now)
 	g, err := s.guest(q.Guest)
@@ -227,6 +228,15 @@ func (s *State) Notices(now time.Time, q NoticeQuery) (NoticeBatch, error) {
 	}
 	if !q.Peek {
 		s.cursors[ck] = s.feed.lastSeq()
+	}
+	me := waiter{g.ID, q.Instance}
+	for _, e := range b.Events {
+		for _, key := range e.Keys {
+			// One it was started for stays its own to take until its turn ends.
+			if w, waits := s.waiters[key][me]; e.Type == EventFileAvailable && waits && w.woken.IsZero() && !s.blocked(key, me) {
+				s.unwait(key, me)
+			}
+		}
 	}
 	return b, nil
 }

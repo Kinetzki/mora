@@ -23,6 +23,9 @@ const (
 	// RanHeader is how long the shell command ran that a hook reports changed
 	// files after, in milliseconds. The hub then knows who else was at work.
 	RanHeader = "Mora-Ran"
+	// WakesHeader is "1" when the calling agent is started again once files it
+	// was denied are free, so it needn't be told how to wait for them.
+	WakesHeader = "Mora-Wakes"
 )
 
 // Error codes in ErrorBody. Each maps to one CLI exit code.
@@ -241,6 +244,26 @@ const (
 	ListenWork       = "work"
 	ListenStop       = "stop"       // the session has no role
 	ListenSuperseded = "superseded" // a newer command waits for the same session
+)
+
+// WakeRequest is one question of the command that waits, once an agent's turn is
+// over, for files that agent was denied. Ticket is 0 in its first one, and then
+// what the last answer gave.
+type WakeRequest struct {
+	Ticket uint64 `json:"ticket"`
+}
+
+type WakeResponse struct {
+	State  string   `json:"state"` // one of the Wake constants
+	Ticket uint64   `json:"ticket,omitempty"`
+	Text   string   `json:"text,omitempty"`  // with WakeReady: what is free, in words for the agent
+	Files  []string `json:"files,omitempty"` // with WakeReady
+}
+
+const (
+	WakeWaiting = "waiting"
+	WakeReady   = "ready"
+	WakeNone    = "none" // that command has nothing to wait for, or a newer one does
 )
 
 // LaneRequest asks for the turn on a lane: something only one of a person's

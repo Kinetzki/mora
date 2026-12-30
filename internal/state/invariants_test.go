@@ -122,9 +122,15 @@ func runSimulation(t *testing.T, data []byte) {
 		lane string
 	}
 	turns := map[turnOn]uint64{}
+	type denial struct {
+		instanceKey
+		path string
+		at   time.Time
+	}
+	wakers, startedBy := map[instanceKey]uint64{}, map[denial]uint64{}
 	for step := 0; !r.done() && step < 400; step++ {
 		g := simGuests[r.pick(len(simGuests))]
-		op := r.pick(28)
+		op := r.pick(29)
 		locked := map[instanceKey]string{}
 		for k, role := range s.roles {
 			if role.ReadOnly {
@@ -200,7 +206,14 @@ func runSimulation(t *testing.T, data []byte) {
 				err = s.EndSession(now, g, r.session())
 			}
 		case 9:
-			now = now.Add(simTicks[r.pick(len(simTicks))])
+			d := simTicks[r.pick(len(simTicks))]
+			if r.flag() && d <= 15*time.Minute { // the hub runs, else the machine sleeps
+				for ; d > 15*time.Second; d -= 15 * time.Second {
+					now = now.Add(15 * time.Second)
+					s.Advance(now)
+				}
+			}
+			now = now.Add(d)
 			s.Advance(now)
 		case 10:
 			if r.flag() {
@@ -271,7 +284,9 @@ func runSimulation(t *testing.T, data []byte) {
 			sid, inst := r.session(), r.instance()
 			if err = s.ResumeSession(now, g, sid, inst); err == nil {
 				s.StartConversation(now, g, inst, sid, []string{"startup", "resume", "clear", "compact"}[r.pick(4)])
-				err = s.StartSession(now, g, sid, inst, "claude", r.branch())
+				if err = s.StartSession(now, g, sid, inst, "claude", r.branch()); err == nil && r.flag() {
+					s.EndWaits(g, inst)
+				}
 			}
 		case 19: // set_role
 			inst := r.instance()
@@ -341,9 +356,45 @@ func runSimulation(t *testing.T, data []byte) {
 				err = s.EndTurn(now, g, inst, sid)
 				break
 			}
+			s.EndWake(g, inst)
 			for _, p := range s.TakeLetGo(now, g, sid) {
 				if l := s.ownLease(p.Key(), g); l != nil && !l.Parked && l.Instance == s.InstanceOf(g, sid) {
 					t.Fatalf("step %d: %s is told that %s was let go, and its agent holds it", step, sid, p)
+				}
+			}
+		case 28: // the command that waits for an idle agent's files
+			k := instanceKey{g, r.instance()}
+			if r.next()%4 == 0 {
+				wakers[k] = 0 // a new command
+			}
+			deadlines := func() map[*Lease]time.Time {
+				out := map[*Lease]time.Time{}
+				for _, ls := range s.leases {
+					for _, l := range ls {
+						out[l] = l.Deadline
+					}
+				}
+				return out
+			}
+			before := deadlines()
+			var res WakeResult
+			if res, err = s.Wake(now, g, k.id, wakers[k]); err != nil {
+				break
+			}
+			if !maps.Equal(before, deadlines()) {
+				t.Fatalf("step %d: a waiting command of %v kept files", step, k)
+			}
+			if wakers[k] = res.Ticket; res.State == WakeReady != (len(res.Freed) > 0) || res.State == WakeNone != (res.Ticket == 0) {
+				t.Fatalf("step %d: %v was answered %+v", step, k, res)
+			}
+			me := waiter{g, k.id}
+			for _, f := range res.Freed {
+				for _, p := range f.Files {
+					by := denial{k, p.Key(), s.waiters[p.Key()][me].denied}
+					if s.blocked(p.Key(), me) || startedBy[by] != 0 && startedBy[by] != res.Ticket {
+						t.Fatalf("step %d: %v was started for %s, which is held or which another command had started it for", step, k, p)
+					}
+					startedBy[by] = res.Ticket
 				}
 			}
 		}
@@ -432,15 +483,34 @@ func invariantViolation(s *State, now time.Time) string {
 		if s.shared(pathkey.MustParse(key)) {
 			return "someone waits for the shared file " + key
 		}
-		for w := range ws {
-			if s.guests[w.guest] == nil {
-				return fmt.Sprintf("unknown guest %s waits on %s", w.guest, key)
-			}
+		for w, entry := range ws {
 			// One of a guest's agents may wait on a file another of them holds,
-			// but never on one it holds itself.
-			if own := s.ownLease(key, w.guest); s.cfg.CrossBranch == CrossBranchDeny && own != nil && own.Instance == w.inst {
+			// but never on one it holds itself. It doesn't hold what it left.
+			own := s.ownLease(key, w.guest)
+			switch {
+			case s.guests[w.guest] == nil:
+				return fmt.Sprintf("unknown guest %s waits on %s", w.guest, key)
+			case s.cfg.CrossBranch == CrossBranchDeny && own != nil && !own.Parked && own.Instance == w.inst:
 				return fmt.Sprintf("%s (agent %q) waits on %s, which it holds", w.guest, w.inst, key)
+			case s.cfg.CrossBranch == CrossBranchDeny && w.inst == "" && !s.blocked(key, w):
+				return fmt.Sprintf("%s waits on %s, and nobody has it", w.guest, key)
+			case entry.path.Key() != key:
+				return fmt.Sprintf("a wait for %s filed under %s", entry.path, key)
+			case entry.denied.IsZero() || entry.denied.After(now) || entry.asked.After(now) || entry.woken.After(now):
+				return fmt.Sprintf("%s's wait for %s has impossible times: %+v", w.guest, key, entry)
+			case !entry.woken.IsZero() && (w.inst == "" || entry.woken.Before(entry.denied)):
+				return fmt.Sprintf("%s (agent %q) was started for %s before it was denied: %+v", w.guest, w.inst, key, entry)
 			}
+		}
+	}
+	for k, ticket := range s.wakers {
+		switch {
+		case s.guests[k.guest] == nil:
+			return fmt.Sprintf("a command of unknown guest %s waits for files", k.guest)
+		case k.id == "" || s.instances[k] == "":
+			return fmt.Sprintf("a command waits for files of %s's unlabelled agent %q", k.guest, k.id)
+		case ticket == 0 || ticket > s.lastTicket && ticket != atWork:
+			return fmt.Sprintf("a command of %s waits for files with ticket %d, and the last one given was %d", k.guest, ticket, s.lastTicket)
 		}
 	}
 	for key, rs := range s.records {

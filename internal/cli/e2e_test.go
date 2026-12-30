@@ -100,7 +100,8 @@ func cloneAs(t *testing.T, origin, name string) string {
 // person is one developer: a clone and their own mora home. agent, when set,
 // is the running coding agent their hooks and mora mcp act for, so a copy of
 // a person with another agent is a second window in the same clone. now, when
-// set, is their clock, and that of a hub they host.
+// set, is their clock, and that of a hub they host. vars are their environment
+// variables.
 type person struct {
 	t     *testing.T
 	name  string
@@ -108,6 +109,7 @@ type person struct {
 	home  string
 	agent string
 	now   func() time.Time
+	vars  map[string]string
 }
 
 func newPerson(t *testing.T, origin, name string) *person {
@@ -130,7 +132,7 @@ func (p *person) env(stdin string, stdout, stderr *syncBuffer) *Env {
 		Stdout:   stdout,
 		Stderr:   stderr,
 		Getwd:    func() (string, error) { return p.root, nil },
-		Getenv:   func(string) string { return "" },
+		Getenv:   func(name string) string { return p.vars[name] },
 		LookPath: lookPath,
 		Now:      now,
 		Home:     p.home,
@@ -403,8 +405,8 @@ func TestEndToEnd(t *testing.T) {
 	})
 
 	t.Run("guided init joins", func(t *testing.T) {
-		// Join, pick Claude Code, and connect it through .mcp.json.
-		code, out, errOut := carol.run("2\n"+link+"\ncarol\n1\n1\n", "init")
+		// Join, pick Claude Code, connect it through .mcp.json, and let it go on by itself.
+		code, out, errOut := carol.run("2\n"+link+"\ncarol\n1\n1\n1\n", "init")
 		if code != ExitOK || !strings.Contains(out, "Joined session") {
 			t.Fatalf("init: exit %d\n%s\n%s", code, out, errOut)
 		}
@@ -564,6 +566,34 @@ func TestEndToEnd(t *testing.T) {
 			t.Fatalf("the second window's command: %+v", r)
 		}
 		one.mustRun("agent", "release", "src/lights.go")
+	})
+
+	// T-E2E-03
+	t.Run("a session that was denied a file starts again when it is free", func(t *testing.T) {
+		author, waiter := openWindow(bob, "claude:5010:1", "author"), openWindow(carol, "claude:5020:2", "waiter")
+		author.edit("author", "src/waited.go")
+		writeFile(t, bob.root, "src/waited.go", "package src // half of it\n")
+		author.hook("post-edit", map[string]any{"session_id": "author", "tool_name": "Edit", "tool_input": map[string]any{"file_path": "src/waited.go"}})
+		author.hook("session-end", map[string]any{"session_id": "author"})
+		if got := waiter.edit("waiter", "src/waited.go"); !strings.Contains(got, `"permissionDecision":"deny"`) || !strings.Contains(got, "end your turn: mora starts this session again when they are free") {
+			t.Fatalf("carol's agent is told %s", got)
+		}
+		waiter.hook("stop", map[string]any{"session_id": "waiter"})
+		started := startWake(t, waiter)
+		inLine(t, alice, "src/waited.go")
+
+		gitCmd(t, bob.root, "add", "src/waited.go")
+		gitCmd(t, bob.root, "commit", "-qm", "waited")
+		bob.mustRun("git", "post-commit")
+		r := waitFor(t, started)
+		if r.code != 2 || r.out != "" || !strings.Contains(r.err, "files you were waiting for are free now:\n- src/waited.go, denied to you") {
+			t.Fatalf("carol's hook: %+v", r)
+		}
+		waiter.prompt("waiter", "<task-notification>\n<summary>Stop hook feedback\n</task-notification>\n"+r.err)
+		if got := waiter.edit("waiter", "src/waited.go"); strings.Contains(got, "deny") || !strings.Contains(got, "bob") {
+			t.Fatalf("carol's agent edits the file, and should hear that bob's commit isn't in this clone: %s", got)
+		}
+		waiter.mustRun("agent", "release", "src/waited.go")
 	})
 
 	t.Run("whoami and status text", func(t *testing.T) {

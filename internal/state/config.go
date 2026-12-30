@@ -38,7 +38,8 @@ type Config struct {
 
 	MessageWait time.Duration // how long a message waits for the session it names before the person's other sessions get it
 
-	ListenFor   time.Duration // how long after it last asked for work a session counts as listening
+	ListenFor   time.Duration // how long after it last asked a command counts as still waiting
+	HeadStart   time.Duration // how long an agent started for a free file has it to itself, before others that wait for it are started
 	StartQuiet  time.Duration // nothing new may have been finished for this long before a watching session starts, so a release and its commit start it once
 	StartWindow time.Duration // the time StartQuota is counted over
 
@@ -81,6 +82,7 @@ func DefaultConfig() Config {
 		MessageWait: 30 * time.Minute,
 
 		ListenFor:   10 * time.Second,
+		HeadStart:   2 * time.Minute,
 		StartQuiet:  30 * time.Second,
 		StartWindow: 30 * time.Minute,
 

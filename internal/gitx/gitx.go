@@ -117,9 +117,14 @@ var litter = pathkey.MustParsePatterns("__pycache__/", "*.pyc", ".pytest_cache/"
 // Dirty lists files modified relative to HEAD, including new untracked files
 // but not ignored ones or litter, as repo-relative slash paths. A repository
 // inside the clone, which git lists as a directory ("vendored/"), is left out:
-// it is no file, and its own files aren't this repository's.
-func (r *Repo) Dirty() ([]string, error) {
-	out, err := r.Git("status", "--porcelain=v1", "-z", "--untracked-files=all")
+// it is no file, and its own files aren't this repository's. With only, it looks
+// at just those files, whichever case they are written in.
+func (r *Repo) Dirty(only ...string) ([]string, error) {
+	args := []string{"status", "--porcelain=v1", "-z", "--untracked-files=all"}
+	if len(only) > 0 { // noglob: app/[id]/page.tsx is a file's name, not a pattern
+		args = slices.Concat([]string{"--noglob-pathspecs", "--icase-pathspecs"}, args, []string{"--"}, only)
+	}
+	out, err := r.Git(args...)
 	if err != nil {
 		return nil, err
 	}

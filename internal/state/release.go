@@ -257,14 +257,16 @@ func (s *State) Commit(now time.Time, req CommitRequest) ([]pathkey.Ref, error) 
 	for _, f := range files {
 		keys, paths = append(keys, f.Path.Key()), append(paths, f.Path.Display())
 		l := s.ownLease(f.Path.Key(), g.ID)
-		if r := s.latestUncommitted(f.Path.Key(), g.ID); r != nil {
-			r.Commit, r.Blob, r.Branch, r.At = req.Sha, f.Blob, branch, now
-		} else {
+		r := s.latestUncommitted(f.Path.Key(), g.ID)
+		if r == nil {
 			r := &Record{Path: f.Path, Guest: g.ID, Branch: branch, Commit: req.Sha, Blob: f.Blob}
 			if l != nil {
 				r.Summary, r.Diffstat = l.declaredIntent(), l.Diffstat
 			}
 			s.addRecord(now, r)
+		}
+		for ; r != nil; r = s.latestUncommitted(f.Path.Key(), g.ID) { // each session that changed the file left one
+			r.Commit, r.Blob, r.Branch, r.At = req.Sha, f.Blob, branch, now
 		}
 		if l == nil {
 			continue

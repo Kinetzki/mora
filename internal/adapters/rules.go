@@ -44,7 +44,12 @@ When your user asks for something else in the same conversation, that is a new t
 
 - **A build, a test run, an open editor**, or anything else only one session can use at a time: run it in the shell as ` + "`mora turn <name> -- <command>`" + `. It waits for its turn, runs the command and passes the turn on. Don't write a lock file, and don't arrange turns by message.
 - **Telling another session something**, asking about its files, or asking for work that fits its role: ` + "`message_session`" + `. It takes a name from the board, a role, or a file someone holds.
-- **Waiting for a file:** run ` + "`mora agent wait <files>`" + ` as a background shell command.
+
+## When you have to wait
+
+- **For a file:** claim it. The denial says how you hear that it is free. Do what you can without it, tell your user what is left, and end your turn.
+- **For another session's commit:** run ` + "`mora agent wait --committed <files>`" + ` as a background shell command, and end your turn. It ends when nobody has uncommitted changes in those files.
+- **Never** sleep, ask again and again, or write a loop or a script that waits.
 
 ## When the tools are missing
 

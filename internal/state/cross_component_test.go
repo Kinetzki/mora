@@ -1,14 +1,22 @@
-// Skipped until built. Spec: docs/design/next-features.tests.md
+// Spec: docs/design/next-features.tests.md
 package state
 
-import "testing"
+import (
+	"testing"
+	"time"
+)
 
 func TestCrossComponent(t *testing.T) {
-	t.Run("T-SEAM-05: a commit frees it → W's next poll is ready", func(t *testing.T) {
-		// Given: W waits on a file
-		// When: a commit frees it
-		// Then: W's next poll is `ready`
-		// Covers: R1, R2
-		t.Skip("pending: T-SEAM-05")
+	t.Run("T-SEAM-05: a commit starts the agent that waits for the file", func(t *testing.T) {
+		f := newMessageFixture(t)
+		f.edit("bob", "b1", "main", "a.go")
+		f.agentClaim(alice1, "the discount field", "a.go")
+		w := f.turnEnds("alice", alice1)
+		f.closeWindow("bob", "b1")
+		f.tick(f.s.cfg.Grace)
+		w.wants("bob's window left it changed", "waiting")
+		f.tick(time.Second)
+		f.commit("bob", "abc1234", "a.go")
+		w.wants("committed", "a.go")
 	})
 }

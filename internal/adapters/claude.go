@@ -121,10 +121,23 @@ const (
 	MCPLocal = "local"
 )
 
+// Whether idle Claude Code sessions are started again (Env.ClaudeWake).
+const (
+	WakeOn  = "on"
+	WakeOff = "off"
+)
+
+// wakeTimeout is how many seconds an idle session waits for its files. Claude
+// Code ends any hook after its timeout, 10 minutes unless it says otherwise.
+const wakeTimeout = 24 * 60 * 60
+
 func (c Claude) Install(env Env) ([]Change, error) {
 	mode := ClaudeMCPMode(env) // before the hooks are written: it looks at them
 	if mode != MCPProject && mode != MCPLocal {
 		return nil, fmt.Errorf("unknown Claude Code MCP mode %q; use %s or %s", mode, MCPProject, MCPLocal)
+	}
+	if !slices.Contains([]string{"", WakeOn, WakeOff}, env.ClaudeWake) {
+		return nil, fmt.Errorf("unknown Claude Code wake mode %q; use %s or %s", env.ClaudeWake, WakeOn, WakeOff)
 	}
 	legacy, err := removeLegacyClaude(env) // also before the hooks: it looks for vibe's
 	if err != nil {
@@ -188,7 +201,24 @@ func (c Claude) hookConfig(env Env) (string, map[string][]any) {
 	// A command that exits non-zero fires this instead of PostToolUse. Codex
 	// runs PostToolUse either way.
 	hooks["PostToolUseFailure"] = []any{claudeStyleHook(c.Name(), PostShellFailed, claudeShellMatcher, 10)}
+	if ClaudeWakes(env) {
+		// With asyncRewake the hook runs on after the turn, and its exit code 2
+		// starts the next one, in an idle session too.
+		hooks["Stop"] = append(hooks["Stop"], map[string]any{"hooks": []any{map[string]any{
+			"type": "command", "command": hookCommand(c.Name(), Wake), "asyncRewake": true, "timeout": wakeTimeout}}})
+	}
 	return claudeSettings(env), hooks
+}
+
+// ClaudeWakes reports whether Claude Code sessions in the clone are started again
+// once files they were denied are free: env.ClaudeWake, or for "" what the
+// clone's hooks already do.
+func ClaudeWakes(env Env) bool {
+	if env.ClaudeWake != "" {
+		return env.ClaudeWake == WakeOn
+	}
+	data, err := os.ReadFile(claudeSettings(env))
+	return err == nil && strings.Contains(string(data), hookCommand("claude", Wake))
 }
 
 func claudeSettings(env Env) string {

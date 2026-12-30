@@ -74,6 +74,12 @@ func runHook(ctx context.Context, env *Env, args []string) (code int) {
 	if err != nil || sess.Ended {
 		return ExitOK
 	}
+	if event == adapters.Wake {
+		if adapter.Name() != "claude" {
+			return ExitOK
+		}
+		return runWake(ctx, env, sess.RepoRoot)
+	}
 	run := &hookRun{ctx: ctx, env: env, agent: adapter.Name(), instance: env.agentID(), sess: sess, repo: &gitx.Repo{Root: sess.RepoRoot}, in: in, session: safeSessionID(in.Session)}
 	out := run.handle(event)
 	if out.Deny {
@@ -98,12 +104,13 @@ type hookRun struct {
 	in       adapters.Input
 	session  string
 	ran      time.Duration // how long the shell command ran whose changes are reported; 0 for none
+	wakes    bool          // this session is started again once files it is denied are free
 	replayed string        // what the hub said about files edited while it was unreachable
 }
 
 func (r *hookRun) client(timeout time.Duration) *client.Client {
 	c := r.sess.Client(timeout)
-	c.Agent, c.Ran = r.instance, r.ran
+	c.Agent, c.Ran, c.Wakes = r.instance, r.ran, r.wakes
 	return c
 }
 
@@ -165,6 +172,7 @@ func (r *hookRun) preEdit() adapters.Output {
 		return adapters.Output{Deny: true, Reason: subagentEditReason}
 	}
 	branch := r.repo.Branch()
+	r.wakes = r.agent == "claude" && r.env.startedAgain(r.repo.Root, r.instance)
 	resp, err := r.call("pre-edit", api.HookRequest{Branch: branch, Paths: paths}, hookTimeout)
 	if err != nil {
 		if client.IsUnreachable(err) {

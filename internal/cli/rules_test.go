@@ -37,7 +37,7 @@ func TestWhatAgentsAreToldToUseExists(t *testing.T) {
 		"the rule file": {readFile(t, alice.root, ".claude/rules/mora.md"),
 			[]string{"start_task", "claim_scope", "release_scope", "check_workspace_intents", "message_session", "mora turn", "mora agent wait", "mora instructions", "mora init"}},
 		"the MCP server's instructions": {cs.InitializeResult().Instructions,
-			[]string{"start_task", "claim_scope", "release_scope", "check_workspace_intents", "message_session", "mora turn", "mora agent wait"}},
+			[]string{"start_task", "claim_scope", "release_scope", "check_workspace_intents", "message_session", "mora turn"}},
 		"mora instructions": {alice.mustRun("instructions"),
 			[]string{"mora agent task", "mora agent claim", "mora agent release", "mora agent message", "mora agent inbox", "mora agent wait", "mora turn", "mora status"}},
 	} {

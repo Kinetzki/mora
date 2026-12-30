@@ -30,6 +30,20 @@ func TestCommitWithoutLeaseStillRecords(t *testing.T) {
 	}
 }
 
+func TestCommitCompletesTheRecordOfEverySession(t *testing.T) {
+	f := newFixture(t)
+	for _, inst := range []InstanceID{window1, window2} {
+		f.agentEdit(inst, "s-"+string(inst), "a.go")
+		f.agentRelease("alice", inst, "by "+string(inst), "a.go")
+		f.tick(time.Minute)
+	}
+	f.commit("alice", "abc1234", "a.go")
+	recs := f.s.Records(f.now, pathkey.MustParse("a.go"), 0)
+	if len(recs) != 2 || recs[0].Commit != "abc1234" || recs[1].Commit != "abc1234" {
+		t.Fatalf("records = %+v, want both in the commit", recs)
+	}
+}
+
 func TestCommitTakesSummaryFromDeclaredIntent(t *testing.T) {
 	f := newFixture(t)
 	f.claim(ClaimRequest{Guest: "alice", Session: "s1", Paths: refs("a.go"), Intent: "add refresh tokens", Edit: true})

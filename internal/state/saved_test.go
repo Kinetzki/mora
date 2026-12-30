@@ -34,12 +34,19 @@ func restarted(t *testing.T, s *State, now time.Time) *State {
 	return loaded
 }
 
-// graceGiven reports whether loading s at once lengthens a lease that was about
-// to run out, which is the one thing it may change.
+// graceGiven reports whether loading s at once lengthens a lease or a wait that
+// was about to run out, which is the one thing it may change.
 func graceGiven(s *State, now time.Time) bool {
 	for _, ls := range s.leases {
 		if slices.ContainsFunc(ls, func(l *Lease) bool { return !l.Parked && l.Deadline.Before(now.Add(s.cfg.Grace)) }) {
 			return true
+		}
+	}
+	for _, ws := range s.waiters {
+		for _, w := range ws {
+			if w.at.Add(s.cfg.WaiterTTL).Before(now.Add(s.cfg.Grace)) {
+				return true
+			}
 		}
 	}
 	return false
@@ -135,15 +142,18 @@ func TestWindowsClosedDuringAnOutage(t *testing.T) {
 	f.wantHeld("only window 1 is gone", "left held", "one.go", "two.go")
 }
 
-func TestAWaitDoesNotEndSoonerForBeingSaved(t *testing.T) {
+func TestAWaitOutlastsAnOutage(t *testing.T) {
 	f := newFixture(t)
-	f.take("alice", "main", "api.go")
-	f.tick(59 * time.Second)
-	f.take("bob", "main", "api.go") // denied: waits
-	f.tick(f.s.cfg.WaiterTTL - time.Second)
-	f.restart(0)
+	f.take("bob", "main", "api.go")
+	f.agentClaim(window1, "login", "api.go") // denied: waits
+	f.restart(time.Hour)
+	f.pass(f.s.cfg.Grace-2*time.Second, "", "")
 	if len(f.s.waiters) != 1 {
-		t.Fatal("a second before it would have lapsed, the wait is gone")
+		t.Fatal("it had no time to ask again")
+	}
+	f.pass(2*time.Second, "", "")
+	if len(f.s.waiters) != 0 {
+		t.Fatal("nobody asked again, and it still waits")
 	}
 }
 
@@ -216,11 +226,15 @@ func TestAskingForWorkDoesNotChangeWhatIsSaved(t *testing.T) {
 	}
 	res, _ := f.s.Listen(f.now, "alice", window1, 0)
 	lane := f.lane(window1, "rust", 0)
+	f.take("bob", "main", "a.go")
+	f.agentClaim(window1, "the discount field", "a.go")
+	wake := f.turnEnds("alice", window1)
 	before, _ := f.s.Save()
 	for range 25 {
 		f.tick(2 * time.Second)
 		f.s.Listen(f.now, "alice", window1, res.Ticket)
 		f.lane(window1, "rust", lane.Ticket)
+		wake.wants("bob has it", "waiting")
 	}
 	if after, _ := f.s.Save(); !bytes.Equal(before, after) {
 		t.Fatalf("within a minute it became\n%s\ninstead of\n%s", after, before)
@@ -238,7 +252,9 @@ func TestEverythingIsSaved(t *testing.T) {
 		"State.lastLease": "saved.LastLease", "State.lastRecord": "saved.LastRecord", "State.lastTicket": "saved.LastTicket",
 		"State.cfg": "the host's flags", "State.lastCall": "the first call after loading counts from there",
 		"Guest.starts": "savedGuest.Starts", "Session.seen": "savedSession.Seen", "Session.restedAt": "savedSession.Rested", "Session.letGo": "savedSession.LetGo",
-		"wait.at": "savedWait.At", "wait.why": "savedWait.Why", "wait.told": "savedWait.Told",
+		"State.wakers": "a waiting command names its ticket again",
+		"wait.path":    "savedWait.Path", "wait.at": "savedWait.At", "wait.denied": "savedWait.Denied", "wait.why": "savedWait.Why", "wait.told": "savedWait.Told",
+		"wait.woken": "savedWait.Woken", "wait.asked": "mora agent wait asks again within 2 s",
 		"waiter.guest": "savedWait.Guest", "waiter.inst": "savedWait.Inst",
 		"sessionKey.guest": "Session.Guest", "sessionKey.id": "Session.ID", "instanceKey.guest": "with each", "instanceKey.id": "with each",
 		"letter.from": "savedLetter.From and By", "letter.sender": "savedLetter.Sender", "letter.to": "savedLetter.To", "letter.path": "savedLetter.Path",

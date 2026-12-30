@@ -46,6 +46,7 @@ type Client struct {
 	Token   string
 	Agent   string        // the running agent the calls are for (api.AgentHeader); "" for the developer
 	Ran     time.Duration // how long the shell command ran that a call reports on (api.RanHeader); 0 for none
+	Wakes   bool          // that agent is started again once files it was denied are free (api.WakesHeader)
 	HTTP    *http.Client
 }
 
@@ -78,6 +79,9 @@ func (c *Client) Do(ctx context.Context, method, path string, in, out any) error
 	}
 	if c.Ran > 0 {
 		req.Header.Set(api.RanHeader, strconv.FormatInt(c.Ran.Milliseconds(), 10))
+	}
+	if c.Wakes {
+		req.Header.Set(api.WakesHeader, "1")
 	}
 	resp, err := c.HTTP.Do(req)
 	if err != nil {

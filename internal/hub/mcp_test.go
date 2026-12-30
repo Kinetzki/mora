@@ -14,13 +14,19 @@ import (
 
 // bearerTransport adds the guest's token the way agents' MCP configs do, and
 // the running agent's id the way mora mcp does.
-type bearerTransport struct{ token, agent string }
+type bearerTransport struct {
+	token, agent string
+	wakes        bool
+}
 
 func (b bearerTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 	r = r.Clone(r.Context())
 	r.Header.Set("Authorization", "Bearer "+b.token)
 	if b.agent != "" {
 		r.Header.Set(api.AgentHeader, b.agent)
+	}
+	if b.wakes {
+		r.Header.Set(api.WakesHeader, "1")
 	}
 	return http.DefaultTransport.RoundTrip(r)
 }

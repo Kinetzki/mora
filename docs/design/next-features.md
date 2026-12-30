@@ -1,30 +1,31 @@
 # Release workflow, freeing files on commit, waking waiting agents and messages: System Design
 
-**Status:** Agreed. B5 (messages) is built; B1 and B2 are not started; B3 and B4 are dropped
+**Status:** Agreed. B3 and B4 (waking waiting agents) and B5 (messages) are built; B1 and B2 are not started
 **Last updated:** 2026-12-30 · **Design of what exists:** [flow.md](../flow.md) · **Test spec:** [next-features.tests.md](next-features.tests.md)
 
 ## Decision brief
 
 Confirmed on 2026-12-23. Messages between sessions (R8) were asked for on 2026-12-27 and are built as slice B5. The next slice is B1 (§10).
 
-**Not confirmed yet:** A23 to A27, picked while building B5. The numbers in them are settings in `internal/state/config.go`, so changing one is a one-line edit. The two that matter most:
+**Not confirmed yet:** A23 to A27, picked while building B5, and A28 to A31, picked while building B3 and B4. The numbers in them are settings in `internal/state/config.go`, so changing one is a one-line edit. The ones that matter most:
 - A23: 20 unread messages per session, 5 from one sender. How many are sent isn't limited: the user removed the cap of 20 in 30 minutes, which stopped sessions that were only sharing out work.
 - A25: a message left unread for 30 minutes goes to another session of the same person.
+- A28: when several sessions wait for one file, the first to be woken has it to itself for 2 minutes.
+- A29: `mora init` preselects waking. Without that question it stays off.
 
-**Dropped on 2026-12-30:** waking a blocked agent (R2, R4, R7; slices B3 and B4). In ten hours of two busy sessions, an agent had to wait for a file five times, and most messages were read within a minute. What those sessions did wait for were builds, test runs and an open editor, which `mora turn` now handles. B1 and B2 stand.
+**Dropped, then built (both on 2026-12-30):** waking a blocked agent (R2, R4, R7; slices B3 and B4). It was dropped because agents seldom wait for a file; what they wait for more often, such as builds and test runs, `mora turn` handles. When they do wait, they stopped until their user typed something, or wrote a loop of their own, and the user asked for it after all (D11). §4 describes what was built, which differs from the first draft: a session forgets no wait because it worked for long, an outage of the hub doesn't end the wait, and sessions are woken one after another.
 
 **Accepted defaults** (all in §8). The ones most likely to be wrong:
 - A22: files denied together wake the agent once, when all are free. If wrong: one is woken only after the last, though it could have started earlier.
 - A5: files are freed at commit, not at push. If wrong: a teammate edits before the change can be pulled.
 - A19: with `--claude-mcp local`, only a denied edit leads to a wake-up, not a denied `claim_scope`.
-- A21: an agent that keeps working more than 15 minutes after a denial is not woken.
 - A10: binaries for Windows, macOS and Linux on amd64 and arm64.
 
 **Build vs. buy:** GitHub's hosted runners and `gh` make the release; no release tool is added.
 
 **Top risks**
 - Tests have only ever run on Windows, and race tests never. The first workflow run may fail for reasons nobody has seen.
-- The wake-up is untested inside the VS Code extension, and so is a hook timeout above 10 minutes.
+- A woken session uses its user's tokens with nobody there to watch it. That is why it is off unless chosen.
 - An agent's commit that the hub mistakes for yours would free another agent's finished files.
 - An agent might do what a message asks without asking its user. mora tells it not to and can't stop it.
 
@@ -60,7 +61,7 @@ mora's next audience is public GitHub users, who have no release to download. In
 | F1 | `State.Commit` frees only parked leases and those of agents no longer live | `internal/state/release.go` | Changed for R1 |
 | F2 | A git hook already identifies its agent; the hub ignores it on commit | `handleCommit` | Used for R1 |
 | F3 | A `Stop` hook with `asyncRewake` that exits 2 starts a turn in an idle session | Claude Code 2.1.356, streaming input; hooks docs | Basis of R2 |
-| F4 | The hook's `timeout` is enforced; the default is 600 s and no maximum was found | Experiment; hooks docs | A8 |
+| F4 | The hook's `timeout` is enforced; the default is 600 s and no maximum was found. 86,400 is accepted | Experiment; hooks docs | A8 |
 | F5 | Each finished turn starts another hook, side by side with the last | Experiment | A6 |
 | F6 | Headless runs wait for these hooks before exiting | Experiment | A14 |
 | F7 | `CLAUDE_CODE_ENTRYPOINT` is `sdk-cli` headless and `claude-vscode` in the extension; not found in the docs as far as read | Observed | A14 |
@@ -70,6 +71,8 @@ mora's next audience is public GitHub users, who have no release to download. In
 | F11 | `gh release create` with files drafts, uploads, then publishes; not atomic | gh manual | A16 |
 | F12 | Notices are trimmed per reply and share a buffer, so one can be missed | `internal/state/events.go` | R8 gets an inbox of its own |
 | F13 | Claude Code cuts an MCP server's instructions after 4,096 characters, older versions after 2,048 | MCP docs, changelog | The standing rules stay under 2,048 |
+| F15 | A closed session waits about 30 s for the hook, then ends it; one that is killed leaves it running | Experiment, 2.1.358 | The hook looks for its agent's process |
+| F16 | After 8 wake-ups in a row without a tool call, the next is held back until someone types | Hooks docs; experiment | The text asks for a claim, which is a tool call |
 | F14 | Only hooks and `mora mcp` say which agent is calling; Codex, Cursor and `--claude-mcp local` call the hub with a token only | `internal/hub/mcptools.go` | Messages sent there carry the person's name only |
 
 ## 3. Architecture Overview
@@ -78,7 +81,7 @@ mora's next audience is public GitHub users, who have no release to download. In
 |---|---|---|---|
 | Release | Turns a commit on `main` into a published version | none | R6 |
 | Commit release | Frees files whose work is committed | leases | R1 |
-| Wake | Restarts an idle agent whose files are free | ended waits, waiting hooks | R2, R4, R7 |
+| Wake | Restarts an idle agent whose files are free | waits, tickets of waiting hooks | R2, R4, R7 |
 | Messaging | Carries one line from one session to another | unread messages, times of sending | R8 |
 
 | Subsystem | Component | Status | Tier | Responsibility | Serves |
@@ -88,10 +91,11 @@ mora's next audience is public GitHub users, who have no release to download. In
 | Commit release | CommitRule | modified | Full, pure | Decides which leases a commit frees | R1 |
 | Commit release | CommitAPI | new | Compact | Carries a commit with each file's changed flag to the state | R1, R5 |
 | Commit release | PostCommit | modified | Compact | Reports a commit from the clone | R1, R5 |
-| Wake | WakeState | modified | Full, pure | Remembers which waits ended for which agent | R2, R4, Q2 |
+| Wake | WakeState | modified | Full, pure | Knows which agent waits for which files, and which of them it may be woken for | R2, R4, Q2 |
 | Wake | WakeAPI | new | Compact | Answers one waiting hook | R2, R5 |
 | Wake | WakeHook | new | Full | Waits for one idle agent's files | R2, R5, Q1, Q2 |
 | Wake | ClaudeWiring | modified | Compact | Installs the wake hook only where chosen | R7 |
+| Wake | WaitCommand | modified | Compact | Waits in an agent's shell until files are free, or committed too | R2, R5 |
 | Messaging | Messages | new | Full, pure | Keeps a line for a session until it is read | R8 |
 | Messaging | MessageAPI | new | Compact | Puts messages into the replies an agent reads | R8, R5 |
 | Messaging | MessageCommands | new | Compact | Reaches MessageAPI from a clone | R8, R5 |
@@ -110,16 +114,17 @@ It follows the packages the repository already has. Routes are registered in `in
 | CommitAPI | `internal/hub/handlers.go` | handler | CommitRule, a fixed clock | `internal/hub/commit_api_test.go` |
 | PostCommit | `internal/cli/git_cmd.go` | command | a temporary git repository, a stub server | `internal/cli/post_commit_test.go` |
 | WakeState | `internal/state/wake.go` | methods | nothing: a fixed clock | `internal/state/wake_state_test.go` |
-| WakeAPI | `internal/hub/handlers.go` | handler | WakeState, a fixed clock | `internal/hub/wake_api_test.go` |
-| WakeHook | `internal/cli/wake_hook.go` | command | a stub server, a fixed clock | `internal/cli/wake_hook_test.go`, `internal/cli/wake_hook_int_test.go` |
-| ClaudeWiring | `internal/adapters/claude.go` | method | a temporary folder | `internal/adapters/claude_wiring_test.go` |
+| WakeAPI | `internal/hub/wake.go` | handler | WakeState, a fixed clock | `internal/hub/wake_api_test.go` |
+| WakeHook | `internal/cli/wake_hook.go` | command | a stub server, a fixed clock | `internal/cli/wake_hook_test.go` |
+| ClaudeWiring | `internal/adapters/claude.go`, `internal/cli/integrations.go`, `internal/cli/init_cmd.go` | method, flags, a question | a temporary folder | `internal/adapters/claude_wiring_test.go`, `internal/cli/claude_wiring_test.go` |
+| WaitCommand | `internal/cli/wait_cmd.go` | command | a hub in the same process, a temporary git repository | `internal/cli/shared_wait_test.go`, `internal/gitx/gitx_test.go`, `internal/state/records_test.go` |
 | Messages | `internal/state/messages.go` | methods | nothing: a fixed clock | `internal/state/messages_test.go` |
 | MessageAPI | `internal/hub/handlers.go`, `internal/hub/hooks.go`, `internal/hub/mcptools.go`, `internal/hub/text.go` | handlers | Messages, a fixed clock | `internal/hub/message_test.go` |
 | MessageCommands | `internal/cli/message_cmds.go`, `internal/cli/mcp_cmd.go` | commands | a hub in the same process, as the other commands' tests; a stub server for an older host | `internal/cli/message_cmds_test.go` |
 
 **Change walk:**
 - "Allow more messages" → `internal/state/config.go`
-- "Wake an idle session when a message arrives" → after B3: `internal/state/wake.go`, `internal/state/messages.go`
+- "Wake an idle session when a message arrives" → `internal/state/wake.go`, `internal/state/messages.go`
 
 ### Flow walk
 
@@ -137,8 +142,8 @@ It follows the packages the repository already has. Routes are registered in `in
 | S2 | ReleaseWorkflow → GitHub | HTTP (`gh`) | create tag, release and files at the built commit | job fails; a draft may remain | T-SEAM-02 |
 | S3 | PostCommit → CommitAPI | HTTP | `POST /v1/git/committed` | 404: use the old route; unreachable: warn, git goes on | T-SEAM-03 |
 | S4 | CommitAPI → CommitRule | call | commit with agent id and changed flags | 4xx as the old route | T-SEAM-04 |
-| S5 | CommitRule → WakeState | call | a freed lease ends waits | none: same process | T-SEAM-05 |
-| S6 | WakeHook → WakeAPI | HTTP | `POST /v1/wake {session, ticket}` | exit 0, wake nobody | T-SEAM-06 |
+| S5 | `State.Commit` (existing) → WakeState | call | a freed lease blocks no wait any more | none: same process | T-SEAM-05 |
+| S6 | WakeHook → WakeAPI | HTTP | `POST /v1/wake {ticket}` | unreachable: ask again; anything else: exit 0, wake nobody | T-SEAM-06 |
 | S7 | WakeAPI → WakeState | call | one poll for one agent | 4xx | T-SEAM-07 |
 | S8 | ClaudeWiring → WakeHook | config file | a second `Stop` entry running `mora hook claude wake` | install reports the error | T-SEAM-08 |
 | S9 | MessageAPI → Messages | call | one line in; each line out once | 4xx, or a tool error | T-SEAM-09 |
@@ -220,64 +225,75 @@ flowchart LR
 - **Security:** none added.
 
 ### WakeState (modified) · Full, pure
-- **Responsibility:** remember which waits ended for which agent.
-- **Interface:**
+- **Responsibility:** know which agent waits for which files, and which of them it may be woken for.
+- **Interface:** `internal/state/wake.go`
 
 | Operation | Does |
 |---|---|
-| a lease is freed | a named agent's wait that nothing blocks now is recorded as ended, unless a `mora agent wait` polled it in the last 10 s (A15) |
-| `Wake(now, guest, inst, ticket)` | ticket 0 registers and replaces older hooks; answers `ready(paths)`, `waiting(ticket)`, `none` or `superseded` |
-| `EndWake(guest, inst)` | forgets that agent's ended waits and waiting hook; waits still blocked stay |
-| the agent claims a path | forgets that ended wait |
+| a claim or edit is denied | each denied file becomes a wait of that agent, with the time of the claim, what it wanted the file for and the file's name |
+| `Wake(now, guest, inst, ticket)` | one question of the waiting hook. Ticket 0 is a new hook: it replaces an older one, ends the waits its agent was woken for, and only gets its ticket. Answers `ready` with the files by claim, `waiting`, or `none` |
+| `EndWake(guest, inst)` | has the waiting hook end when it next asks, and keeps the waits: a prompt, or the window closed |
+| `EndWaits(guest, inst)` | drops the waits: another conversation started there, the agent got a read-only role, or it is gone |
+| the agent takes the file, reads in a notice that it is free, or is told so by `mora agent wait` | that wait is over |
 
-- **`Wake` answers:** `ready` when every file denied in one claim is either ended or no longer blocked, and is unblocked now (A22); each once. An ended wait whose file was taken again becomes a wait. `waiting` also keeps the waits from lapsing (A17). `none` when the agent waits for nothing.
-- **Data owned:** `ended[agent] → paths`, `ticket[agent]`, and on each wait the claim it came from and `shellAt`. Dropped with the agent, the guest, or after `WaiterTTL`.
-- **State machine,** one wait:
+- **`Wake` answers `ready`** for the files that one claim was denied when none of them is blocked, none is another agent's for now (A28), and no `mora agent wait` asked about one in the last 10 s (A15, A22). The same ticket gets the same answer again, so one that is lost on the way costs nothing.
+- **Data owned:** on each wait `path`, `denied`, `asked` and `woken`; `wakers[agent]`, the ticket of its hook or a mark that the agent is at work. All but `asked` and `wakers` are saved, so a wait survives a restart of the hub, and a hook goes on with the ticket it has.
+- **State machine,** one wait of an agent:
 
 | From | Event | To |
 |---|---|---|
-| waiting | file freed, agent named, no shell polling | ended |
-| waiting | file freed, otherwise | gone |
-| waiting | `EndWake` | waiting |
-| waiting | agent claims it, or lapse | gone |
-| ended | polled while unblocked, with the rest of its claim | gone (reported) |
-| ended | polled after someone took it | waiting |
-| ended | agent claims it, `EndWake`, or lapse | gone |
+| waiting | file freed | waiting: the agent doesn't know yet |
+| waiting | its hook asks while nothing blocks the claim's files | woken |
+| waiting, woken | the agent takes the file, or its conversation is over | gone |
+| waiting | the agent reads that the file is free | gone |
+| waiting | 15 minutes without a question of its hook or work of its agent | gone |
+| woken | its next turn ends | gone |
+| waiting, woken | the agent is denied the file again | waiting, a new one |
 
-- **Invariants:** I3: a wait is reported ready at most once. I4: waking polls renew no lease. I5: the developer is never a wake target.
+- **Invariants:** I3: one denial wakes its agent at most once. I4: waking polls renew no lease. I5: the developer is never a wake target.
 - **Failure behavior:** no I/O.
 - **Security:** an agent sees only its own guest's waits.
-- **Concurrency:** two hooks for one agent: the higher ticket wins, the other is told `superseded`.
+- **Concurrency:** of two hooks for one agent the newer counts, and the other is told `none`. Several agents that wait for one file are woken one after another.
 
 ### WakeAPI (new) · Compact
 - **Responsibility:** answer one waiting hook.
-- **Interface:** `POST /v1/wake {session, ticket}` → `{state, ticket, paths}`; 400 for a bad session, 401 unknown token. No `Mora-Agent` header → `none`. The hub calls `EndWake` on the `prompt`, `session-start` and `session-end` hooks, so a hook left from an earlier turn stops.
+- **Interface:** `POST /v1/wake {ticket}` → `{state, ticket, text, files}`; 400 bad request, 401 unknown token. No `Mora-Agent` header, or an agent the hub never heard from → `none`. `text` is what the woken agent reads. The hub calls `EndWake` on `prompt` and `session-end`, and `EndWaits` on a `session-start` of another conversation.
+- **What a denial says:** with `Mora-Wakes: 1` on the call, that mora starts the session again; without it, the `mora agent wait` command. Hooks and `mora mcp` send the header when the clone has the wake hook and the session stays open after its turn.
 - **Depends on:** WakeState
 - **Failure behavior:** state errors map to the codes above.
-- **Security:** bearer token and strict decoding. It does not count as agent activity.
+- **Security:** bearer token and strict decoding. It does not count as agent activity. The text quotes nobody but the agent itself, because nobody may be there to see what it does with it.
 
 ### WakeHook (new) · Full
 - **Responsibility:** wait for one idle agent's files.
-- **Interface:** `mora hook claude wake`, payload on stdin. Exit 2 with a message on stderr wakes the agent; exit 0 does nothing. The message names the files and says to claim them and finish what was waiting, or do nothing if no longer needed.
-- **Flow:** find the session; stop if there is none, the run is headless (`CLAUDE_CODE_ENTRYPOINT` starts with `sdk`, A14) or no agent id is found. Then poll every 2 s for at most 4 h (A8).
+- **Interface:** `mora hook claude wake`, payload on stdin. Exit 2 with a message on stderr wakes the agent; exit 0 does nothing. The message names the files and says to claim them and finish what was waiting, or do nothing if no longer needed. It adds which of them have uncommitted changes in this clone, and that these are to be kept.
+- **Flow:** find the session; stop if there is none, the run is headless (A14) or no agent id is found. Then poll every 2 s for as long as the agent runs; Claude Code ends it after 24 h (A8).
 - **Depends on:** WakeAPI
 
 | Dependency | Timeout | Retry | When it fails |
 |---|---|---|---|
-| WakeAPI | 2 s | next poll | exit 0 after 3 in a row (A18); at once on 404 or unknown token |
-| session file | n/a | none | removed or another token → exit 0 |
+| WakeAPI | 2 s | next poll | unreachable: goes on asking, or exits 0 after 30 polls when it never got an answer (A18). 404, unknown token or any other error: exit 0 at once |
+| session file | n/a | read again for each poll | removed or over → exit 0; another address → goes on there |
+| the agent's process | n/a | looked for before each poll | gone → exit 0 |
+| `git status` | as elsewhere | none | the message leaves out which files have uncommitted changes |
 
 - **Invariants:** I6: exit 2 only for `ready`; a panic or any error exits 0. I7: it writes no session file and prints nothing unless it wakes.
 - **Security:** paths are validated by the hub and reach no shell here; no teammate text is included.
-- **Concurrency:** older hooks exit on `superseded`.
+- **Concurrency:** older hooks exit on `none`.
 - **Observability:** hub events already show who waits; the hook is silent by design.
 
 ### ClaudeWiring (modified) · Compact
 - **Responsibility:** install the wake hook only where the user chose it.
-- **Interface:** `adapters.Env.ClaudeWake` (`on`, `off`, or empty to keep the clone's choice; a new clone is `off`); `--claude-wake on|off` on `host`, `join` and `install`; a question in `mora init` when Claude Code is chosen, "No" preselected. `on` adds to `Stop`: `{"type":"command","command":"mora hook claude wake","asyncRewake":true,"timeout":14400}`.
+- **Interface:** `adapters.Env.ClaudeWake` (`on`, `off`, or empty to keep the clone's choice; a new clone is `off`); `--claude-wake on|off` on `host`, `join` and `install`; a question in `mora init` when Claude Code is chosen, "Go on by itself" preselected (A29). `on` adds to `Stop`: `{"type":"command","command":"mora hook claude wake","asyncRewake":true,"timeout":86400}`. `mora doctor` says which it is.
 - **Depends on:** WakeHook
 - **Failure behavior:** a settings file that cannot be read or parsed fails the install with that error, as today; any other value of the flag is a usage error.
 - **Security:** writes only the clone's `settings.local.json`.
+
+### WaitCommand (modified) · Compact
+- **Responsibility:** wait in an agent's shell until files are free, or committed too.
+- **Interface:** `mora agent wait <files> [--committed] [--timeout 30m] [--json]` → exit 0 when nothing blocks the files, exit 3 when the time is up. With `--committed` it goes on until `git status` lists none of the files here and no change record of them lacks its commit; at the timeout it names each such file and whose changes they are.
+- **Depends on:** the existing route `/v1/wait`, git
+- **Failure behavior:** a hub that is away for a minute → exit 4. `git status` fails → exit 1: "committed" can't be told without it.
+- **Security:** none added. Names go to git after `--`, with patterns switched off.
 
 ### Messages (new) · Full, pure
 - **Responsibility:** keep a line for a session until it is read.
@@ -337,7 +353,7 @@ sequenceDiagram
   H->>M: wake, ticket 0
   M-->>H: waiting, ticket 7
   B->>M: committed api.ts, clean
-  M->>M: free lease, record ended wait
+  M->>M: free lease
   H->>M: wake, ticket 7
   M-->>H: ready api.ts
   H-->>A: exit 2 "api.ts is free"
@@ -345,7 +361,7 @@ sequenceDiagram
   M-->>A: allowed
 ```
 
-Failure path: the hub stops answering → three polls fail → the hook exits 0 → the agent stays idle, as today.
+Failure path: the hub stops answering → the hook goes on asking for as long as its agent runs → the hub is back with its saved waits → as above. When the clone leaves the session or the hub says it is over, the hook exits 0 and the agent stays idle.
 
 ## 7. Decisions Log
 
@@ -360,11 +376,12 @@ Failure path: the hub stops answering → three polls fail → the hook exits 0 
 | D7 | Rename the module? | Keep `mora` | No `go install` from GitHub; users download or clone |
 | D8 | Confirm the design and its defaults? | "Proceed" | A1 to A22 accepted; skipped test files added |
 | D9 | Add messages between sessions, without waking idle ones? | "Implement it" | R8. An agent may answer or release a file on its own; replies are limited |
+| D11 | Build the wake-up after all? | Sessions "should be able to hook themselves or be woken when the files they are waiting on is released" | B3 and B4 are built, with A28 to A31 |
 | D10 | What happens to files with uncommitted changes when a session finishes? | Free for your sessions | **Built** outside the slices. Goes past D1 for a session that has finished: its own user's sessions can take such files, and teammates wait for the commit. D1 still holds while it works |
 
 ## 8. Assumptions
 
-A1 to A22 are accepted (D8). A23 to A27 came with B5 and are not confirmed. A7 and A11 were withdrawn: one concerned waking holders, the other is now part of ReleaseWorkflow.
+A1 to A22 are accepted (D8). A23 to A27 came with B5 and A28 to A31 with B3 and B4; they are not confirmed. Building the wake-up also changed A8 and A18. A7, A11 and A21 were withdrawn: the first concerned waking holders, the second is now part of ReleaseWorkflow, and with the third an agent would not have been woken after a long turn.
 
 | ID | Assumption | Impact if wrong |
 |---|---|---|
@@ -374,7 +391,7 @@ A1 to A22 are accepted (D8). A23 to A27 came with B5 and are not confirmed. A7 a
 | A4 | A file committed in part stays held, parked ones too | unfinished work left unprotected |
 | A5 | Free at commit, not push | a teammate edits before they can pull |
 | A6 | One waiting hook per agent; the newer replaces the older | duplicate wakes |
-| A8 | The hook lives at most 4 h; Claude Code is assumed to allow it | waits end early |
+| A8 | The hook lives at most 24 h (4 h in the first draft); Claude Code allows it | waits end early |
 | A9 | Release only from `main`, after format, vet, tests on three systems and race tests | a broken release |
 | A10 | amd64 and arm64 for Windows, macOS, Linux, with SHA-256 checksums | a platform without a download |
 | A12 | No code signing or package managers | Windows and macOS warn |
@@ -382,16 +399,19 @@ A1 to A22 are accepted (D8). A23 to A27 came with B5 and are not confirmed. A7 a
 | A14 | Headless runs are never woken | scripts would not resume by themselves |
 | A15 | While a `mora agent wait` is polling, the hook does not also wake | two wake-ups for one file |
 | A16 | A failed run's draft is removed by hand | one manual step after a failure |
-| A17 | A waiting hook keeps its agent's waits from lapsing | waits end after 15 min |
-| A18 | Give up after 3 failed polls in a row | a short drop loses a wake |
+| A17 | A waiting hook keeps its agent's waits from lapsing, and so does the agent's work | waits end after 15 min |
+| A18 | A hook that knows it has something to wait for rides out any outage; one that never got an answer gives up after a minute (3 failed polls in the first draft) | a drop loses a wake; hooks add up |
 | A19 | In `local` MCP mode only denied edits wake | some blocked agents stay idle |
 | A20 | Archives carry license files of everything linked | license terms unmet |
-| A21 | A wait still lapses 15 min after the denial if the agent has not stopped by then | long turns are not woken |
 | A22 | Files denied together wake the agent once, when all are free | a later start than possible |
 | A23 | 20 unread messages per session, 5 of them from one sender; no limit on how many are sent | too low: agents are refused; no limit: two agents that keep answering each other run up usage |
 | A24 | A message is one line of up to 500 characters, and five come with one reply. [session-roles.md](session-roles.md) raised that to 2,000 characters, and at most 6,000 in one reply | long explanations need several |
 | A25 | A message for a session that has ended, or left it unread for 30 minutes, goes to another of that person's sessions | the wrong window reads it, or it comes late |
 | A26 | Messages show in `mora watch` to the sender's and the reader's person only | the host can't follow what guests' agents say to each other |
+| A28 | When several sessions wait for one file, the first to be woken has it to itself for 2 minutes, or until its turn ends without it | the others start later than possible; without it, all but one would find the file taken |
+| A29 | "Go on by itself" is preselected in `mora init`; without that question it is off | sessions start that nobody expected, or stay idle |
+| A30 | `mora agent wait --committed` waits until nobody has uncommitted changes in the files, for sessions that need another one's work finished | such sessions write loops of their own |
+| A31 | A read-only role ends its session's waits | it is woken for files it may not change |
 | A27 | A message to several holders of one file, possible in `warn` mode, goes to all of them or, when one is at a limit, to none | one full inbox stops the others' |
 
 ## 9. Test Plan
@@ -399,21 +419,20 @@ A1 to A22 are accepted (D8). A23 to A27 came with B5 and are not confirmed. A7 a
 Full spec: [next-features.tests.md](next-features.tests.md). Highest-risk rows:
 - T-COMMITRULE-07: a sibling agent's commit leaves a working agent's lease.
 - T-COMMITRULE-02: a partly committed parked file stays held.
-- T-WAKESTATE-03: an ended wait is reported once.
+- T-WAKESTATE-03: one denial wakes its agent once.
 - T-WAKESTATE-09: polling renews no lease.
 - T-WAKEHOOK-08: every failure exits 0.
-- T-MANUAL-01: the wake-up works in the VS Code extension.
+- T-MANUAL-03: a real session that was denied a file finishes its work with nobody there.
 - T-MESSAGES-05: only unread messages are capped, and per session.
 - T-MESSAGEAPI-01: a message never goes to a reply nobody reads.
 
 Skeleton files, one skipped test per row:
 - `internal/release/`: version_check_test.go, release_workflow_e2e_test.go
-- `internal/state/`: commit_rule_test.go, wake_state_test.go, cross_component_test.go
-- `internal/hub/`: commit_api_test.go, wake_api_test.go
-- `internal/cli/`: post_commit_test.go, wake_hook_test.go, wake_hook_int_test.go, claude_wiring_test.go, cross_component_test.go, cross_component_e2e_test.go
-- `internal/adapters/`: claude_wiring_test.go
+- `internal/state/`: commit_rule_test.go
+- `internal/hub/`: commit_api_test.go
+- `internal/cli/`: post_commit_test.go, cross_component_test.go, cross_component_e2e_test.go
 
-B5's rows are real tests, and the spec names them. They are in `internal/state/messages_test.go`, `internal/hub/message_test.go`, `internal/cli/message_cmds_test.go` and `internal/cli/e2e_test.go`.
+B3's and B4's rows are real tests, in the files the code map names, `internal/state/cross_component_test.go`, `internal/cli/cross_component_test.go`, `internal/cli/cross_component_e2e_test.go` and `internal/cli/e2e_test.go`. B5's rows are real tests, and the spec names them. They are in `internal/state/messages_test.go`, `internal/hub/message_test.go`, `internal/cli/message_cmds_test.go` and `internal/cli/e2e_test.go`.
 
 ## 10. Build Plan
 
@@ -421,21 +440,21 @@ B5's rows are real tests, and the spec names them. They are in `internal/state/m
 |---|---|---|---|---|
 | B1 | A release can be run from GitHub | VersionCheck, ReleaseWorkflow | none | T-VERSION-*, T-WORKFLOW-*, T-SEAM-01, T-SEAM-02, T-E2E-01 |
 | B2 | A commit frees finished files | CommitRule, CommitAPI, PostCommit | none | T-COMMITRULE-*, T-COMMITAPI-*, T-POSTCOMMIT-*, T-SEAM-03, T-SEAM-04, T-E2E-02 |
-| B3 | (**dropped**) Check the wake-up in VS Code, then wake one waiter | WakeState (record, poll), WakeAPI, WakeHook, ClaudeWiring | B2 | T-MANUAL-01, T-MANUAL-02, T-WAKESTATE-01, T-WAKESTATE-02, T-WAKESTATE-03, T-WAKEAPI-01, T-WAKEHOOK-01, T-WIRING-01, T-SEAM-05, T-SEAM-06, T-SEAM-07, T-SEAM-08, T-E2E-03 |
-| B4 | (**dropped**) The wake-up holds up: replaced, re-taken, shell waits, several files, failures, `mora init` | WakeState (rest), WakeAPI, WakeHook, ClaudeWiring | B3 | T-WAKESTATE-04, T-WAKESTATE-05, T-WAKESTATE-06, T-WAKESTATE-07, T-WAKESTATE-08, T-WAKESTATE-09, T-WAKESTATE-10, T-WAKESTATE-11, T-WAKEAPI-02, T-WAKEAPI-03, T-WAKEHOOK-02, T-WAKEHOOK-03, T-WAKEHOOK-04, T-WAKEHOOK-05, T-WAKEHOOK-06, T-WAKEHOOK-07, T-WAKEHOOK-08, T-WAKEHOOK-09, T-WIRING-02, T-WIRING-03, T-WIRING-04, T-E2E-04 |
+| B3 | Check the wake-up in VS Code, then wake one waiter (**built**) | WakeState (record, poll), WakeAPI, WakeHook, ClaudeWiring | none | T-MANUAL-01, T-MANUAL-02, T-WAKESTATE-01, T-WAKESTATE-02, T-WAKESTATE-03, T-WAKEAPI-01, T-WAKEHOOK-01, T-WIRING-01, T-SEAM-05, T-SEAM-06, T-SEAM-07, T-SEAM-08, T-E2E-03 |
+| B4 | The wake-up holds up: replaced, re-taken, shell waits, several files, several sessions, restarts, failures, `mora init` (**built**) | WakeState (rest), WakeAPI, WakeHook, ClaudeWiring, WaitCommand | B3 | T-WAKESTATE-04, T-WAKESTATE-05, T-WAKESTATE-06, T-WAKESTATE-07, T-WAKESTATE-08, T-WAKESTATE-09, T-WAKESTATE-10, T-WAKESTATE-11, T-WAKESTATE-12, T-WAKESTATE-13, T-WAKESTATE-14, T-WAKESTATE-15, T-WAKESTATE-16, T-WAKEAPI-02, T-WAKEAPI-03, T-WAKEAPI-04, T-WAKEHOOK-02, T-WAKEHOOK-03, T-WAKEHOOK-04, T-WAKEHOOK-05, T-WAKEHOOK-06, T-WAKEHOOK-07, T-WAKEHOOK-08, T-WAKEHOOK-09, T-WIRING-02, T-WIRING-03, T-WIRING-04, T-WAIT-01, T-WAIT-02, T-WAIT-03, T-E2E-04, T-MANUAL-03 |
 | B5 | Sessions leave each other messages (**built**) | Messages, MessageAPI, MessageCommands | none | T-MESSAGES-*, T-MESSAGEAPI-*, T-MESSAGECMD-*, T-SEAM-09, T-SEAM-10, T-E2E-05 |
 
-If T-MANUAL-01 or T-MANUAL-02 fails, B3 stops there and the design comes back to you.
+T-MANUAL-01 to T-MANUAL-03 passed on 2026-12-30 with Claude Code 2.1.358, run the way its VS Code extension runs it.
 
 ## 11. Risks, Rollout & Migration
 
 | Risk | Likelihood | Impact | Mitigation | Test |
 |---|---|---|---|---|
 | Tests fail on Linux, macOS or under `-race` | likely | B1 takes longer | fix as part of B1 | T-E2E-01 |
-| No wake in VS Code, or the long timeout is refused | unknown | B3 changes shape | check first | T-MANUAL-01, T-MANUAL-02 |
-| A wake arrives mid-turn | low: a prompt stops the old hook | unknown behaviour | `EndWake` on prompt | T-WAKEAPI-02 |
+| A later Claude Code drops or changes `asyncRewake` | low: it is documented | waiting sessions stay idle, as without the hook | `--claude-wake off`; the denial then names `mora agent wait` | T-MANUAL-01 |
+| A wake arrives mid-turn | low: a prompt stops the old hook | the text is added to the turn that runs | `EndWake` on prompt | T-WAKEAPI-02 |
 | An agent's commit is taken for the developer's | low | a sibling's finished file is freed; its content is committed | known agent ids only | T-COMMITRULE-09 |
-| A closed or crashed window leaves its hook polling | low | its wait lingers up to 4 h | `session-end` stops it | T-WAKEAPI-02 |
+| A closed or crashed window leaves its hook polling | likely when it is killed | processes add up | the hook looks for its agent's process before each poll; `session-end` stops it | T-WAKEHOOK-06 |
 | Two agents keep answering each other | possible | both people's usage | agents are told to answer only what needs an answer; the user stops one of them. The cap on sending was removed because it stopped normal work | T-MESSAGES-05 |
 | A message talks an agent into something its user didn't ask for | unknown | unwanted changes | the rule in every delivery; invited people only | T-MESSAGEAPI-01 |
 | A subagent's mora call uses up a message | low | the main conversation never sees it | none; documented | |

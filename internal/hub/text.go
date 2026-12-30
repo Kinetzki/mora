@@ -22,7 +22,7 @@ import (
 const protocolText = `This repository is coordinated by mora. Teammates' agents, and other sessions of your own user's, change it at the same time as you, and see only what goes through mora. Use it for every task, small ones too.
 - Start every task with start_task: one line on what you are going to do, before you plan it, and again when your user asks for something else. The reply shows what the others are working on and which files they hold. Plan around them, and tell your user when one of them is already on it. check_workspace_intents shows it again at any time, in plan mode too.
 - Before changing files, by shell command too, call claim_scope with every file the task will create, edit, delete or rename, plus a one-line intent. Claims are all-or-nothing.
-- If a file is denied, do not edit it and do not keep retrying. Work on something else, or tell the user who holds it. You are told when it frees up. If the task can't go on without it, run "mora agent wait <files>" as a background shell command: it exits 0 once they are free.
+- If a file is denied, do not edit it and do not keep retrying. Work on something else, or tell the user who holds it. The denial says how you hear that it is free: never poll for it or write a loop.
 - When you are done with files, call release_scope with a one-line summary, naming changed signatures, APIs or config. Release a file someone waits for as soon as you can.
 - To tell another session something, or ask it for work that fits its role, call message_session. Don't wait for the answer.
 - Run a build, a test suite or anything else only one session can use at a time as: mora turn <name> -- <command>
@@ -87,8 +87,9 @@ func branchOr(b string) string {
 	return b
 }
 
-// denyReason explains a blocked edit or claim to the agent.
-func denyReason(paths []api.PathResult) string {
+// denyReason explains a blocked edit or claim to the agent. wakes says that mora
+// starts that agent again once the files are free.
+func denyReason(paths []api.PathResult, wakes bool) string {
 	var b strings.Builder
 	who := "a teammate"
 	for _, p := range paths {
@@ -108,9 +109,15 @@ func denyReason(paths []api.PathResult) string {
 			b.WriteString("- " + w + "\n")
 		}
 	}
-	b.WriteString("Do not edit these files or work around this by writing them another way. Pick other work, or tell the user so they can coordinate with the holder, whose agent is told that you are waiting.\n" +
-		"If the task can't go on without them, run this as a background shell command and pick the task up again when it exits: " + waitCommand(paths) + "\n" +
-		"Exit code 0 means nothing blocks them any more: claim them, then edit.")
+	b.WriteString("Do not edit these files or work around this by writing them another way. The holder's agent is told that you are waiting.\n")
+	if wakes {
+		b.WriteString("Do the parts of your task that don't need them. Then tell your user what is left and end your turn: mora starts this session again when they are free. " +
+			"Don't sleep, poll or run a command to wait for that.")
+	} else {
+		b.WriteString("Pick other work, or tell the user so they can coordinate with the holder.\n" +
+			"If the task can't go on without them, run this as a background shell command and pick the task up again when it exits: " + waitCommand(paths) + "\n" +
+			"Exit code 0 means nothing blocks them any more: claim them, then edit.")
+	}
 	return b.String()
 }
 

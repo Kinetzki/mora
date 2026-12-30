@@ -42,7 +42,8 @@ func NewMCPServer(h ToolHandlers) *mcp.Server {
 		Name: "claim_scope",
 		Description: "Claim files before changing them, so teammates' agents don't edit the same files at the same time. " +
 			"List every file the task will create, edit, delete or rename, with a one-line intent. " +
-			"All-or-nothing: if a teammate holds any of the files, nothing is claimed and you are told who holds what. " +
+			"All-or-nothing: if a teammate holds any of the files, nothing is claimed, and you are told who holds what and how you hear that they are free. " +
+			"So this is also how you wait for a file; never poll for one. " +
 			"Claiming files you already hold renews them.",
 	}, h.Claim)
 	mcp.AddTool(s, &mcp.Tool{
@@ -148,7 +149,8 @@ func (h *Hub) toolClaim(_ context.Context, req *mcp.CallToolRequest, in ClaimInp
 					skipped = append(skipped, pr.Path)
 				}
 			}
-			text := strings.Replace(denyReason(results), "this edit is blocked", "nothing was claimed", 1)
+			wakes := req.Extra != nil && startedWhenFree(req.Extra.Header)
+			text := strings.Replace(denyReason(results, wakes), "this edit is blocked", "nothing was claimed", 1)
 			if len(skipped) > 0 {
 				text += "\nNot claimed because another file was blocked: " + strings.Join(skipped, ", ")
 			}
