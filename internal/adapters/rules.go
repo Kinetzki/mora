@@ -18,15 +18,39 @@ import (
 const ruleMark = "managed by mora"
 
 // ruleText is the same for every agent, teammate and clone, so the committed
-// files don't differ between them.
-const ruleText = `# One task per session (mora)
+// files don't differ between them. An agent follows a rule that says when to do
+// what; one that only describes mora is read and forgotten.
+const ruleText = `# Work through mora
 
-This repository is shared through mora: several people, and several agent sessions each, work in it at the same time. Every session works on one task.
+Several people, and several agent sessions each, change this repository at the same time. They see each other only through mora: who is working on what, who holds which file, whose turn it is. Use it for every task, small ones too. What you do outside it, nobody else knows about. Only a question you can answer by reading needs none of this.
 
-- **One session, one task.** A task is one change whose goal fits in one sentence with no "and".
-- **Split before you start.** When a request holds several tasks, split it by component or layer, so each piece has its own files. Name the pieces to the user, do the first, and leave the rest for other agent sessions the user starts. That is how the work runs in parallel.
-- **Say what you are on.** When the mora tools are available, call ` + "`start_task`" + ` with one line on the task before you change files, and again when the task changes (with only a shell: ` + "`mora agent task \"...\"`" + `). Release a task's files with a summary before you start the next task.
-- **Subagents read, they don't write.** Use subagents to search, read and review. Never give a file change to a subagent: make it in the main conversation. During a mora session a subagent's edits are blocked.
+## Every task
+
+1. **Start with ` + "`start_task`" + `, before you plan.** Say in one line what you are going to do. The reply shows what the other sessions are working on and which files they hold. Plan around them. If one of them is already on your task, tell your user instead of doing it twice. Plan mode refuses ` + "`start_task`" + `: call ` + "`check_workspace_intents`" + ` there, and ` + "`start_task`" + ` when the work begins.
+2. **Claim before you change.** Call ` + "`claim_scope`" + ` with every file the task will create, edit, delete or rename, also those a shell command will change. If a file is denied, nothing was claimed: claim the others and do those first, and don't write to the denied one another way.
+3. **Release when you are done.** Call ` + "`release_scope`" + ` as soon as you are finished with a file, with one line on what changed. Release the last one before you start the next task.
+
+When your user asks for something else in the same conversation, that is a new task: go back to step 1.
+
+` + "`check_workspace_intents`" + ` shows at any time what everyone is working on. Look before you plan a larger change, when you come back to a task after a break, and when a file changed that you didn't touch. Don't guess it from ` + "`git status`" + `.
+
+## One session, one task
+
+- **A task** is one change whose goal fits in one sentence with no "and".
+- **Split before you start.** When a request holds several tasks, split it by component or layer, so each piece has its own files. Name the pieces to your user, do the first, and leave the rest for other agent sessions they start. That is how the work runs in parallel.
+- **Subagents read, they don't write.** Use subagents to search, read and review. Never give a file change to a subagent: make it in the main conversation. During a mora session a subagent's edits are blocked. If you are a subagent yourself, leave mora's tools to the conversation that started you.
+
+## Not only for files
+
+- **A build, a test run, an open editor**, or anything else only one session can use at a time: run it in the shell as ` + "`mora turn <name> -- <command>`" + `. It waits for its turn, runs the command and passes the turn on. Don't write a lock file, and don't arrange turns by message.
+- **Telling another session something**, asking about its files, or asking for work that fits its role: ` + "`message_session`" + `. It takes a name from the board, a role, or a file someone holds.
+- **Waiting for a file:** run ` + "`mora agent wait <files>`" + ` as a background shell command.
+
+## When the tools are missing
+
+- **You see only their names:** load them, then use them.
+- **You have none of them:** run ` + "`mora instructions`" + ` and do the same from your shell.
+- **mora says this clone is in no session:** tell your user once that ` + "`mora init`" + ` starts one. Then work without mora until it tells you something.
 `
 
 const (
@@ -38,22 +62,29 @@ func wholeFileNote(agent string) string {
 	return "<!-- " + ruleMark + "; remove with: mora uninstall " + agent + ". Changes here are overwritten. -->\n\n"
 }
 
-func claudeRulesPath(env Env) string {
+func (Claude) rulesPath(env Env) string {
 	return filepath.Join(env.RepoRoot, ".claude", "rules", "mora.md")
 }
 
-func cursorRulesPath(env Env) string {
+func (Cursor) rulesPath(env Env) string {
 	return filepath.Join(env.RepoRoot, ".cursor", "rules", "mora.mdc")
 }
 
-func codexRulesPath(env Env) string { return filepath.Join(env.RepoRoot, "AGENTS.md") }
+func (Codex) rulesPath(env Env) string { return filepath.Join(env.RepoRoot, "AGENTS.md") }
+
+// RulesCurrent reports whether the agent's rule file in the clone holds the rules
+// this version of mora writes. An update of mora alone doesn't change that file.
+func RulesCurrent(a Adapter, env Env) bool {
+	data, err := os.ReadFile(a.rulesPath(env))
+	return err == nil && strings.Contains(strings.ReplaceAll(string(data), "\r\n", "\n"), ruleText) // git may have checked it out with CRLF
+}
 
 // claudeRules has no frontmatter: a rules file without paths loads in every
 // conversation, like CLAUDE.md.
 func claudeRules() string { return wholeFileNote("claude") + ruleText }
 
 func cursorRules() string {
-	return "---\ndescription: One task per session, and subagents don't change files (mora)\nalwaysApply: true\n---\n\n" +
+	return "---\ndescription: Work through mora - say what you are on, see what others are on, claim, release, take turns\nalwaysApply: true\n---\n\n" +
 		wholeFileNote("cursor") + ruleText
 }
 
@@ -71,7 +102,7 @@ func writeRules(path, content string) (Change, error) {
 	if err := writeFile(path, []byte(content), err == nil); err != nil {
 		return Change{}, err
 	}
-	return Change{Path: path, Action: "wrote the one-task rules (no secrets, safe to commit)"}, nil
+	return Change{Path: path, Action: "wrote mora's rules (no secrets, safe to commit)"}, nil
 }
 
 // removeRules deletes a rules file mora wrote. A file of that name without

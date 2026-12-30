@@ -121,8 +121,8 @@ func TestJoinDoesNotClaimMorasOwnFiles(t *testing.T) {
 	writeFile(t, bob.root, "src/b.go", "package src // bob's work in progress\n")
 
 	out := bob.mustRun("join", link, "--agents", "none", "--name", "bob")
-	if !strings.Contains(out, "Claimed 1 file(s)") {
-		t.Fatalf("join output: %s\nwant only src/b.go claimed", out)
+	if !strings.Contains(out, "1 file(s) you already have modified are off limits to teammates") {
+		t.Fatalf("join output: %s\nwant only src/b.go protected", out)
 	}
 	var st api.StatusResponse
 	if err := json.Unmarshal([]byte(alice.mustRun("status", "--json")), &st); err != nil {

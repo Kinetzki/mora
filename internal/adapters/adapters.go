@@ -77,6 +77,8 @@ type Adapter interface {
 	// hookConfig is the agent's hook file in the clone and the entries mora
 	// keeps in it, by the agent's own event names.
 	hookConfig(env Env) (path string, hooks map[string][]any)
+	// rulesPath is the file in the clone that the agent reads standing rules from.
+	rulesPath(env Env) string
 }
 
 // HookFile is where the agent's hooks are configured in the clone.

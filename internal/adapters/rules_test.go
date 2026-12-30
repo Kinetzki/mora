@@ -25,9 +25,9 @@ func TestInstallWritesEachAgentsRules(t *testing.T) {
 		path   string
 		starts string
 	}{
-		{Claude{}, claudeRulesPath(env), "<!-- managed by mora"},
-		{Cursor{}, cursorRulesPath(env), "---\ndescription: "},
-		{Codex{}, codexRulesPath(env), rulesBegin + "\n"},
+		{Claude{}, Claude{}.rulesPath(env), "<!-- managed by mora"},
+		{Cursor{}, Cursor{}.rulesPath(env), "---\ndescription: "},
+		{Codex{}, Codex{}.rulesPath(env), rulesBegin + "\n"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.agent.Name(), func(t *testing.T) {
@@ -79,7 +79,7 @@ func TestCursorRulesAlwaysApply(t *testing.T) {
 
 func TestRulesInAgentsFileLeaveTheTeamsTextAlone(t *testing.T) {
 	env := testEnv(t)
-	path := codexRulesPath(env)
+	path := Codex{}.rulesPath(env)
 	const before = "# Team rules\n\nUse tabs."
 	mustWrite(t, path, before)
 
@@ -124,7 +124,7 @@ func TestRulesInAgentsFileLeaveTheTeamsTextAlone(t *testing.T) {
 
 func TestRulesFilesThatAreNotMorasAreKept(t *testing.T) {
 	env := testEnv(t)
-	path := claudeRulesPath(env)
+	path := Claude{}.rulesPath(env)
 	const own = "# mora\n\nNotes about the mora command, written by the team.\n"
 	mustWrite(t, path, own)
 
@@ -145,7 +145,7 @@ func TestRulesFilesThatAreNotMorasAreKept(t *testing.T) {
 
 func TestAnOlderRulesFileIsReplacedWithoutABackup(t *testing.T) {
 	env := testEnv(t)
-	for _, path := range []string{claudeRulesPath(env), cursorRulesPath(env)} {
+	for _, path := range []string{Claude{}.rulesPath(env), Cursor{}.rulesPath(env)} {
 		mustWrite(t, path, wholeFileNote("claude")+"Rules from an older mora.\n")
 	}
 	for _, a := range []Adapter{Claude{}, Cursor{}} {
@@ -153,7 +153,7 @@ func TestAnOlderRulesFileIsReplacedWithoutABackup(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	for _, path := range []string{claudeRulesPath(env), cursorRulesPath(env)} {
+	for _, path := range []string{Claude{}.rulesPath(env), Cursor{}.rulesPath(env)} {
 		if got, _ := os.ReadFile(path); !strings.Contains(string(got), ruleText) || strings.Contains(string(got), "older mora") {
 			t.Fatalf("%s = %q", filepath.Base(path), got)
 		}

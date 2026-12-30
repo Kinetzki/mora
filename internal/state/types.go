@@ -17,8 +17,8 @@ type SessionID string
 // InstanceID identifies one running agent of a guest, such as one Claude Code
 // window, across its conversations. Hooks and mora mcp send it, so a
 // developer's parallel agents in one clone don't edit the same file at once.
-// Calls from people, git hooks and shell diffs carry none: they act for the
-// developer. Format: "<program>:<pid>:<start time>".
+// Calls from people and git hooks carry none: they act for the developer.
+// Format: "<program>:<pid>:<start time>".
 type InstanceID string
 
 // Source records who took a lease, which decides how the lease ends.
@@ -50,6 +50,7 @@ var (
 	ErrMessageLimit   = errors.New("message not sent")
 	ErrRoleLocked     = errors.New("this session's role is read-only, and only its user can lift that: with a new conversation, such as /clear, or with mora role drop in a terminal of their own")
 	ErrNotYourRole    = errors.New("that role belongs to another session, so only that session or its user can drop it")
+	ErrStuck          = errors.New("waiting would never end")
 	ErrInvalidRequest = errors.New("invalid request")
 )
 
@@ -72,6 +73,7 @@ type Session struct {
 	Agent    string
 	EndedAt  time.Time // zero while live; ended sessions linger for Config.Grace
 
+	seen     time.Time     // its last sign of life
 	restedAt time.Time     // when its turn ended with nothing of it still running; zero while it is at work
 	letGo    []pathkey.Ref // the files it lost because of that, until it has been told
 }
@@ -95,7 +97,9 @@ type Lease struct {
 	Edited    bool      // the owner's clone has uncommitted changes to the file
 	Parked    bool      // edited, no agent working on it, still held so nobody overwrites the work
 	Diffstat  string    // last reported change size, the fallback summary
-	Sessions  map[SessionID]struct{}
+	// Sessions are the conversations at work on the file. On one parked under
+	// nobody's name, they are those already asked whether they changed it.
+	Sessions map[SessionID]struct{}
 }
 
 func (l *Lease) declaredIntent() string {

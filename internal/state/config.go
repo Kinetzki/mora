@@ -42,6 +42,8 @@ type Config struct {
 	StartQuiet  time.Duration // nothing new may have been finished for this long before a watching session starts, so a release and its commit start it once
 	StartWindow time.Duration // the time StartQuota is counted over
 
+	LaneSilence time.Duration // how long a command that waits for its turn or has it may stay silent before it loses its place
+
 	CrossBranch CrossBranchMode
 	Shared      pathkey.Patterns // files nobody can hold; teammates are told of changes instead
 
@@ -60,6 +62,8 @@ type Config struct {
 	MaxReplyLen        int // runes of message text handed over at once, though always one message: Cursor drops a long text whole
 	MaxRoleNameLen     int // runes
 	MaxFinished        int // finished pieces of work kept for one watching session
+	MaxLanes           int // things one guest's sessions take turns on
+	MaxLaneQueue       int // who may be in line for one of them
 	StartQuota         int // how often finished work may start one guest's sessions within StartWindow, so two that watch can't keep each other going
 }
 
@@ -80,6 +84,8 @@ func DefaultConfig() Config {
 		StartQuiet:  30 * time.Second,
 		StartWindow: 30 * time.Minute,
 
+		LaneSilence: 30 * time.Second,
+
 		CrossBranch: CrossBranchDeny,
 		Shared:      pathkey.MustParsePatterns(DefaultShared...),
 
@@ -98,6 +104,8 @@ func DefaultConfig() Config {
 		MaxReplyLen:        6000,
 		MaxRoleNameLen:     40,
 		MaxFinished:        20,
+		MaxLanes:           20,
+		MaxLaneQueue:       50,
 		StartQuota:         10,
 	}
 }

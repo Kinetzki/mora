@@ -29,6 +29,7 @@ type Config struct {
 	RepoFingerprint   string // guests from a different repo are refused
 	IntegrationBranch string // e.g. origin/main; stale-base warnings measure against it
 	PublicURL         string // base URL guests use, e.g. http://192.168.1.20:7420
+	Version           string // of the mora that runs this hub, for the board
 	Now               func() time.Time
 }
 
@@ -45,6 +46,7 @@ type Hub struct {
 	invites map[string]*invite // by sha256 of the code
 	ended   bool
 	done    chan struct{}
+	stopped chan struct{}
 
 	mcp *mcp.Server
 }
@@ -80,6 +82,7 @@ func New(cfg Config) *Hub {
 		tokens:    map[string]*member{},
 		invites:   map[string]*invite{},
 		done:      make(chan struct{}),
+		stopped:   make(chan struct{}),
 	}
 	h.mcp = h.newMCPServer()
 	return h
@@ -88,7 +91,7 @@ func New(cfg Config) *Hub {
 // Done is closed when the session ends, from End or the admin end endpoint.
 func (h *Hub) Done() <-chan struct{} { return h.done }
 
-// SessionID identifies this run of the hub; a restarted hub gets a new one.
+// SessionID identifies the session. A hub that goes on with a saved one keeps it.
 func (h *Hub) SessionID() string { return h.sessionID }
 
 // AddHost registers the host as the session's admin and returns their token.

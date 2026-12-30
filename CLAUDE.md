@@ -14,25 +14,27 @@ Everything in the approved plan is built and tested:
 What's still open:
 - **Phase 0**: capturing real hook payloads to pin fields the agents' docs leave vague (marked "verify" in `internal/adapters`). Claude Code is captured except for `session_id` across `compact`. Cursor's fields were read from its source, not captured. Codex is untested, and what Codex and Cursor send from a subagent is unknown.
 
-[docs/flow.md](docs/flow.md#planned) lists five more things that are decided but not built, such as a blocking pre-commit and a self-test when joining. [docs/design/next-features.md](docs/design/next-features.md) is an agreed design with three more: a release workflow, freeing files on commit, and waking a blocked agent (its slices B1 to B4). Its slice B5, messages between sessions, is built. So is all of [docs/design/session-roles.md](docs/design/session-roles.md).
+[docs/flow.md](docs/flow.md#planned) lists five more things that are decided but not built, such as a blocking pre-commit and a self-test when joining. [docs/design/next-features.md](docs/design/next-features.md) is an agreed design with two more: a release workflow and freeing files on commit (its slices B1 and B2). Its slices B3 and B4, waking a blocked agent, were dropped. Its slice B5, messages between sessions, is built. So is all of [docs/design/session-roles.md](docs/design/session-roles.md).
 
 The full runtime design is [docs/flow.md](docs/flow.md); the user guide is [README.md](README.md). Update flow.md when behaviour changes.
 
 Decisions the user has made, so don't relitigate them:
 - **Name:** **mora**: the binary, module path, `~/.mora` and `MORA_HOME`. It was vibe / vibe-team, which clashes with Mistral's Vibe CLI (`vibe`, `~/.vibe`, `VIBE_HOME`). `internal/adapters` still recognises what vibe wrote (`legacyName`: hooks, MCP servers, the Codex section, git hooks and `.pre-vibe`), so a reinstall replaces it; keep that.
 - **Session model:** one developer **hosts**, teammates join by link, **LAN only**.
-- **Storage and language:** **in-memory** state with no Redis or other service, written in **Go**.
+- **Storage and language:** **in-memory** state with no Redis or other service, written in **Go**. A copy on the host's disk lets a session survive a restart, a crash or a reboot; only `mora end` ends it.
 - **Hub down:** hooks **fail open** with a warning; explicit CLI commands report the outage instead.
 - **Free files:** an edit to a free file is **auto-claimed**.
 - **Stale base:** a teammate's change missing from your clone gets a **warning, never a block**.
 - **Cross-branch edits:** the **host picks `deny` (default) or `warn`**; the same branch always denies.
 - **Kick:** `mora kick` also **revokes every open invite**, or the link the guest joined with would let them back in. The host makes a new one with `mora invite`.
-- **People's CLI is setup, monitoring and management** (init, host, join, status, role, watch, log, doctor, install; host: invite, kick, unlock, end). Agents claim and release through MCP and hooks. The same operations live under the hidden `mora agent task|claim|wait|release|plan|check|message|inbox`, for agents that only have a shell; exit codes are fixed and `--json` is available. `mora agent role|listen` is for sessions with a role, which such agents can't have.
+- **People's CLI is setup, monitoring and management** (init, host, join, status, role, turn, tell, watch, log, doctor, install; host: invite, kick, unlock, restart, end). Agents use `mora turn` too. Agents claim and release through MCP and hooks. The same operations live under the hidden `mora agent task|claim|wait|release|plan|check|message|inbox`, for agents that only have a shell; exit codes are fixed and `--json` is available. `mora agent role|listen` is for sessions with a role, which such agents can't have.
 - **Shared files never lock.** Lockfiles and generated files (`state.DefaultShared`), plus the `shared` patterns of a committed `.mora.json`. Teammates are told of changes; nobody is denied. The host's copy decides for everyone, read once when hosting.
 - **Claims never wait.** `mora agent wait` polls until nothing blocks the files, for an agent's background shell. It claims and renews nothing.
 - **A finished session keeps no files.** Two minutes (`Grace`) after a turn ends with nothing of it still running, mora lets go of that agent's files. Unchanged and committed ones are free. Uncommitted ones are parked: free for its user's own sessions, which share the clone, and blocked for teammates until a commit.
 - **The holder's agent is asked for its file** automatically, once per wait, with the waiter's intent or task. It decides itself when to release.
 - **Sessions can leave each other a message** of up to 2,000 characters, for a named session, a role or whoever holds a file. It wakes nobody but a session with a role. An agent may answer one or release a file on its own, and asks its user before anything else. **How many are sent is not limited**: the user had the cap of 20 in 30 minutes removed, because it stopped normal work. Only unread ones are capped.
+- **Sessions take turns on what isn't a file** (`mora turn`): a build, a test run, an open editor. They had written lock scripts of their own, which waited for themselves. A command never fails because of mora: with no session or no hub it just runs.
+- **The user can speak to all their sessions at once** (`mora tell`), and they follow it like a prompt. An agent can't use it, because sessions don't take each other's word for the user's consent.
 - **A session can have a role** (test runner, researcher, anything) when its user asks it to.
   - It starts by itself on what its user's *own* sessions ask, and with `watch` on what they finish (10 starts in 30 minutes at most), and does that without asking. In Claude Code only.
   - A teammate's request never starts it and stays out of the turns it started itself: it waits for its user.
@@ -41,7 +43,7 @@ Decisions the user has made, so don't relitigate them:
 - **`mora init`:** an interactive setup modelled on `npm create vite`.
 - **One session, one task.** Parallel work runs across agent sessions, not inside one. Each running agent declares its task with `start_task` (`mora agent task`); tasks inform and never block.
 - **Subagents read, they don't write.** In a session, the pre-edit hook denies an edit that comes from a subagent. Spawning one for reading is fine, so the `Agent` tool itself is not blocked.
-- **Rule files in the clone.** Install writes the one-task rules where each agent reads standing instructions. This replaces the earlier "no instruction files in the repo": the SessionStart briefing arrives too late for a session with no hub, and only after the agent has planned its split.
+- **Rule files in the clone.** Install writes mora's rules where each agent reads standing instructions: every task goes through mora (start it, claim, release), and one task per session. This replaces the earlier "no instruction files in the repo": the SessionStart briefing arrives too late for a session with no hub, and only after the agent has planned its split.
 - **Claude Code's MCP is a choice** (`mora init`, `--claude-mcp`). `project` (default) puts a secret-free `mora mcp` entry in `.mcp.json`. `local` runs `claude mcp add --scope local` with the URL and token.
 
 ## Commands
@@ -81,12 +83,16 @@ go test -run '^$' -fuzz '^FuzzStateInvariants$' -fuzztime 60s ./internal/state  
   - **Which running agent** comes from the `Mora-Agent` header, sent by hooks and `mora mcp` and ignored when malformed.
     - `internal/agentproc` computes it as the nearest ancestor process that isn't a shell: `<program>:<pid>:<start>`.
     - `mora mcp` also sends `Mora-Branch`, since MCP calls carry no branch.
-    - Shell diffs deliberately send no agent: a clone-wide diff can't tell whose edit it was.
+    - A shell diff sees the whole clone, so its agent is credited only when no other of the developer's was at work while the command ran (`ReportFound`). The `Mora-Ran` header says how long that was.
     - `callingAgent` drops an agent the hub has never heard from. So a command in a person's terminal acts for the developer, and that alone tells `mora role drop` from an agent lifting its own read-only role.
   - **New operations get a new route.** `decode` refuses unknown fields, so a new field on an existing request breaks against an older hub. `/v1/wait` is separate from `/v1/claim` for that reason.
-  - **What is said only once** (`h.saidOnce`: who waits for a file, and messages) goes only into replies the main conversation reads. `shell-diff` leaves it out because a subagent's shell command triggers it too, and so does the `post-edit` that `rehydrate` sends. At session start it comes before the board: Cursor's adapter cuts a long text at the end.
-  - **Teammates' messages for a session with a role** go only into a reply to a prompt its user typed, or a session start that isn't a compaction (`userHere` in `h.inbox`). A new place that hands out messages passes false. The hook marks a prompt Claude Code wrote itself with `Source: api.SourceWake`.
+  - **What is said only once** (`h.saidOnce`: who waits for a file, and messages) goes only into replies the main conversation reads. `shell-diff` leaves it out because a subagent's shell command triggers it too, and so does the `post-edit` without a session that `rehydrate` sends. At session start it comes before the board: the adapters cut a long text at the end.
+  - **Teammates' messages for a session with a role** go only into a reply to a prompt its user typed, or a session start that isn't a compaction (`userHere` in `h.inbox`). A new place that hands out messages passes false. The hook marks a prompt that no user typed (`notTyped` in `claude.go`) with `Source: api.SourceWake`.
   - **`protocolText` is full** (see the limit below). What a session with a role must know is said in the reply that gives it the role (`roleText`) and again in the briefing.
+  - **Agents rarely look at the board by themselves.** So what the others work on goes into replies they read anyway: `start_task`, session start, and a prompt after someone started another task (`promptNews`). Whatever else a session has to know about the others belongs there too.
+  - **The briefing has to stay under 10,000 characters** (see the limits below), or a session that starts learns nothing about the others. `board.go` lists files by session and names at most `briefFiles` of them, and what the others do comes before what the reader holds. `TestABusyBoardStillReachesASessionThatStarts` holds it to that.
+  - **News leaves out what the same reply shows** (`NoticeQuery.Except`, `onBoard`). The cursor moves past those events, so name only kinds the reply really covers.
+  - **The tools every task needs are loaded from the start** (`everyTask`). `check_workspace_intents` is marked read-only, because plan mode refuses every other MCP tool. Never mark one that changes something.
   - **Commands in agent text** go through `shellWord`: file names come from the repository, and the agent pastes the command into a shell.
   - **Locking:** handlers run with `h.mu` held. Request bodies are read before locking, and nothing under the lock does I/O.
   - **`mora mcp`** (`internal/cli/mcp_cmd.go`) is a stdio proxy.
@@ -138,6 +144,12 @@ go test -run '^$' -fuzz '^FuzzStateInvariants$' -fuzztime 60s ./internal/state  
   - Tables use `printTable`, which aligns by plain-text width; `text/tabwriter` counts escape codes and misaligns.
   - `mora init`'s menus follow `NO_COLOR` too, and never rely on colour alone: a pointer marks the cursor row, and a default shows after the caret.
 
+- **A hub that goes on** (`internal/state/saved.go`, `internal/hub/save.go`, `internal/cli/saved_session.go`).
+  - A new field in the state has to be saved, or listed in `TestEverythingIsSaved` with why not. Raise `savedFormat` when an older mora would misread the file.
+  - `mora restart` waits for `HandedOver` in the file, not only until the old hub stops listening: it writes its last changes after that.
+  - The host's token comes from the clone's session file, since only its hash is saved. It is replaced only when that file is lost, or the host's running commands would be locked out.
+  - `client.ReplaceFile` tries again on Windows, which refuses to replace a file while someone reads it.
+
 ### Rules `internal/state` enforces
 
 1. **Claims.** A claim is all-or-nothing and never waits.
@@ -149,10 +161,11 @@ go test -run '^$' -fuzz '^FuzzStateInvariants$' -fuzztime 60s ./internal/state  
 2. **Ownership.** The owner is the guest. Agent sessions attach to leases.
    - `Lease.Instance` records which of the guest's running agents holds it (`InstanceID`; "" = the developer).
    - Another live agent of the same guest is blocked on every branch, because they share a clone.
-   - The developer (CLI, git hooks, shell diffs, rehydrate) is never blocked by their own agents.
+   - The developer (CLI, git hooks) is never blocked by their own agents.
+   - **A change nobody reports as their own** (`found.go`: shell diffs, rehydrate, offline replay) is credited to an agent only when no other can have made it, and never to one with a read-only role. Else it is parked with no `Instance`, and the conversation whose command ran is asked once per file (`Lease.Sessions` keeps who was). Never list such a file as the reader's own, and never let `All` release it: sessions released each other's work that way, with the wrong summary.
    - A developer-level or parked lease passes to the first agent that touches it. An agent that takes what another one left is warned to keep the changes in it. A parked lease the developer picks up forgets the agent that left.
    - A conversation that resumes in a new process takes its old agent's leases, task, role, waits and unread messages along (`ResumeSession`, at session-start only), unless that agent has another live conversation.
-   - A shell diff doesn't attach its session to a lease another agent holds.
+   - A change found in a file another agent holds doesn't attach the session to its lease.
    - An agent can't release a lease another of the guest's agents holds.
    - Waiters are per agent, so a stalemate needs the same two agents waiting on each other.
    - Notices skip only the reader's own actions, so windows hear each other.
@@ -160,7 +173,7 @@ go test -run '^$' -fuzz '^FuzzStateInvariants$' -fuzztime 60s ./internal/state  
    - Leases that end together make one event per agent and outcome (`lapse`), not one per file: a session can leave hundreds.
    - CLI leases hold for `--for` and ignore sessions and commits.
 3. **Renewal.** Renewal is per agent, never past `MaxAge`.
-   - Any hook call but session-start and session-end, and any MCP call except `check_workspace_intents`, runs `AgentActive`. That renews every non-parked lease of that agent, so a long task keeps its early files: leases with its instance, and leases with no instance (a shell diff's) that its session is attached to.
+   - Any hook call but session-start and session-end, and any MCP call except `check_workspace_intents`, runs `AgentActive`. That renews every non-parked lease of that agent, so a long task keeps its early files: leases with its instance, and leases with no instance (their hook couldn't tell) that its session is attached to.
    - `check_workspace_intents` doesn't renew, so an agent stuck polling lets go.
    - `EndTurn` marks a conversation as resting until its next `AgentActive`. A lease whose conversations all rest (`lastAtWork`) never lasts longer than `Grace`, whoever renews it. A call that names no conversation (MCP) wakes the agent's only when none of them is at work.
    - `TakeLetGo` tells a conversation once what it lost that way. It still believes it holds the files, and nothing checks its shell beforehand.
@@ -172,7 +185,7 @@ go test -run '^$' -fuzz '^FuzzStateInvariants$' -fuzztime 60s ./internal/state  
    - A late release still records the change and notifies the new holder.
    - A snapshot's `Dirty` list is capped by `MaxPathsPerCall`, not the lease limit.
 7. **Branches.** A holder on the caller's branch always blocks. Other branches follow `CrossBranchMode`, with at most one co-lease per branch. A guest's branch falls back to the last one they reported.
-8. **Feed.** The feed is a ring buffer with a per-guest quota and one cursor per (guest, channel). A guest at its quota loses its own oldest buffered event to each new one; dropping the new one would silence a busy guest. Notices are hints; lease state decides.
+8. **Feed.** The feed is a ring buffer with a per-guest quota and one cursor per (guest, channel). A guest at its quota loses its own oldest buffered event to each new one; dropping the new one would silence a busy guest. A call that takes or releases files makes one event per agent (`announce`, `end`), never one per file: a prompt shows ten. Notices are hints; lease state decides.
 9. **Time.** Every method takes `now`; callers pass wall-clock time.
 10. **Tasks.** One per running agent (`instanceKey`; no instance = the developer), set by `StartTask`.
     - A new task replaces the old one and returns it with the non-parked files that agent still holds. The same text again only renews it, with no event.
@@ -187,12 +200,18 @@ go test -run '^$' -fuzz '^FuzzStateInvariants$' -fuzztime 60s ./internal/state  
     - A name is a session or a person first, then a role: the sender's own session with it, else a teammate's.
     - `MESSAGE_SENT` is targeted at the two people, for `mora watch`; `Notices` skips it.
 
-13. **Roles** (`roles.go`). One per running agent, never the developer, for the conversation it was given in.
+13. **Lanes** (`lanes.go`): what one person's sessions take turns on.
+    - Only the first in a queue has its turn. A command keeps its place by calling in within `LaneSilence`; an agent that holds a turn keeps it while it is at work, a person for `MaxAge`.
+    - Time in which the hub itself didn't run doesn't count as silence (`advance`).
+    - `TakeLane` refuses a wait that would close a circle (`stuck`). A command inside another one's lane never waits for that lane.
+    - Lanes are per guest and never shown to others: a command line can hold a secret.
+14. **The user's word** (`Tell`): read before other messages, only by the agent it is for, and dropped with it. The hub must have made sure that no agent sent it.
+15. **Roles** (`roles.go`). One per running agent, never the developer, for the conversation it was given in.
     - `StartConversation` ends it when another conversation starts there; the hub calls it at session-start, after `ResumeSession` and before `AgentActive`. Resume and compaction keep it.
     - No agent changes or drops a read-only role, its own included. `DropRole` with no agent (`by` "") is the user, and may.
     - A silent session's role lapses after `MaxAge`, unless it is read-only.
     - The state only stores `ReadOnly`; the hub denies (`readonly.go`), before it claims.
-14. **Listening** (`listen.go`). `Listen` answers one question of `mora agent listen`.
+16. **Listening** (`listen.go`). `Listen` answers one question of `mora agent listen`.
     - It starts a session on a message its user's own sessions sent to it, and with `Watch` on finished work: a release that leaves its agent holding nothing, changed files let go of after a finished turn (`Finished.Left`), or a commit, by that user's other sessions. Never on anything of a teammate's.
     - Finished work waits for `StartQuiet`, so a release and its commit are one start, and is capped per guest by `StartQuota`. Without the cap, two sessions that watch and edit start each other for ever.
     - It hands each message and piece of work out once, and renews the role but no lease.
@@ -217,6 +236,10 @@ go test -run '^$' -fuzz '^FuzzStateInvariants$' -fuzztime 60s ./internal/state  
   - Whether `session_id` survives compaction is not documented.
   - SessionStart `source` is `startup`, `resume`, `clear`, `compact` or `fork`.
   - `.claude/rules/*.md` without `paths` frontmatter loads at launch like CLAUDE.md. Subagents get project rules too, except Explore, Plan and web-fetch.
+- **A message from another Claude Code session starts a turn too (seen in session logs, 2026-12-30).** The prompt hook runs, and the prompt begins with `Another Claude session sent a message:`. The hook's payload wasn't captured.
+- **Claude Code's limit on hook text (from the docs, and seen in session logs, 2026-12-30).** An `additionalContext` over 10,000 characters goes into a file, and the agent is shown the first 2,000. The adapters cut before that (`clipContext`).
+- **Claude Code defers MCP tools (from the docs, and seen in 2.1.358, 2026-12-30).** The agent sees names and has to call `ToolSearch` before it can use one. A tool with `_meta: {"anthropic/alwaysLoad": true}` is there from the start.
+- **Plan mode (seen in 2.1.358, 2026-12-30)** answers "Cannot call … while in plan mode" to every MCP tool without `readOnlyHint`.
 - **Claude Code's limit on MCP text (from the docs and changelog, 2026-12-27).** It cuts a server's instructions, and each tool description, after 4,096 characters, and older versions after 2,048. `protocolText` is those instructions; a test keeps it within 2,048.
 - **Claude Code project MCP.**
   - `.mcp.json` servers need approval. mora writes `enabledMcpjsonServers: ["mora"]` to the untracked `.claude/settings.local.json`.

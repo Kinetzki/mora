@@ -83,6 +83,7 @@ func simConfig(mode byte) Config {
 	}
 	cfg.MaxFinished = 3
 	cfg.StartQuota = 2
+	cfg.MaxLaneQueue = 3
 	return cfg
 }
 
@@ -108,7 +109,7 @@ func runSimulation(t *testing.T, data []byte) {
 		for _, m := range msgs {
 			key := string(k.guest) + " " + m.Text
 			from, sent := unread[key]
-			if !sent || m.For != "" && from == k || m.Own != (from.guest == k.guest) {
+			if !sent || m.For != "" && from == k || m.Own != (from.guest == k.guest) || m.User && m.For != "" {
 				t.Fatalf("step %d: %v reads %+v, sent by %+v: read before, not theirs, or their own", step, k, m, from)
 			}
 			delete(unread, key)
@@ -116,9 +117,14 @@ func runSimulation(t *testing.T, data []byte) {
 	}
 	told := map[instanceKey]map[string]bool{} // the finished work each session was started for, by commit
 	tickets := map[instanceKey]uint64{}
+	type turnOn struct {
+		instanceKey
+		lane string
+	}
+	turns := map[turnOn]uint64{}
 	for step := 0; !r.done() && step < 400; step++ {
 		g := simGuests[r.pick(len(simGuests))]
-		op := r.pick(23)
+		op := r.pick(28)
 		locked := map[instanceKey]string{}
 		for k, role := range s.roles {
 			if role.ReadOnly {
@@ -146,13 +152,33 @@ func runSimulation(t *testing.T, data []byte) {
 			_, err = s.Claim(now, ClaimRequest{Guest: g, Session: sid, Instance: working(r.instance(), sid), Agent: "claude-code", Branch: r.branch(), Paths: r.paths(false), Edit: true})
 		case 3: // mora check
 			_, err = s.Claim(now, ClaimRequest{Guest: g, Branch: r.branch(), Paths: r.paths(false), DryRun: true, Edit: r.flag(), Wait: r.flag(), Instance: r.instance()})
-		case 4: // post-edit or shell-diff
+		case 4: // post-edit
 			sid := r.session()
-			inst := working(r.instance(), sid)
+			_, err = s.ReportEdits(now, EditReport{Guest: g, Session: sid, Instance: working(r.instance(), sid), Branch: r.branch(), Paths: r.paths(false)})
+		case 23: // shell-diff, or mora join with files already modified
+			rep := FoundReport{Guest: g, Branch: r.branch(), Paths: r.paths(false), Ran: simTicks[r.pick(len(simTicks))]}
 			if r.flag() {
-				inst = "" // a shell diff names no agent
+				rep.Session = r.session()
+				rep.Instance = working(r.instance(), rep.Session)
 			}
-			_, err = s.ReportEdits(now, EditReport{Guest: g, Session: sid, Instance: inst, Branch: r.branch(), Paths: r.paths(false)})
+			holders := map[string]Lease{}
+			for _, p := range rep.Paths {
+				if l := s.ownLease(p.Key(), g); l != nil {
+					holders[p.Key()] = *l
+				}
+			}
+			var res FoundResult
+			res, err = s.ReportFound(now, rep)
+			for _, p := range rep.Paths {
+				was, had := holders[p.Key()]
+				l := s.ownLease(p.Key(), g)
+				switch {
+				case had && l == nil || had && !was.Parked && l.Instance != was.Instance:
+					t.Fatalf("step %d: %s changed hands because it was found changed: %+v, then %+v", step, p, was, l)
+				case l != nil && !res.Sure && l.Instance != was.Instance:
+					t.Fatalf("step %d: %s was credited to %q, though another agent was at work", step, p, l.Instance)
+				}
+			}
 		case 5:
 			req := ReleaseRequest{Guest: g, Instance: r.instance(), Paths: r.paths(false), All: r.flag(), Force: r.next()%4 == 0}
 			if r.flag() {
@@ -222,6 +248,15 @@ func runSimulation(t *testing.T, data []byte) {
 				unread[who+" "+req.Text] = instanceKey{g, req.Instance}
 			}
 			checkInboxCaps(t, s, step, instanceKey{g, req.Instance}, req.Text)
+		case 27: // the hub restarts
+			s = restarted(t, s, now)
+		case 26: // mora tell
+			text := fmt.Sprint("told ", step)
+			var told []Recipient
+			told, err = s.Tell(now, g, []string{"claude 1", "claude 2", "tester", "bob"}[r.pick(4)], text)
+			for range told {
+				unread[string(g)+" "+text] = instanceKey{guest: g}
+			}
 		case 18: // any answer an agent reads
 			inst, take := r.instance(), s.TakeMessages
 			if r.flag() {
@@ -278,6 +313,28 @@ func runSimulation(t *testing.T, data []byte) {
 				}
 				told[k][f.Commit] = true
 			}
+		case 24: // mora turn, or an agent that takes one
+			k := turnOn{instanceKey{g, r.instance()}, []string{"rust", "ui"}[r.pick(2)]}
+			req := LaneRequest{Guest: g, Instance: k.id, Lane: k.lane, Ticket: turns[k], What: "test", First: r.flag(), Hold: r.next()%4 == 0}
+			if r.flag() {
+				req.Ticket = 0
+			}
+			if r.flag() {
+				req.Within = []string{"rust", "ui"}[r.pick(2):]
+			}
+			var res LaneResult
+			if res, err = s.TakeLane(now, req); err == nil {
+				turns[k] = res.Ticket
+			} else if errors.Is(err, ErrInvalidRequest) { // the queue is full
+				err = nil
+			}
+		case 25: // the command ended, or someone ends a turn
+			k := turnOn{instanceKey{g, r.instance()}, []string{"rust", "ui"}[r.pick(2)]}
+			ticket := turns[k]
+			if r.flag() {
+				ticket = 0
+			}
+			_, err = s.LeaveLane(now, g, k.id, k.lane, ticket, &LaneRun{Exit: r.pick(2)})
 		case 22: // a turn ends, or the next one starts
 			sid, inst := r.session(), r.instance()
 			if r.flag() {
@@ -428,6 +485,29 @@ func invariantViolation(s *State, now time.Time) string {
 			return fmt.Sprintf("the %s of %s listens with ticket %d, and the last one given was %d", r.Name, k.guest, r.ticket, s.lastTicket)
 		}
 	}
+	for k, ln := range s.lanes {
+		if s.guests[k.guest] == nil {
+			return fmt.Sprintf("unknown guest %s takes turns on %s", k.guest, k.name)
+		}
+		if len(ln.queue) == 0 && ln.last == nil || len(ln.queue) > s.cfg.MaxLaneQueue {
+			return fmt.Sprintf("the %s lane of %s is kept with %d in line", k.name, k.guest, len(ln.queue))
+		}
+		if s.stuckForGood(k.guest) {
+			return fmt.Sprintf("the lanes of %s wait for each other", k.guest)
+		}
+		for i, u := range ln.queue {
+			switch {
+			case u.begun && i > 0:
+				return fmt.Sprintf("%d have their turn on %s at once", i+1, k.name)
+			case u.ticket == 0 || u.ticket > s.lastTicket:
+				return fmt.Sprintf("ticket %d on %s was never given", u.ticket, k.name)
+			case u.by != "" && s.instances[instanceKey{k.guest, u.by}] == "":
+				return fmt.Sprintf("unlabelled agent %s is in line for %s", u.by, k.name)
+			case (!u.hold || !u.begun) && !now.Before(u.seen.Add(s.cfg.LaneSilence)):
+				return fmt.Sprintf("a silent command keeps its place on %s", k.name)
+			}
+		}
+	}
 	for k := range s.released {
 		if s.guests[k.guest] == nil {
 			return fmt.Sprintf("files released by unknown guest %s are kept", k.guest)
@@ -483,6 +563,19 @@ func invariantViolation(s *State, now time.Time) string {
 		}
 	}
 	return ""
+}
+
+// stuckForGood reports whether some waiting command runs inside a lane that
+// whoever it waits for is waiting for in turn.
+func (s *State) stuckForGood(guest GuestID) bool {
+	for _, k := range s.lanesOf(guest) {
+		for _, u := range s.lanes[k].queue {
+			if !u.begun && s.stuck(guest, k.name, u.within) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func TestStateInvariantsUnderRandomOperations(t *testing.T) {

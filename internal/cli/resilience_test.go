@@ -255,22 +255,31 @@ func TestOfflineEditsStayWithTheWindowThatMadeThem(t *testing.T) {
 	}
 }
 
-func TestDoctorPointsOutHooksFromAnOlderVersion(t *testing.T) {
+func TestDoctorPointsOutWhatAnOlderVersionWrote(t *testing.T) {
 	alice, _ := pair(t)
 	alice.mustRun("install", "claude")
 	doctor := func() string {
 		_, out, _ := alice.run("", "doctor")
 		return out
 	}
-	if out := doctor(); strings.Contains(out, "differ from the ones") {
-		t.Fatalf("freshly installed hooks are called outdated:\n%s", out)
+	const oldHooks, oldRules = "differ from the ones", "another version wrote them"
+	if out := doctor(); strings.Contains(out, oldHooks) || strings.Contains(out, oldRules) {
+		t.Fatalf("what was just installed is called outdated:\n%s", out)
 	}
+	rules := filepath.Join(alice.root, ".claude", "rules", "mora.md")
+	if err := os.WriteFile(rules, []byte("<!-- managed by mora -->\n\n# One session, one task\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if out := doctor(); !strings.Contains(out, oldRules+": run mora install claude") || strings.Contains(out, oldHooks) {
+		t.Fatalf("doctor doesn't say the rules are old:\n%s", out)
+	}
+	alice.mustRun("install", "claude")
 	settings := filepath.Join(alice.root, ".claude", "settings.local.json")
 	old := strings.Replace(readFile(t, alice.root, ".claude/settings.local.json"), "PostToolUseFailure", "SomethingElse", 1)
 	if err := os.WriteFile(settings, []byte(old), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if out := doctor(); !strings.Contains(out, "run mora install claude") {
+	if out := doctor(); !strings.Contains(out, oldHooks) || strings.Contains(out, oldRules) {
 		t.Fatalf("doctor doesn't say the wiring lacks a hook:\n%s", out)
 	}
 }

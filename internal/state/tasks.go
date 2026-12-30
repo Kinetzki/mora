@@ -33,6 +33,7 @@ type TaskInfo struct {
 	Instance string // the agent's label, such as "claude 2"; "" for the developer
 	Text     string
 	For      time.Duration
+	Idle     time.Duration // since that agent finished its turn; 0 while it is at work
 }
 
 // StartTask records what the guest's agent inst is working on, in place of
@@ -67,7 +68,7 @@ func (s *State) StartTask(now time.Time, guest GuestID, inst InstanceID, text st
 	}
 	s.tasks[k] = &Task{Guest: g.ID, Instance: inst, Text: text, Since: now, Deadline: deadline}
 	s.emit(now, Event{
-		Type:          EventIntentUpdated,
+		Type:          EventTaskStarted,
 		Actor:         g.ID,
 		ActorInstance: inst,
 		Message:       fmt.Sprintf("%s is working on: %s", s.agentName(g.ID, inst), text),
@@ -100,7 +101,11 @@ func (s *State) KnownSession(guest GuestID, id SessionID) bool {
 func (s *State) taskInfos(now time.Time) []TaskInfo {
 	out := make([]TaskInfo, 0, len(s.tasks))
 	for k, t := range s.tasks {
-		out = append(out, TaskInfo{Owner: k.guest, Name: s.name(k.guest), Instance: s.instances[k], Text: t.Text, For: now.Sub(t.Since)})
+		info := TaskInfo{Owner: k.guest, Name: s.name(k.guest), Instance: s.instances[k], Text: t.Text, For: now.Sub(t.Since)}
+		if rested := s.restingSince(k); !rested.IsZero() {
+			info.Idle = now.Sub(rested)
+		}
+		out = append(out, info)
 	}
 	slices.SortFunc(out, func(a, b TaskInfo) int {
 		return cmp.Or(strings.Compare(a.Name, b.Name), strings.Compare(a.Instance, b.Instance))

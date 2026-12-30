@@ -28,12 +28,14 @@ type Recipient struct {
 	Role      string // what that session is for; "" when it has no role
 	Own       bool   // it is another of the sender's own sessions
 	Listening bool   // it waits for work, so a message from one of its user's own sessions starts it
+	Idle      bool   // it finished its turn, so it reads nothing until its user types there
 }
 
 // Message is what another session wrote, as the agent reading it sees it.
 type Message struct {
 	From string
 	Own  bool   // it comes from another of the reader's user's own sessions
+	User bool   // the reader's user wrote it themselves (Tell)
 	For  string // the reader's fellow agent it was meant for, such as "claude 2"; "" when that is the reader
 	Path string // the file, when it was sent to whoever holds it
 	Text string
@@ -48,6 +50,7 @@ type letter struct {
 	path   string
 	text   string
 	at     time.Time
+	user   bool // the user's own word, which is for this agent and for no other
 }
 
 // SendMessage leaves a message for another session, which reads it the next
@@ -63,10 +66,9 @@ func (s *State) SendMessage(now time.Time, req MessageRequest) ([]Recipient, err
 	if !validInstanceID(req.Instance) {
 		return nil, fmt.Errorf("%w: bad agent instance id", ErrInvalidRequest)
 	}
-	// Refused, not cut short like an intent: the end can be the part that matters.
-	text := textsafe.Clean(req.Text, 0)
-	if n := utf8.RuneCountInString(text); n == 0 || n > s.cfg.MaxMessageLen {
-		return nil, fmt.Errorf("%w: a message has 1 to %d characters, and this one has %d", ErrInvalidRequest, s.cfg.MaxMessageLen, n)
+	text, err := s.messageText(req.Text)
+	if err != nil {
+		return nil, err
 	}
 	s.ensureInstance(g.ID, req.Instance)
 	from := instanceKey{g.ID, req.Instance}
@@ -90,10 +92,7 @@ func (s *State) SendMessage(now time.Time, req MessageRequest) ([]Recipient, err
 	for _, k := range to {
 		l := letter{from: from, sender: s.agentName(from.guest, from.id), to: k.id, path: req.HolderOf.Display(), text: text, at: now}
 		s.inbox[k.guest] = append(s.inbox[k.guest], l)
-		r := Recipient{Name: s.agentName(k.guest, k.id), Open: s.open(k), Own: k.guest == g.ID}
-		if role := s.roles[k]; role != nil {
-			r.Role, r.Listening = role.Name, s.listening(now, role)
-		}
+		r := s.recipient(now, k, g.ID)
 		sent = append(sent, r)
 		s.emit(now, Event{
 			Type:          EventMessageSent,
@@ -106,13 +105,110 @@ func (s *State) SendMessage(now time.Time, req MessageRequest) ([]Recipient, err
 	return sent, nil
 }
 
-// TakeMessages hands the guest's agent inst its unread messages, oldest first
-// and as many as fit one reply (Config.MessagesPerReply and MaxReplyLen), and
-// says how many it left. A message for another of the guest's agents waits for
-// that one, but not for ever: once its conversation is gone, or it has left the
-// message unread for Config.MessageWait, any other of their agents reads it. A
-// window that crashed never says so, and its messages would be lost with nobody
-// the wiser.
+// messageText cleans what someone wrote. It is refused when it is too long, not
+// cut short like an intent: the end can be the part that matters.
+func (s *State) messageText(text string) (string, error) {
+	text = textsafe.Clean(text, 0)
+	if n := utf8.RuneCountInString(text); n == 0 || n > s.cfg.MaxMessageLen {
+		return "", fmt.Errorf("%w: a message has 1 to %d characters, and this one has %d", ErrInvalidRequest, s.cfg.MaxMessageLen, n)
+	}
+	return text, nil
+}
+
+func (s *State) recipient(now time.Time, k instanceKey, from GuestID) Recipient {
+	r := Recipient{Name: s.agentName(k.guest, k.id), Open: s.open(k), Own: k.guest == from, Idle: !s.restingSince(k).IsZero()}
+	if role := s.roles[k]; role != nil {
+		r.Role, r.Listening = role.Name, s.listening(now, role)
+	}
+	return r
+}
+
+// restingSince is when the last of k's open conversations finished its turn;
+// zero while one is at work, or when none is open.
+func (s *State) restingSince(k instanceKey) time.Time {
+	var last time.Time
+	for sk, sess := range s.sessions {
+		if sk.guest != k.guest || sess.Instance != k.id || !sess.live() {
+			continue
+		}
+		if sess.restedAt.IsZero() {
+			return time.Time{}
+		}
+		if sess.restedAt.After(last) {
+			last = sess.restedAt
+		}
+	}
+	return last
+}
+
+// EveryoneOpen addresses all of the user's open sessions (Tell).
+const EveryoneOpen = "all"
+
+// Tell leaves what the user typed for their own sessions: for the one that to
+// names, by its label or its role, or for all that are open. The caller has made
+// sure that no agent is behind it, because a session follows it like a prompt.
+func (s *State) Tell(now time.Time, guest GuestID, to, text string) ([]Recipient, error) {
+	s.advance(now)
+	g, err := s.guest(guest)
+	if err != nil {
+		return nil, err
+	}
+	if text, err = s.messageText(text); err != nil {
+		return nil, err
+	}
+	user := instanceKey{guest: g.ID}
+	var targets []instanceKey
+	if strings.EqualFold(strings.TrimSpace(to), EveryoneOpen) {
+		if targets = s.openSessions(g.ID, user); len(targets) == 0 {
+			return nil, fmt.Errorf("%w: none of your sessions is open", ErrNoRecipient)
+		}
+	} else {
+		if targets, err = s.sessionCalled(user, to); err != nil {
+			return nil, err
+		}
+		if targets[0].guest != g.ID || !s.open(targets[0]) {
+			return nil, fmt.Errorf("%w: %q is no open session of yours. There is: %s", ErrNoRecipient, to, s.sessionList(s.openSessions(g.ID, user)))
+		}
+	}
+	for _, k := range targets {
+		if unread := s.unreadBy(k); unread >= s.cfg.MaxInbox {
+			return nil, fmt.Errorf("%w: %s has %d unread messages", ErrMessageLimit, s.agentName(k.guest, k.id), unread)
+		}
+	}
+	told := make([]Recipient, 0, len(targets))
+	names := make([]string, 0, len(targets))
+	for _, k := range targets {
+		s.inbox[k.guest] = append(s.inbox[k.guest], letter{from: user, sender: g.Name, to: k.id, text: text, at: now, user: true})
+		told = append(told, s.recipient(now, k, g.ID))
+		names = append(names, s.instances[k])
+	}
+	s.emit(now, Event{
+		Type:    EventMessageSent,
+		Actor:   g.ID,
+		Targets: []GuestID{g.ID},
+		Message: fmt.Sprintf("%s told %s: %s", g.Name, strings.Join(names, ", "), textsafe.Clean(text, 200)),
+	})
+	return told, nil
+}
+
+func (s *State) unreadBy(k instanceKey) int {
+	n := 0
+	for _, l := range s.inbox[k.guest] {
+		if l.to == k.id {
+			n++
+		}
+	}
+	return n
+}
+
+// TakeMessages hands the guest's agent inst its unread messages, its user's own
+// words first and then the oldest, as many as fit one reply
+// (Config.MessagesPerReply and MaxReplyLen), and says how many it left. A
+// message for another of the guest's agents waits for that one, but not for ever:
+// once its conversation is gone, or it has left the message unread for
+// Config.MessageWait, any other of their agents reads it. A window that crashed
+// never says so, and its messages would be lost with nobody the wiser. The user's
+// word never moves on.
 func (s *State) TakeMessages(now time.Time, guest GuestID, inst InstanceID) (msgs []Message, left int) {
 	return s.takeMessages(now, guest, inst, false)
 }
@@ -127,13 +223,22 @@ func (s *State) takeMessages(now time.Time, guest GuestID, inst InstanceID, ownO
 	s.advance(now)
 	var kept []letter
 	size := 0
+	slices.SortStableFunc(s.inbox[guest], func(a, b letter) int {
+		switch {
+		case a.user == b.user:
+			return 0
+		case a.user:
+			return -1
+		}
+		return 1
+	})
 	for _, l := range s.inbox[guest] {
 		if ownOnly && l.from.guest != guest {
 			kept = append(kept, l)
 			continue
 		}
 		due := l.to == "" || l.to == inst
-		if !due && l.from != (instanceKey{guest, inst}) { // what it sent itself isn't news to it
+		if !due && !l.user && l.from != (instanceKey{guest, inst}) { // what it sent itself isn't news to it
 			due = !s.instanceActive(guest, l.to) || !now.Before(l.at.Add(s.cfg.MessageWait))
 		}
 		if !due {
@@ -146,7 +251,7 @@ func (s *State) takeMessages(now time.Time, guest GuestID, inst InstanceID, ownO
 			left++
 			continue
 		}
-		m := Message{From: l.sender, Own: l.from.guest == guest, Path: l.path, Text: l.text, Age: now.Sub(l.at)}
+		m := Message{From: l.sender, Own: l.from.guest == guest, User: l.user, Path: l.path, Text: l.text, Age: now.Sub(l.at)}
 		if l.to != inst {
 			m.For = s.instances[instanceKey{guest, l.to}]
 		}
@@ -305,4 +410,15 @@ func (s *State) sessionList(ks []instanceKey) string {
 		names = append(names, fmt.Sprintf("and %d more", more))
 	}
 	return strings.Join(names, "; ")
+}
+
+// dropUserWord forgets what the user told an agent that is gone. What a user
+// allows one session to do is not for another to act on.
+func (s *State) dropUserWord(k instanceKey) {
+	left := slices.DeleteFunc(s.inbox[k.guest], func(l letter) bool { return l.user && l.to == k.id })
+	if len(left) == 0 {
+		delete(s.inbox, k.guest)
+	} else {
+		s.inbox[k.guest] = left
+	}
 }

@@ -4,7 +4,7 @@ import (
 	"errors"
 	"strings"
 
-	"mora/internal/api"
+	"mora/internal/pathkey"
 	"mora/internal/state"
 )
 
@@ -26,16 +26,15 @@ func (h *Hub) readOnlyReason(m *member, inst state.InstanceID) string {
 }
 
 // readOnlyShellText warns a read-only session about files that changed while its
-// shell command ran, unless another session holds them: that one may have
-// changed them. A shell diff names no agent, so the conversation says whose it is.
-func (h *Hub) readOnlyShellText(m *member, req api.HookRequest) string {
-	inst := h.st.InstanceOf(m.id, state.SessionID(req.Session))
+// shell command ran and nobody else was at work, unless a session holds them:
+// that one may have changed them earlier.
+func (h *Hub) readOnlyShellText(m *member, sid state.SessionID, paths []pathkey.Ref) string {
+	inst := h.st.InstanceOf(m.id, sid)
 	role, ok := h.st.RoleOf(h.cfg.Now(), m.id, inst)
 	if !ok || !role.ReadOnly {
 		return ""
 	}
 	var changed []string
-	paths, _ := m.usablePaths(req.Paths)
 	for _, p := range paths {
 		if !h.st.HeldElsewhere(m.id, inst, p) {
 			changed = append(changed, p.Display())

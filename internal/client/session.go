@@ -114,10 +114,12 @@ func (s *Session) Save() error {
 	if err != nil {
 		return err
 	}
-	return replaceFile(s.path, data)
+	return ReplaceFile(s.path, data)
 }
 
-func replaceFile(path string, data []byte) error {
+// ReplaceFile writes a file that is complete or not there at all, readable by its
+// owner only.
+func ReplaceFile(path string, data []byte) error {
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return err
 	}
@@ -137,7 +139,15 @@ func replaceFile(path string, data []byte) error {
 	if err := tmp.Close(); err != nil {
 		return err
 	}
-	return os.Rename(tmp.Name(), path)
+	// Windows refuses to replace a file while someone reads it, which is over in
+	// a moment.
+	for try := 0; ; try++ {
+		err := os.Rename(tmp.Name(), path)
+		if err == nil || !isWindows() || !errors.Is(err, os.ErrPermission) || try == 20 {
+			return err
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
 }
 
 // Update saves s unless its file was removed or belongs to another membership
@@ -298,7 +308,7 @@ func (s *Session) DropOffline(e OfflineEdits) error {
 	case len(rest) == 0:
 		return os.Remove(s.offlineFile())
 	}
-	return replaceFile(s.offlineFile(), rest)
+	return ReplaceFile(s.offlineFile(), rest)
 }
 
 func isWindows() bool { return filepath.Separator == '\\' }

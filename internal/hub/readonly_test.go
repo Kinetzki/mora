@@ -6,6 +6,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"mora/internal/api"
 )
@@ -97,15 +98,19 @@ func TestReadOnly(t *testing.T) {
 		bob := windowOf(th.join("bob", "/home/bob/repo"), "claude:3:3", "b1")
 		edit(coder, "a2", "src/coder.ts")
 		edit(bob, "b1", "src/bob.ts")
+		coder.endTurn("a2", api.SourceFinished, "src/coder.ts")
+		th.tick(time.Minute)
 		shell := func(c *client, session string, paths ...string) string {
-			return c.hook("shell-diff", api.HookRequest{Session: session, Agent: "claude", Branch: "main", Paths: paths}).Context
+			return c.shell(session, time.Second, paths...)
 		}
 		got := shell(reviewer, "a1", "src/new.ts", "go.sum", "src/coder.ts", "src/bob.ts")
 		wantText(t, "the reply", got, `your role, the "reviewer", is read-only`, "no other session holds them: src/new.ts, go.sum. If your command did that, tell your user", "mora CONFLICT")
 		if want := "src/new.ts by "; !slices.Contains(held(th.alice), want) {
-			t.Errorf("leases = %q, want %q: it is claimed as ever", held(th.alice), want)
+			t.Errorf("leases = %q, want %q: teammates stay off it", held(th.alice), want)
 		}
 		wantNoText(t, "when only another window's file changed", shell(reviewer, "a1", "src/coder.ts"), "read-only")
+		reviewer.endTurn("a1", api.SourceFinished)
+		th.tick(time.Minute)
 		if got := shell(coder, "a2", "src/mine.ts"); got != "" {
 			t.Errorf("a session without a role: %q", got)
 		}
@@ -113,7 +118,7 @@ func TestReadOnly(t *testing.T) {
 
 	t.Run("T-READONLYGATE-04: another window edits as ever", func(t *testing.T) {
 		_, _, coder := start(t)
-		if got := edit(coder, "a2", "src/free.ts"); got.Deny || got.Context != "" {
+		if got := edit(coder, "a2", "src/free.ts"); got.Deny || strings.Contains(got.Context, "read-only") {
 			t.Fatalf("%+v", got)
 		}
 	})

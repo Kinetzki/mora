@@ -2,6 +2,7 @@ package state
 
 import (
 	"errors"
+	"fmt"
 	"slices"
 	"strings"
 	"testing"
@@ -64,6 +65,65 @@ func TestEachRunningAgentHasItsOwnTask(t *testing.T) {
 	}
 	if want := []string{"alice (claude 1) is working on: invite expiry", "bob is working on: docs"}; !slices.Equal(heardByWindow2, want) {
 		t.Fatalf("window 2 heard %q, want the other window's task and bob's, not its own", heardByWindow2)
+	}
+}
+
+func TestSomeKindsOfNewsCanBeReadApart(t *testing.T) {
+	f := newFixture(t, func(c *Config) { c.EventBuffer, c.EventQuotaPerGuest = 8, 8 })
+	read := func(inst InstanceID, limit int) NoticeBatch {
+		t.Helper()
+		b, err := f.s.Notices(f.now, NoticeQuery{Guest: "alice", Instance: inst, Channel: "session:" + string(inst), Limit: limit, Except: []EventType{EventTaskStarted}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return b
+	}
+	read(window1, 1)
+	read(window2, 1)
+
+	f.agentClaim(window1, "the API", "a.go")
+	f.startTask(window1, "invite expiry")
+	f.agentClaim(window1, "the API too", "b.go")
+	if b := read(window2, 1); !b.Except || len(b.Events) != 1 || b.More != 1 || !strings.Contains(b.Events[0].Message, "took a.go") {
+		t.Fatalf("window 2 reads %+v; want the task told apart, however few updates fit", b)
+	}
+	if b := read(window1, 1); b.Except || len(b.Events) != 0 {
+		t.Fatalf("window 1 reads its own task as news: %+v", b)
+	}
+	f.agentClaim(window1, "the API", "c.go")
+	if b := read(window2, 1); b.Except || len(b.Events) != 1 {
+		t.Fatalf("with no new task: %+v", b)
+	}
+
+	f.startTask(window1, "bid validation")
+	for i := range 9 {
+		f.agentClaim(window1, "a long list", fmt.Sprintf("f%d.go", i))
+	}
+	if b := read(window2, 1); !b.Gap || !b.Except {
+		t.Fatalf("a task whose event was lost: %+v; the reader would go on with an old list", b)
+	}
+}
+
+func TestATaskSaysHowLongItsAgentHasRested(t *testing.T) {
+	f := newFixture(t)
+	idle := func() time.Duration {
+		t.Helper()
+		return f.s.Board(f.now, 0).Tasks[0].Idle
+	}
+	f.window("alice", "a1", window1)
+	f.startTask(window1, "invite expiry")
+	f.tick(time.Minute)
+	if got := idle(); got != 0 {
+		t.Fatalf("at work, it has rested for %s", got)
+	}
+	f.endTurn(window1, "a1")
+	f.tick(20 * time.Minute)
+	if got := idle(); got != 20*time.Minute {
+		t.Fatalf("twenty minutes after its turn: %s", got)
+	}
+	f.active(window1, "a1")
+	if got := idle(); got != 0 {
+		t.Fatalf("at its next prompt: %s", got)
 	}
 }
 

@@ -545,6 +545,27 @@ func TestEndToEnd(t *testing.T) {
 		}
 	})
 
+	t.Run("taking turns, and what the user says themselves", func(t *testing.T) {
+		one, two := openWindow(bob, "claude:5500:5", "turn-1"), openWindow(bob, "claude:5600:6", "turn-2")
+		one.mustRun("turn", "take", "editor", "place the lights")
+		waiting := inBackground(two, turnArgs("editor", sh("echo ran"))...)
+		eventually(t, "the second window is in line", func() bool { return strings.Contains(bob.mustRun("turn"), "1. waits: claude") })
+		if out := alice.mustRun("status"); strings.Contains(out, "place the lights") {
+			t.Fatalf("alice sees bob's lanes:\n%s", out)
+		}
+		if out := bob.mustRun("tell", "all", "leave the editor to me"); strings.Count(out, "reads it at its next step") < 2 {
+			t.Fatalf("mora tell = %s", out)
+		}
+		if got := one.edit("turn-1", "src/lights.go"); !strings.Contains(got, "your user tells you this") || !strings.Contains(got, "leave the editor to me") {
+			t.Fatalf("the first window hears %s", got)
+		}
+		one.mustRun("turn", "end", "editor")
+		if r := waitFor(t, waiting); r.code != ExitOK || r.out != "ran\n" {
+			t.Fatalf("the second window's command: %+v", r)
+		}
+		one.mustRun("agent", "release", "src/lights.go")
+	})
+
 	t.Run("whoami and status text", func(t *testing.T) {
 		if out := bob.mustRun("whoami"); !strings.Contains(out, "bob (guest of alice)") {
 			t.Fatalf("whoami: %s", out)

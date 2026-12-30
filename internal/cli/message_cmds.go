@@ -78,6 +78,50 @@ func runMessage(ctx context.Context, env *Env, args []string) error {
 	return nil
 }
 
+// runTell serves mora tell: what a person has to say to several of their own
+// sessions, said once. A session follows it like a prompt, which it does not with
+// another session's word for it.
+func runTell(ctx context.Context, env *Env, args []string) error {
+	fs := newFlags(env, "tell", "<session, role or all> \"message\" [--json]")
+	asJSON := fs.Bool("json", false, "print JSON")
+	pos, err := parseFlags(fs, args)
+	if err != nil {
+		return err
+	}
+	if len(pos) < 2 || strings.TrimSpace(strings.Join(pos[1:], " ")) == "" {
+		return usagef("say who and what: mora tell all \"you can restart the editor\", or mora tell \"claude 2\" \"commit your part\"")
+	}
+	sess, _, _, err := joined(env)
+	if err != nil {
+		return err
+	}
+	c := sess.Client(requestTimeout)
+	c.Agent = env.agentID() // tells an agent's shell from its user's own terminal
+	var resp api.MessageResponse
+	if err := c.Do(ctx, http.MethodPost, "/v1/tell", api.TellRequest{To: pos[0], Text: strings.Join(pos[1:], " ")}, &resp); err != nil {
+		return olderHost(err)
+	}
+	if *asJSON {
+		return printJSON(env, resp)
+	}
+	s := env.out()
+	for _, r := range resp.Sent {
+		who := r.Name
+		if r.Role != "" {
+			who += fmt.Sprintf(", the %q", r.Role)
+		}
+		when := "reads it at its next step"
+		switch {
+		case r.Listening:
+			when = "starts on it now"
+		case r.Idle:
+			when = s.yellow("is idle, so it reads this when you next type there")
+		}
+		printf(env, "%s %s\n", s.bold(who), when)
+	}
+	return nil
+}
+
 func runInbox(ctx context.Context, env *Env, args []string) error {
 	fs := newFlags(env, "agent inbox", "[--json]")
 	asJSON := fs.Bool("json", false, "print JSON")
@@ -110,7 +154,11 @@ func runInbox(ctx context.Context, env *Env, args []string) error {
 		if m.For != "" {
 			about += ", meant for " + m.For
 		}
-		printf(env, "%s %s: %s\n", s.bold(m.From), s.dim("("+about+")"), m.Text)
+		from := m.From
+		if m.User {
+			from = "Your user, typed in a terminal"
+		}
+		printf(env, "%s %s: %s\n", s.bold(from), s.dim("("+about+")"), m.Text)
 	}
 	if resp.More > 0 {
 		printf(env, "%d more: run this again.\n", resp.More)

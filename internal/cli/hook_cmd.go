@@ -28,7 +28,6 @@ const (
 	replayTimeout     = time.Second     // the hub has just answered, so it won't take long
 	sessionEndTimeout = time.Second     // Codex gives SessionEnd hooks 1-3 s
 	maxHookPaths      = 200
-	maxHashedBytes    = 32 << 20 // of modified files read before each shell command
 )
 
 // runHook serves `mora hook <agent> <event>`, called by coding agents. It
@@ -98,12 +97,13 @@ type hookRun struct {
 	repo     *gitx.Repo
 	in       adapters.Input
 	session  string
-	replayed string // what the hub said about files edited while it was unreachable
+	ran      time.Duration // how long the shell command ran whose changes are reported; 0 for none
+	replayed string        // what the hub said about files edited while it was unreachable
 }
 
 func (r *hookRun) client(timeout time.Duration) *client.Client {
 	c := r.sess.Client(timeout)
-	c.Agent = r.instance
+	c.Agent, c.Ran = r.instance, r.ran
 	return c
 }
 
@@ -314,45 +314,6 @@ const (
 // tool. A snapshot of modified files before the command, diffed after it,
 // shows what the command touched.
 
-// fileState is what a snapshot keeps of a modified file, to tell whether the
-// command changed it again. Content decides where it was read: git stash and
-// formatters rewrite files without changing them, which moves only the time.
-type fileState struct {
-	Size  int64  `json:"size"` // -1 for a deleted file
-	MTime int64  `json:"mtime"`
-	Sum   string `json:"sum,omitempty"` // "" when the file wasn't read
-}
-
-// stateOf reads the file's state, with its content when it is at most
-// maxRead bytes.
-func (r *hookRun) stateOf(path string, maxRead int64) fileState {
-	full := filepath.Join(r.repo.Root, filepath.FromSlash(path))
-	info, err := os.Lstat(full)
-	if err != nil {
-		return fileState{Size: -1}
-	}
-	st := fileState{Size: info.Size(), MTime: info.ModTime().UnixNano()}
-	if info.Mode().IsRegular() && st.Size <= maxRead {
-		if data, err := os.ReadFile(full); err == nil {
-			sum := sha256.Sum256(data)
-			st.Sum = hex.EncodeToString(sum[:])
-		}
-	}
-	return st
-}
-
-func (r *hookRun) changedSince(before fileState, path string) bool {
-	switch now := r.stateOf(path, -1); {
-	case now.Size != before.Size:
-		return true
-	case now.MTime == before.MTime:
-		return false
-	case before.Sum == "":
-		return true
-	}
-	return r.stateOf(path, before.Size).Sum != before.Sum
-}
-
 func (r *hookRun) snapshotPath() string {
 	sum := sha256.Sum256([]byte(r.sess.RepoRoot + "|" + r.session + "|" + r.in.ToolUseID))
 	return filepath.Join(r.env.Home, "shell", hex.EncodeToString(sum[:10])+".json")
@@ -368,26 +329,22 @@ func (r *hookRun) saveShellSnapshot() {
 		return
 	}
 	cleanOldSnapshots(dir)
-	snapshot := make(map[string]fileState, len(dirty))
-	budget := int64(maxHashedBytes)
-	for _, p := range dirty {
-		st := r.stateOf(p, budget)
-		if st.Sum != "" {
-			budget -= st.Size
-		}
-		snapshot[p] = st
-	}
-	data, _ := json.Marshal(snapshot)
+	data, _ := json.Marshal(statesOf(r.repo.Root, dirty))
 	_ = os.WriteFile(r.snapshotPath(), data, 0o600) // without a snapshot, the after-hook just skips
 }
 
 func (r *hookRun) postShell() adapters.Output {
 	path := r.snapshotPath()
+	info, err := os.Stat(path)
+	if err != nil {
+		return adapters.Output{}
+	}
 	data, err := os.ReadFile(path)
 	if err != nil {
 		return adapters.Output{}
 	}
 	os.Remove(path)
+	r.ran = max(r.env.Now().Sub(info.ModTime()), time.Millisecond) // the snapshot was taken as the command started
 	var before map[string]fileState
 	if json.Unmarshal(data, &before) != nil {
 		return adapters.Output{}
@@ -398,7 +355,7 @@ func (r *hookRun) postShell() adapters.Output {
 	}
 	var changed []string
 	for _, p := range after {
-		if was, ok := before[p]; !ok || r.changedSince(was, p) {
+		if was, ok := before[p]; !ok || was.changed(r.repo.Root, p) {
 			changed = append(changed, p)
 		}
 	}

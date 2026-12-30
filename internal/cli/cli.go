@@ -116,6 +116,8 @@ func commands() []command {
 		{name: "watch", summary: "follow the session's activity live", run: runWatch},
 		{name: "log", summary: "show recorded changes for a file or the session", run: runLog},
 		{name: "role", summary: "show what each agent session is for, or drop the role of one of yours", run: runRole},
+		{name: "turn", summary: "run something only one session can use at a time when it is its turn", run: runTurn},
+		{name: "tell", summary: "tell one or all of your agent sessions something yourself", run: runTell},
 		{name: "whoami", summary: "show this clone's session", run: runWhoami},
 		{name: "doctor", summary: "check that everything is wired up", run: runDoctor},
 		{name: "install", summary: "wire an agent (claude, codex, cursor) or git hooks to the session", run: runInstall},
@@ -123,6 +125,7 @@ func commands() []command {
 		{name: "invite", summary: "host: create or revoke invite links", run: runInvite},
 		{name: "kick", summary: "host: remove someone from the session", run: runKick},
 		{name: "unlock", summary: "host: free a file whoever holds it", run: runUnlock},
+		{name: "restart", summary: "host: restart the hub, as after an update, and keep the session", run: runRestart},
 		{name: "end", summary: "host: end the session for everyone", run: runEnd},
 		{name: "instructions", summary: "print the protocol for agents that only have a shell", run: runInstructions},
 		{name: "version", summary: "print the version", run: runVersion},
@@ -190,7 +193,8 @@ func Main(ctx context.Context, env *Env, args []string) int {
 	for _, c := range commands() {
 		if c.name == args[0] && c.run != nil {
 			err := c.run(ctx, env, args[1:])
-			if err != nil && !errors.Is(err, errSilent) && !errors.Is(err, errDenied) && !errors.Is(err, flag.ErrHelp) {
+			var status exitStatus
+			if err != nil && !errors.Is(err, errSilent) && !errors.Is(err, errDenied) && !errors.Is(err, flag.ErrHelp) && !errors.As(err, &status) {
 				fmt.Fprintln(env.Stderr, env.errs().red("mora "+c.name+":")+" "+err.Error())
 			}
 			return exitCode(err)
@@ -226,11 +230,19 @@ var errDenied = errors.New("denied")
 // errSilent means the command already explained the failure.
 var errSilent = errors.New("")
 
+// exitStatus ends mora with the exit code of the command it ran.
+type exitStatus int
+
+func (e exitStatus) Error() string { return fmt.Sprintf("exit status %d", int(e)) }
+
 func exitCode(err error) int {
 	var ue *usageError
+	var status exitStatus
 	switch {
 	case err == nil, errors.Is(err, flag.ErrHelp):
 		return ExitOK
+	case errors.As(err, &status):
+		return int(status)
 	case errors.As(err, &ue):
 		return ExitUsage
 	case errors.Is(err, errDenied):

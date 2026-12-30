@@ -61,6 +61,11 @@ func TestParse(t *testing.T) {
 			want:    Input{Session: "s", Cwd: "/repo", Source: "wake"},
 		},
 		{
+			name: "claude started by another session's message", adapter: Claude{}, event: Prompt,
+			payload: `{"session_id":"s","cwd":"/repo","hook_event_name":"UserPromptSubmit","prompt":"Another Claude session sent a message:\n<cross-session-message from=\"x\">are you done?</cross-session-message>"}`,
+			want:    Input{Session: "s", Cwd: "/repo", Source: "wake"},
+		},
+		{
 			name: "claude typed prompt", adapter: Claude{}, event: Prompt,
 			payload: `{"session_id":"s","cwd":"/repo","hook_event_name":"UserPromptSubmit","prompt":"what is a <task-notification>?"}`,
 			want:    Input{Session: "s", Cwd: "/repo"},
@@ -217,20 +222,31 @@ func TestRenderCursor(t *testing.T) {
 	}
 }
 
-// Cursor drops an additional_context over 10,000 UTF-16 units whole.
-func TestCursorContextFitsItsLimit(t *testing.T) {
-	for name, text := range map[string]string{
-		"ascii":           strings.Repeat("x", 30_000),
-		"surrogate pairs": strings.Repeat("\xf0\x9f\x98\x80", 9_000),
-	} {
-		got := decodeOutput(t, first(Cursor{}.Render(SessionStart, Output{Context: text})))["additional_context"].(string)
-		if n := len(utf16.Encode([]rune(got))); n > 10_000 || n < 9_900 || !strings.Contains(got, "check_workspace_intents") {
-			t.Errorf("%s: %d units, ending %q", name, n, got[len(got)-80:])
-		}
+// Cursor drops a text over 10,000 UTF-16 units whole, and Claude Code shows the
+// agent only its beginning.
+func TestContextFitsTheAgentsLimit(t *testing.T) {
+	agents := map[string]func(text string) string{
+		"cursor": func(text string) string {
+			return decodeOutput(t, first(Cursor{}.Render(SessionStart, Output{Context: text})))["additional_context"].(string)
+		},
+		"claude": func(text string) string {
+			return decodeOutput(t, first(Claude{}.Render(SessionStart, Output{Context: text})))["hookSpecificOutput"].(map[string]any)["additionalContext"].(string)
+		},
 	}
-	fits := strings.Repeat("\xc3\xa9", 10_000) // 20,000 bytes, 10,000 units
-	if got := decodeOutput(t, first(Cursor{}.Render(SessionStart, Output{Context: fits})))["additional_context"]; got != fits {
-		t.Error("cut a text that fits")
+	for agent, reads := range agents {
+		for name, text := range map[string]string{
+			"ascii":           strings.Repeat("x", 30_000),
+			"surrogate pairs": strings.Repeat("\xf0\x9f\x98\x80", 9_000),
+		} {
+			got := reads(text)
+			if n := len(utf16.Encode([]rune(got))); n > 10_000 || n < 9_900 || !strings.Contains(got, "check_workspace_intents") {
+				t.Errorf("%s, %s: %d units, ending %q", agent, name, n, got[len(got)-80:])
+			}
+		}
+		fits := strings.Repeat("\xc3\xa9", 10_000) // 20,000 bytes, 10,000 units
+		if got := reads(fits); got != fits {
+			t.Errorf("%s: cut a text that fits", agent)
+		}
 	}
 }
 
@@ -257,6 +273,34 @@ func TestHooksCurrent(t *testing.T) {
 		}
 		if HooksCurrent(a, env) {
 			t.Errorf("%s: a config without the post-shell hook counts as current", a.Name())
+		}
+	}
+}
+
+func TestRulesCurrent(t *testing.T) {
+	for _, a := range All() {
+		env := testEnv(t)
+		if RulesCurrent(a, env) {
+			t.Errorf("%s: a clone without rules counts as current", a.Name())
+		}
+		if _, err := a.Install(env); err != nil {
+			t.Fatal(err)
+		}
+		if !RulesCurrent(a, env) {
+			t.Errorf("%s: not current right after installing", a.Name())
+		}
+		path := a.rulesPath(env)
+		data, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		mustWrite(t, path, strings.ReplaceAll(string(data), "\n", "\r\n"))
+		if !RulesCurrent(a, env) {
+			t.Errorf("%s: rules that git checked out with CRLF count as another version's", a.Name())
+		}
+		mustWrite(t, path, strings.Replace(string(data), "Claim before you change.", "Claim sometime.", 1))
+		if RulesCurrent(a, env) {
+			t.Errorf("%s: another version's rules count as current", a.Name())
 		}
 	}
 }

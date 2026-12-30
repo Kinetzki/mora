@@ -123,7 +123,7 @@ func (c Codex) Install(env Env) ([]Change, error) {
 	if err != nil {
 		return nil, err
 	}
-	rules, err := agentsRules.write(codexRulesPath(env), ruleText, nil)
+	rules, err := agentsRules.write(c.rulesPath(env), ruleText, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -144,7 +144,7 @@ func (c Codex) Uninstall(env Env) ([]Change, error) {
 	if err != nil {
 		return nil, err
 	}
-	rules, err := agentsRules.write(codexRulesPath(env), "", nil)
+	rules, err := agentsRules.write(c.rulesPath(env), "", nil)
 	if err != nil {
 		return nil, err
 	}

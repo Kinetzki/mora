@@ -108,28 +108,31 @@ func (s *State) Claim(now time.Time, req ClaimRequest) (ClaimResult, error) {
 		source:   req.Source,
 		hold:     req.Hold,
 	}
+	var taken []*Lease
 	for i := range res.Paths {
 		pr := &res.Paths[i]
 		if pr.Outcome == OutcomeShared {
 			continue
 		}
 		own, _, overlapping := s.holdersOf(pr.Path.Key(), g.ID, req.Instance, branch)
-		l, warnings := s.take(now, g, pr.Path, branch, own, overlapping, opts)
+		l, isNew, warnings := s.take(now, g, pr.Path, branch, own, overlapping, opts)
+		if isNew {
+			taken = append(taken, l)
+		}
 		pr.LeaseID = l.ID
 		pr.Warnings = append(pr.Warnings, warnings...)
 	}
+	s.announce(now, taken)
 	return res, nil
 }
 
-// EditReport tells the hub that files were already modified: by an edit tool
-// (post-edit hook) or by a shell command (shell-diff). Unlike a claim it is
-// applied path by path, because the edits have happened either way.
+// EditReport tells the hub that an agent's edit tool changed files (post-edit
+// hook). Unlike a claim it is applied path by path, because the edits have
+// happened either way. For changes nobody reported as their own, see FoundReport.
 type EditReport struct {
-	Guest   GuestID
-	Session SessionID
-	// Instance is the running agent that made the edits. Leave it empty for
-	// a shell diff: it sees the whole clone, including other agents' edits.
-	Instance InstanceID
+	Guest    GuestID
+	Session  SessionID
+	Instance InstanceID // the running agent that made the edits, when known
 	Agent    string
 	Branch   string
 	Paths    []pathkey.Ref
@@ -169,6 +172,7 @@ func (s *State) ReportEdits(now time.Time, rep EditReport) ([]PathResult, error)
 
 	opts := takeOpts{session: rep.Session, instance: rep.Instance, agent: s.clean(rep.Agent), edit: true, source: SourceAgent}
 	out := make([]PathResult, 0, len(paths))
+	var taken []*Lease
 	for _, p := range paths {
 		if s.shared(p) {
 			out = append(out, s.editShared(now, g, rep.Instance, branch, p))
@@ -189,10 +193,14 @@ func (s *State) ReportEdits(now time.Time, rep EditReport) ([]PathResult, error)
 		default:
 			pr.Outcome = OutcomeGranted
 		}
-		l, warnings := s.take(now, g, p, branch, own, overlapping, opts)
+		l, isNew, warnings := s.take(now, g, p, branch, own, overlapping, opts)
+		if isNew {
+			taken = append(taken, l)
+		}
 		pr.LeaseID, pr.Warnings = l.ID, warnings
 		out = append(out, pr)
 	}
+	s.announce(now, taken)
 	return out, nil
 }
 
@@ -207,11 +215,11 @@ type takeOpts struct {
 }
 
 // take creates or renews the guest's lease on p. The caller has already
-// checked that nothing blocks it.
-func (s *State) take(now time.Time, g *Guest, p pathkey.Ref, branch string, own *Lease, overlapping []*Lease, o takeOpts) (*Lease, []string) {
-	l := own
-	var warnings []string
-	passed := false // from another of the guest's agents
+// checked that nothing blocks it, and announces the lease when isNew says that
+// nobody held it before, or another agent did.
+func (s *State) take(now time.Time, g *Guest, p pathkey.Ref, branch string, own *Lease, overlapping []*Lease, o takeOpts) (l *Lease, isNew bool, warnings []string) {
+	l = own
+	passed := false // from another of the guest's agents, or from nobody
 	switch {
 	case l == nil:
 		if by := (instanceKey{g.ID, o.instance}); s.released[by] != nil && !s.holds(by) {
@@ -230,9 +238,16 @@ func (s *State) take(now time.Time, g *Guest, p pathkey.Ref, branch string, own 
 	case l.Parked:
 		// No agent works on it: the lease now belongs to whoever picked it
 		// up, the developer when no agent did.
-		if by := cmp.Or(o.instance, s.InstanceOf(g.ID, o.session)); by != "" && l.Instance != "" && by != l.Instance {
+		switch by := cmp.Or(o.instance, s.InstanceOf(g.ID, o.session)); {
+		case by == "" || by == l.Instance:
+		case l.Instance != "":
 			warnings = append(warnings, fmt.Sprintf("%s has uncommitted changes that %s left in it: read it before you change it, and keep them", p, s.who(l)))
 			l.Intent, l.Auto = autoIntent, true
+			passed = o.instance != ""
+		default:
+			if !s.askedAbout(l, by) {
+				warnings = append(warnings, fmt.Sprintf("%s has uncommitted changes that no session has claimed: read it before you change it, and keep them", p))
+			}
 			passed = o.instance != ""
 		}
 		l.Parked = false
@@ -264,16 +279,6 @@ func (s *State) take(now time.Time, g *Guest, p pathkey.Ref, branch string, own 
 	s.renew(now, l)
 	s.unwait(p.Key(), waiter{g.ID, o.instance}) // it has the file, so it no longer waits
 
-	if own == nil || passed {
-		s.emit(now, Event{
-			Type:          EventLockAcquired,
-			Actor:         g.ID,
-			ActorInstance: o.instance,
-			Keys:          []string{p.Key()},
-			Paths:         []string{p.Display()},
-			Message:       fmt.Sprintf("%s took %s on %s: %s", s.who(l), p, branchLabel(branch), l.Intent),
-		})
-	}
 	if own == nil && len(overlapping) > 0 {
 		targets := []GuestID{g.ID}
 		var others []string
@@ -286,7 +291,25 @@ func (s *State) take(now time.Time, g *Guest, p pathkey.Ref, branch string, own 
 		s.emit(now, Event{Type: EventOverlapWarning, Targets: targets, Keys: []string{p.Key()}, Paths: []string{p.Display()}, Message: msg})
 		warnings = append(warnings, msg)
 	}
-	return l, warnings
+	return l, own == nil || passed, warnings
+}
+
+// announce tells the others which files one call gave an agent, in one event for
+// each purpose: a claim can name dozens, and a reader sees only so many events.
+func (s *State) announce(now time.Time, taken []*Lease) {
+	files := map[string][]pathkey.Ref{}
+	for _, l := range taken {
+		files[l.Intent] = append(files[l.Intent], l.Path)
+	}
+	for _, intent := range slices.Sorted(maps.Keys(files)) {
+		l := taken[0] // the holder and the branch are those of the call
+		s.emitAbout(now, files[intent], Event{
+			Type:          EventLockAcquired,
+			Actor:         l.Owner,
+			ActorInstance: l.Instance,
+			Message:       fmt.Sprintf("%s took %s on %s: %s", s.who(l), fileList(files[intent]), branchLabel(l.Branch), intent),
+		})
+	}
 }
 
 func (s *State) attachSession(now time.Time, g *Guest, l *Lease, sid SessionID, inst InstanceID, agent string) []string {
@@ -301,9 +324,8 @@ func (s *State) attachSession(now time.Time, g *Guest, l *Lease, sid SessionID, 
 			break
 		}
 	}
-	// A shell diff also lists what another agent in the clone edited meanwhile.
-	// Attached to that agent's lease, this session would keep it held after
-	// its agent is gone.
+	// Attached to another agent's lease, this session would keep it held after
+	// that agent is gone.
 	if !heldByOtherAgent(l, own.Instance) {
 		l.Sessions[sid] = struct{}{}
 	}

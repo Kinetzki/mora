@@ -9,7 +9,6 @@ import (
 	"os/exec"
 	"path/filepath"
 	"slices"
-	"strings"
 	"time"
 
 	"mora/internal/client"
@@ -25,12 +24,10 @@ const hubStartTimeout = 30 * time.Second
 // commands. Claiming the host's modified files, the banner and agent wiring
 // happen here, in the user's terminal; the hub's own output goes to a log file.
 func hostInBackground(ctx context.Context, env *Env, repo *gitx.Repo, args []string, agents, claudeMCP string, noRehydrate bool) error {
-	dir := filepath.Join(env.Home, "hubs")
-	if err := os.MkdirAll(dir, 0o700); err != nil {
+	logPath, readyPath := hubFile(env, repo.Root, ".log"), hubFile(env, repo.Root, ".ready")
+	if err := os.MkdirAll(filepath.Dir(logPath), 0o700); err != nil {
 		return err
 	}
-	base := strings.TrimSuffix(filepath.Base(client.ForRoot(env.Home, repo.Root).Path()), ".json") // one hub per clone
-	logPath, readyPath := filepath.Join(dir, base+".log"), filepath.Join(dir, base+".ready")
 	os.Remove(readyPath)
 
 	start := env.StartHub
@@ -64,6 +61,7 @@ func hostInBackground(ctx context.Context, env *Env, repo *gitx.Repo, args []str
 	printf(env, "  Follow activity:  %s\n", s.cyan("mora watch"))
 	printf(env, "  See the board:    %s\n", s.cyan("mora status"))
 	printf(env, "  End the session:  %s\n", s.cyan("mora end"))
+	printf(env, "  Restart the hub:  %s\n", s.cyan("mora restart")+s.dim(", after an update for example; it keeps everything"))
 	printf(env, "  Hub log:          %s\n", s.dim(logPath))
 	return nil
 }

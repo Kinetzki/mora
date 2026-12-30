@@ -48,15 +48,43 @@ func runHost(ctx context.Context, env *Env, args []string) error {
 	idleTTL := fs.Duration("idle-ttl", state.DefaultConfig().ActiveTTL, "idle time before the files of an agent that is at work are let go")
 	parkedTTL := fs.Duration("parked-ttl", state.DefaultConfig().ParkedTTL, "how long uncommitted changes nobody is working on keep a file blocked for teammates")
 	agents := fs.String("agents", "auto", "agents to wire on this machine: auto, none, or a list like claude,codex")
-	noRehydrate := fs.Bool("no-rehydrate", false, "don't claim the files you already have modified")
+	noRehydrate := fs.Bool("no-rehydrate", false, "don't protect the files you already have modified")
 	claudeMCP := claudeMCPFlag(fs)
+	fresh := fs.Bool("new", false, "start a new session, even if the last one here never ended")
 	foreground := fs.Bool("foreground", false, "run the hub in this terminal until Ctrl+C, instead of in the background")
 	readyFile := fs.String("ready-file", "", "internal: where a background hub reports that it is up")
 	if _, err := parseFlags(fs, args); err != nil {
 		return err
 	}
+	repo, _, err := openRepo(env)
+	if err != nil {
+		return err
+	}
+	if err := refuseIfJoined(ctx, env, repo); err != nil {
+		return err
+	}
+	var last *savedSession
+	if !*fresh {
+		if last, err = loadSavedSession(env, repo.Root); err != nil {
+			warnf(env, "mora: can't go on with the last session here (%v), so this starts a new one\n", err)
+		}
+	}
 	portPicked := false
-	fs.Visit(func(f *flag.Flag) { portPicked = portPicked || f.Name == "port" })
+	seesPort := func(f *flag.Flag) { portPicked = portPicked || f.Name == "port" }
+	fs.Visit(seesPort)
+	if last != nil { // as it was started, but for what is said anew
+		portNow := portPicked
+		for _, given := range [][]string{last.Args, args} {
+			if _, err := parseFlags(fs, given); err != nil {
+				return err
+			}
+		}
+		// The links and everyone's clone name the port it had, so that is the one
+		// to try first unless another is asked for now.
+		if fs.Visit(seesPort); !portNow && (!portPicked || *port == 0) {
+			*port, portPicked = last.Port, false
+		}
+	}
 	if err := checkClaudeMCP(*claudeMCP); err != nil {
 		return err
 	}
@@ -70,10 +98,6 @@ func runHost(ctx context.Context, env *Env, args []string) error {
 	}
 	cfg.ActiveTTL, cfg.ParkedTTL = *idleTTL, *parkedTTL
 
-	repo, _, err := openRepo(env)
-	if err != nil {
-		return err
-	}
 	if !repo.HasCommits() {
 		return errNoCommitsHost
 	}
@@ -86,9 +110,6 @@ func runHost(ctx context.Context, env *Env, args []string) error {
 		return err
 	}
 	cfg.Shared = shared
-	if err := refuseIfJoined(ctx, env, repo); err != nil {
-		return err
-	}
 	if *name == "" {
 		*name = defaultName(repo)
 	}
@@ -114,12 +135,31 @@ func runHost(ctx context.Context, env *Env, args []string) error {
 	actualPort := listeners[0].Addr().(*net.TCPAddr).Port
 
 	publicURL := fmt.Sprintf("http://%s:%d", ip, actualPort)
-	h := hub.New(hub.Config{State: cfg, RepoFingerprint: fingerprint, IntegrationBranch: *integration, PublicURL: publicURL,
-		Now: func() time.Time { return env.Now().Round(0) }})
-	token, err := h.AddHost(*name, repo.Root)
-	if err != nil {
-		closeAll(listeners)
-		return err
+	hubConfig := hub.Config{State: cfg, RepoFingerprint: fingerprint, IntegrationBranch: *integration, PublicURL: publicURL, Version: Version,
+		Now: func() time.Time { return env.Now().Round(0) }}
+	var h *hub.Hub
+	var token string
+	moved := false
+	if last != nil {
+		if h, moved, err = hub.Load(hubConfig, last.Hub); err != nil {
+			warnf(env, "mora: can't go on with the last session here (%v), so this starts a new one\n", err)
+			h, last = nil, nil
+		}
+	}
+	if last != nil {
+		if before, err := client.Find(env.Home, repo.Root); err == nil {
+			token = before.Token
+		}
+		token, *name = h.HostToken(token), h.HostName()
+		if env.AgentAlive != nil {
+			h.EndHostAgents(func(id string) bool { return !env.AgentAlive(id) })
+		}
+	} else {
+		h = hub.New(hubConfig)
+		if token, err = h.AddHost(*name, repo.Root); err != nil {
+			closeAll(listeners)
+			return err
+		}
 	}
 	srv := &http.Server{Handler: h.Handler(), ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 15 * time.Second, WriteTimeout: 30 * time.Second, IdleTimeout: time.Minute}
 	for _, ln := range listeners {
@@ -141,8 +181,10 @@ func runHost(ctx context.Context, env *Env, args []string) error {
 		SessionID: h.SessionID(), Name: *name, Root: repo.Root,
 		PublicURL: publicURL, LocalPort: actualPort, LAN: !ip.IsLoopback(),
 		CrossBranch: cfg.CrossBranch.String(), Integration: *integration, Shared: ownShared,
-		InviteURL: h.InviteURL(code), InviteExpires: expires,
+		InviteURL: h.InviteURL(code), InviteExpires: expires, WentOn: last != nil, Moved: moved,
 	}
+	saver := &sessionSaver{env: env, h: h, path: hubFile(env, repo.Root, ".session.json"), keep: savedSession{Args: flagsGiven(fs), Port: actualPort}}
+	saver.save()
 	if *readyFile != "" {
 		// A background hub: the mora host that started it does the rest, in
 		// the user's terminal.
@@ -161,6 +203,8 @@ func runHost(ctx context.Context, env *Env, args []string) error {
 	sweepCtx, stopSweep := context.WithCancel(ctx)
 	defer stopSweep()
 	go h.Sweep(sweepCtx, 5*time.Second)
+	saved := make(chan struct{})
+	go func() { defer close(saved); saver.run(sweepCtx) }()
 
 	_, seen := h.ConsoleFeed(0) // the banner already covers what happened so far
 	printNew := func() {
@@ -172,6 +216,7 @@ func runHost(ctx context.Context, env *Env, args []string) error {
 	}
 	tick := time.NewTicker(time.Second)
 	defer tick.Stop()
+	goesOn := false
 wait:
 	for {
 		select {
@@ -179,15 +224,28 @@ wait:
 			break wait
 		case <-h.Done():
 			break wait
+		case <-h.Stopped():
+			goesOn = true
+			break wait
 		case <-tick.C:
 			printNew()
 		}
 	}
-	h.End()
+	if !goesOn {
+		h.End()
+	}
 	printNew()
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	_ = srv.Shutdown(shutdownCtx) // in-flight requests get 410; nothing else to do on error
+	_ = srv.Shutdown(shutdownCtx) // in-flight requests of an ended session get 410; nothing else to do on error
+	stopSweep()
+	<-saved
+	if goesOn {
+		saver.handOver()
+		printf(env, "This hub stopped so that another can go on with the session.\n")
+		return nil
+	}
+	dropSavedSession(env, repo.Root)
 	if err := sess.Remove(); err != nil {
 		warnf(env, "couldn't remove the session file %s: %v\n", sess.Path(), err)
 	}
@@ -209,11 +267,19 @@ type hostInfo struct {
 	Shared        int       `json:"shared"` // how many patterns .mora.json added
 	InviteURL     string    `json:"inviteUrl"`
 	InviteExpires time.Time `json:"inviteExpires"`
+	WentOn        bool      `json:"wentOn"` // with the session that was here before
+	Moved         bool      `json:"moved"`  // to another address than that one had
 }
 
 func printHostBanner(env *Env, info hostInfo) {
 	s := env.out()
 	printf(env, "%s\n", s.green("mora session "+info.SessionID+" is running."))
+	if info.WentOn {
+		printf(env, "  It goes on where it was: people, files, tasks, roles, turns and messages are kept.\n")
+	}
+	if info.Moved {
+		printf(env, "  %s\n", s.yellow("Its address changed, so teammates have to join again with the link below."))
+	}
 	printf(env, "  Host:          %s (%s)\n", s.bold(info.Name), info.Root)
 	printf(env, "  Listening on:  %s", info.PublicURL)
 	if info.LAN {
@@ -331,7 +397,7 @@ func refuseIfJoined(ctx context.Context, env *Env, repo *gitx.Repo) error {
 		return nil
 	}
 	if sess.Host {
-		return fmt.Errorf("this clone is already hosting session %s; end it first with mora end", st.SessionID)
+		return fmt.Errorf("this clone is already hosting session %s. To restart its hub and keep everything: mora restart. To end it for everyone: mora end", st.SessionID)
 	}
 	return fmt.Errorf("this clone already joined session %s hosted by %s; run mora leave first", st.SessionID, st.HostName)
 }
@@ -340,7 +406,7 @@ func runJoin(ctx context.Context, env *Env, args []string) error {
 	fs := newFlags(env, "join", "<invite-link> [flags]")
 	name := fs.String("name", "", "your display name (default: git user.name)")
 	agents := fs.String("agents", "auto", "agents to wire: auto, none, or a list like claude,codex")
-	noRehydrate := fs.Bool("no-rehydrate", false, "don't claim the files you already have modified")
+	noRehydrate := fs.Bool("no-rehydrate", false, "don't protect the files you already have modified")
 	claudeMCP := claudeMCPFlag(fs)
 	pos, err := parseFlags(fs, args)
 	if err != nil {
@@ -390,6 +456,7 @@ func runJoin(ctx context.Context, env *Env, args []string) error {
 	if err := sess.Save(); err != nil {
 		return err
 	}
+	dropSavedSession(env, repo.Root) // one hosted here before is over with this
 	printf(env, "%s hosted by %s as %s.\n", env.out().green("Joined session "+resp.SessionID), env.out().bold(resp.HostName), env.out().bold(resp.Name))
 	printf(env, "Cross-branch edits: %s. Integration branch: %s.\n", resp.CrossBranch, resp.IntegrationBranch)
 
@@ -456,7 +523,7 @@ func rehydrate(ctx context.Context, env *Env, sess *client.Session, repo *gitx.R
 	if err == nil && claimed+conflicts == 0 {
 		return true
 	}
-	printf(env, "Claimed %d file(s) you already have modified.", claimed)
+	printf(env, "%d file(s) you already have modified are off limits to teammates until you commit them.", claimed)
 	if conflicts > 0 {
 		printf(env, " %d conflict(s) above: coordinate with the holder before continuing.", conflicts)
 	}
@@ -516,7 +583,7 @@ func runEnd(ctx context.Context, env *Env, args []string) error {
 	if _, err := parseFlags(newFlags(env, "end", ""), args); err != nil {
 		return err
 	}
-	sess, _, _, err := joined(env)
+	sess, repo, _, err := joined(env)
 	if err != nil {
 		return err
 	}
@@ -528,6 +595,7 @@ func runEnd(ctx context.Context, env *Env, args []string) error {
 		// Another project's hub may have its port by now, and doesn't know
 		// this token. A hub that is slow, or a request cut short by Ctrl+C,
 		// keeps the file: removing it would leave a running hub nothing can stop.
+		dropSavedSession(env, repo.Root)
 		if err := sess.Remove(); err != nil {
 			return err
 		}

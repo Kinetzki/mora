@@ -3,7 +3,9 @@ package hub
 import (
 	"fmt"
 	"net/http"
+	"strconv"
 	"strings"
+	"time"
 
 	"mora/internal/api"
 	"mora/internal/pathkey"
@@ -53,7 +55,7 @@ func (h *Hub) handleHook(_ http.ResponseWriter, r *http.Request, m *member) (any
 		}
 		// A conversation that goes on (resumed, compacted) gets what it hasn't
 		// read yet; for a new one this opens its channel, with nothing unread.
-		unread := noticesText(h.notices(m, channel, inst, nil, false, 10))
+		unread := noticesText(h.toNotices(h.news(m, state.NoticeQuery{Instance: inst, Channel: channel, Limit: 10, Except: onBoard})))
 		brief := briefing(h.status(m, 0), h.othersRecordsFor(m, req.Dirty), h.st.InstanceLabel(m.id, inst))
 		// The board can be long, and Cursor's adapter cuts long text at the end:
 		// what won't be said again comes first.
@@ -63,26 +65,26 @@ func (h *Hub) handleHook(_ http.ResponseWriter, r *http.Request, m *member) (any
 		if err := h.st.StartSession(now, m.id, sid, inst, req.Agent, req.Branch); err != nil {
 			return nil, err
 		}
+		typed := req.Source != api.SourceWake
 		return api.HookResponse{Context: joinText(
 			letGoText(h.st.TakeLetGo(now, m.id, sid)),
-			noticesText(h.notices(m, channel, inst, nil, false, 10)),
-			h.saidOnce(m, inst, req.Source != api.SourceWake))}, nil
+			h.promptNews(m, channel, inst, typed),
+			h.saidOnce(m, inst, typed))}, nil
 	case "pre-edit":
 		return h.preEdit(m, req, inst)
 	case "post-edit":
+		if req.Session == "" { // mora join reports what was modified before; no agent reads this
+			return h.found(m, req, "", 0)
+		}
 		resp, err := h.reportEdits(m, req, inst)
-		if err == nil && req.Session != "" { // mora join's own report has no agent reading it
+		if err == nil {
 			resp.Context = joinText(resp.Context, h.saidOnce(m, inst, false))
 		}
 		return resp, err
 	case "shell-diff":
-		// A shell diff sees the whole clone, other agents' edits included, so
-		// it reports for the developer rather than for this agent. It may also
-		// come from a subagent, so what is said once isn't said here: it has to
-		// reach the main conversation.
-		resp, err := h.reportEdits(m, req, "")
-		resp.Context = joinText(h.readOnlyShellText(m, req), resp.Context)
-		return resp, err
+		// It may come from a subagent, so what is said once isn't said here: it
+		// has to reach the main conversation.
+		return h.found(m, req, inst, ranFor(r.Header))
 	case "stop":
 		if err := h.snapshot(m, req); err != nil || req.Source != api.SourceFinished {
 			return api.HookResponse{}, err
@@ -95,6 +97,35 @@ func (h *Hub) handleHook(_ http.ResponseWriter, r *http.Request, m *member) (any
 	}
 }
 
+// promptNews is what happened since an agent's last prompt. Few sessions look at
+// the board by themselves, so it names what the others work on whenever that
+// changed. When the user typed the prompt, it also says what the others see this
+// session working on: what is asked for next is often something else.
+func (h *Hub) promptNews(m *member, channel string, inst state.InstanceID, typed bool) string {
+	news := h.news(m, state.NoticeQuery{Instance: inst, Channel: channel, Limit: 10, Except: []state.EventType{state.EventTaskStarted}})
+	var own, others string
+	if typed {
+		own = h.askForTask(m, inst)
+		if task := h.st.TaskOf(m.id, inst); task != "" {
+			own = "mora: the others see this session working on " + quote(task) + ". If your user asks for something else now, call start_task before you begin."
+		}
+	}
+	if news.Except {
+		others = newTasksText(h.status(m, 0), h.st.InstanceLabel(m.id, inst))
+	}
+	return joinText(own, others, noticesText(h.toNotices(news)))
+}
+
+// askForTask reminds an agent that hasn't said what it is working on. A task in
+// the user's own name may be its: not every connection can name its agent, and
+// Cursor's can't.
+func (h *Hub) askForTask(m *member, inst state.InstanceID) string {
+	if h.st.TaskOf(m.id, inst) != "" || h.st.TaskOf(m.id, "") != "" {
+		return ""
+	}
+	return "mora: " + noTaskText
+}
+
 // instanceOf reads the running agent a call comes from. A malformed value is
 // ignored, so the call acts for the developer as it did before agents were
 // told apart, instead of failing.
@@ -103,6 +134,16 @@ func instanceOf(header http.Header) state.InstanceID {
 		return id
 	}
 	return ""
+}
+
+// ranFor reads how long the shell command behind a call ran. An older mora
+// doesn't say, and then anything recent may have changed the files.
+func ranFor(header http.Header) time.Duration {
+	ms, err := strconv.ParseInt(header.Get(api.RanHeader), 10, 64)
+	if err != nil || ms < 0 || ms > (24*time.Hour).Milliseconds() {
+		return 15 * time.Minute
+	}
+	return time.Duration(ms) * time.Millisecond
 }
 
 func (h *Hub) preEdit(m *member, req api.HookRequest, inst state.InstanceID) (api.HookResponse, error) {
@@ -130,7 +171,7 @@ func (h *Hub) preEdit(m *member, req api.HookRequest, inst state.InstanceID) (ap
 		return api.HookResponse{Deny: true, Reason: joinText(denyReason(results), unusable, h.saidOnce(m, inst, false)), Paths: results}, nil
 	}
 	notices := h.notices(m, sessionChannel(req.Session), inst, paths, true, 5)
-	return api.HookResponse{Context: joinText(warningsText(results), unusable, noticesText(notices), h.saidOnce(m, inst, false)), Paths: results}, nil
+	return api.HookResponse{Context: joinText(warningsText(results), unusable, h.askForTask(m, inst), noticesText(notices), h.saidOnce(m, inst, false)), Paths: results}, nil
 }
 
 // saidOnce tells the agent inst who waits for files it holds, and gives it the
@@ -160,6 +201,39 @@ func (h *Hub) reportEdits(m *member, req api.HookRequest, inst state.InstanceID)
 		return api.HookResponse{}, err
 	}
 	results := toPathResults(res)
+	return api.HookResponse{Context: joinText(conflictText(results, true), warningsText(results), unusable), Paths: results}, nil
+}
+
+// found reports files that changed with no edit tool saying who did it: while
+// the agent inst ran a shell command for ran, or before anyone looked.
+func (h *Hub) found(m *member, req api.HookRequest, inst state.InstanceID, ran time.Duration) (api.HookResponse, error) {
+	paths, unusable := m.usablePaths(req.Paths)
+	if len(paths) == 0 {
+		return api.HookResponse{Context: unusable}, nil
+	}
+	res, err := h.st.ReportFound(h.cfg.Now(), state.FoundReport{
+		Guest:    m.id,
+		Session:  state.SessionID(req.Session),
+		Instance: inst,
+		Ran:      ran,
+		Agent:    req.Agent,
+		Branch:   req.Branch,
+		Paths:    paths,
+	})
+	if err != nil {
+		return api.HookResponse{}, err
+	}
+	results := toPathResults(res.Paths)
+	readOnly := ""
+	if res.Sure {
+		readOnly = h.readOnlyShellText(m, state.SessionID(req.Session), paths)
+	}
+	return api.HookResponse{Context: joinText(readOnly, conflictText(results, res.Sure), warningsText(results), askText(displays(res.Ask)), unusable), Paths: results}, nil
+}
+
+// conflictText names the files someone else holds that changed here. byYou says
+// that the agent reading it changed them, as far as mora can tell.
+func conflictText(results []api.PathResult, byYou bool) string {
 	var conflicts []string
 	for _, pr := range results {
 		if pr.Outcome != "conflict" {
@@ -169,12 +243,24 @@ func (h *Hub) reportEdits(m *member, req api.HookRequest, inst state.InstanceID)
 			conflicts = append(conflicts, "- "+holderLine(pr.Path, hd))
 		}
 	}
-	text := warningsText(results)
-	if len(conflicts) > 0 {
-		text = joinText("mora CONFLICT: you modified files that a teammate, or another agent working in this clone, holds. Revert your changes to them, or stop and tell the user so they can coordinate:\n"+
-			strings.Join(conflicts, "\n"), text)
+	if len(conflicts) == 0 {
+		return ""
 	}
-	return api.HookResponse{Context: joinText(text, unusable), Paths: results}, nil
+	head := "mora CONFLICT: you modified files that a teammate, or another agent working in this clone, holds. Revert your changes to them, or stop and tell the user so they can coordinate:\n"
+	if !byYou {
+		head = "mora CONFLICT: files that a teammate holds were changed in this clone. If you changed them, revert that, or stop and tell the user so they can coordinate:\n"
+	}
+	return head + strings.Join(conflicts, "\n")
+}
+
+// askText has the agent say whether its shell command changed files that
+// another session may have changed just as well.
+func askText(files []string) string {
+	if len(files) == 0 {
+		return ""
+	}
+	return "mora: these files changed while your command ran, and mora can't tell which of your user's sessions changed them: " + listed(files, 10) +
+		". If your command did, call claim_scope for them. If not, leave them alone."
 }
 
 // snapshot reports which files are modified in the guest's clone. Paths the

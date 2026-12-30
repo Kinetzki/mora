@@ -60,6 +60,7 @@ func (s *State) RemoveGuest(now time.Time, id GuestID, reason string) error {
 	maps.DeleteFunc(s.tasks, func(k instanceKey, _ *Task) bool { return k.guest == id })
 	maps.DeleteFunc(s.roles, func(k instanceKey, _ *Role) bool { return k.guest == id })
 	maps.DeleteFunc(s.released, func(k instanceKey, _ []string) bool { return k.guest == id })
+	maps.DeleteFunc(s.lanes, func(k laneKey, _ *lane) bool { return k.guest == id })
 	maps.DeleteFunc(s.cursors, func(k cursorKey, _ uint64) bool { return k.guest == id })
 	delete(s.plans, id)
 	delete(s.inbox, id)
@@ -117,8 +118,8 @@ func (s *State) StartSession(now time.Time, guest GuestID, id SessionID, inst In
 // over to that process. Closing a window and resuming its conversation keeps
 // the session id but makes a new running agent, which would otherwise be
 // blocked by its own files until they idled out. It moves the leases, the task,
-// the role, the waits and the unread messages of the agent the session last ran
-// in, unless that agent has another live conversation: then it is still at work
+// the role, the waits, the turns and the unread messages of the agent the session
+// last ran in, unless that agent has another live conversation: then it is still at work
 // and keeps them. Call it when a conversation starts, before StartSession
 // records where it runs now.
 func (s *State) ResumeSession(now time.Time, guest GuestID, id SessionID, inst InstanceID) error {
@@ -171,15 +172,22 @@ func (s *State) ResumeSession(now time.Time, guest GuestID, id SessionID, inst I
 			l.to = to.id
 		}
 	}
+	for _, k := range s.lanesOf(guest) {
+		for _, u := range s.lanes[k].queue {
+			if u.by == from.id {
+				u.by = to.id
+			}
+		}
+	}
 	return nil
 }
 
 // AgentActive renews every lease one running agent holds whenever it shows
 // a sign of work, so a long task keeps all of its files rather than only the
 // one it touched last. The agent is named by inst; when its process couldn't
-// be told, by its hook session sid. A lease no agent is named on, such as one
-// a shell diff took, also follows the session attached to it: otherwise it
-// would idle out under an agent that is working. Parked leases stay parked: the agent
+// be told, by its hook session sid. A lease no agent is named on, because the
+// hook that took it couldn't tell, also follows the session attached to it:
+// otherwise it would idle out under an agent that is working. Parked leases stay parked: the agent
 // picks each one up again by touching it, so the lease age limit still holds.
 // Hooks and claims count as work; check_workspace_intents doesn't, so an
 // agent stuck polling the board still lets its files go. The agent's declared
@@ -192,7 +200,7 @@ func (s *State) AgentActive(now time.Time, guest GuestID, inst InstanceID, sid S
 	if !validInstanceID(inst) || (sid != "" && !validSessionID(sid)) {
 		return fmt.Errorf("%w: bad agent instance or session id", ErrInvalidRequest)
 	}
-	s.wake(guest, inst, sid)
+	s.wake(now, guest, inst, sid)
 	if t := s.tasks[instanceKey{guest, inst}]; t != nil {
 		t.Deadline = now.Add(s.cfg.MaxAge)
 	}
@@ -205,30 +213,40 @@ func (s *State) AgentActive(now time.Time, guest GuestID, inst InstanceID, sid S
 			s.renew(now, l)
 		}
 	}
+	for _, k := range s.lanesOf(guest) {
+		for _, u := range s.lanes[k].queue {
+			if u.hold && u.begun && u.by == inst {
+				u.seen = now
+			}
+		}
+	}
 	return nil
 }
 
 // wake notes that the conversation sid is at work. A tool call names none: it
 // comes from one that is at work or, when none of the agent's is, from any.
-func (s *State) wake(guest GuestID, inst InstanceID, sid SessionID) {
+func (s *State) wake(now time.Time, guest GuestID, inst InstanceID, sid SessionID) {
 	if sess := s.sessions[sessionKey{guest, sid}]; sess != nil {
-		sess.restedAt = time.Time{}
+		sess.restedAt, sess.seen = time.Time{}, now
 	}
 	if sid != "" || inst == "" {
 		return
 	}
-	var resting []*Session
+	var atWork, resting []*Session
 	for k, sess := range s.sessions {
 		switch {
 		case k.guest != guest || sess.Instance != inst || !sess.live():
 		case sess.restedAt.IsZero():
-			return
+			atWork = append(atWork, sess)
 		default:
 			resting = append(resting, sess)
 		}
 	}
-	for _, sess := range resting {
-		sess.restedAt = time.Time{}
+	if len(atWork) == 0 {
+		atWork = resting
+	}
+	for _, sess := range atWork {
+		sess.restedAt, sess.seen = time.Time{}, now
 	}
 }
 
@@ -297,7 +315,7 @@ func (s *State) ensureSession(now time.Time, g *Guest, id SessionID, inst Instan
 		sess = &Session{Guest: g.ID, ID: id}
 		s.sessions[k] = sess
 	}
-	sess.EndedAt = time.Time{}
+	sess.EndedAt, sess.seen = time.Time{}, now
 	if agent != "" {
 		sess.Agent = agent
 	}

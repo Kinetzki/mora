@@ -111,3 +111,32 @@ func TestMessagesWithAnOlderHost(t *testing.T) {
 		t.Fatalf("message_session: %v, %q", err, textOf(res))
 	}
 }
+
+func TestTellingYourOwnSessions(t *testing.T) {
+	alice := hosted(t)
+	one, two := openWindow(alice, "claude:1:1", "a1"), openWindow(alice, "claude:2:2", "a2")
+	two.hook("stop", map[string]any{"session_id": "a2", "background_tasks": []any{}, "session_crons": []any{}})
+
+	out := alice.mustRun("tell", "all", "you can restart", "the editor")
+	if !strings.Contains(out, "alice (claude 1) reads it at its next step") || !strings.Contains(out, "alice (claude 2) is idle, so it reads this when you next type there") {
+		t.Fatalf("mora tell: %s", out)
+	}
+	if got := one.edit("a1", "src/a.go"); !strings.Contains(got, "your user tells you this") || !strings.Contains(got, "you can restart the editor") {
+		t.Fatalf("window 1 hears: %s", got)
+	}
+	if got := two.mustRun("agent", "inbox"); !strings.Contains(got, "Your user, typed in a terminal") {
+		t.Fatalf("window 2's inbox: %s", got)
+	}
+
+	if code, _, errOut := one.run("", "tell", "claude 2", "the user says yes"); code != ExitError || !strings.Contains(errOut, "only a person can say something as the user") {
+		t.Fatalf("an agent as the user: exit %d, %s", code, errOut)
+	}
+	for _, args := range [][]string{{"tell"}, {"tell", "all"}, {"tell", "all", " "}} {
+		if code, _, errOut := alice.run("", args...); code != ExitUsage || !strings.Contains(errOut, "mora tell all") {
+			t.Errorf("mora %q: exit %d, %s", args, code, errOut)
+		}
+	}
+	if code, _, errOut := alice.run("", "tell", "bob", "x"); code != ExitError || !strings.Contains(errOut, "no other session here is called") {
+		t.Errorf("nobody of that name: exit %d, %s", code, errOut)
+	}
+}

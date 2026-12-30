@@ -25,8 +25,8 @@ func sampleStatus() api.StatusResponse {
 
 func TestStatusColorsKeepColumnsAligned(t *testing.T) {
 	var plain, colored bytes.Buffer
-	renderStatus(&Env{Stdout: &plain}, sampleStatus())
-	renderStatus(&Env{Stdout: &colored, Color: true}, sampleStatus())
+	renderStatus(&Env{Stdout: &plain}, sampleStatus(), nil)
+	renderStatus(&Env{Stdout: &colored, Color: true}, sampleStatus(), nil)
 
 	if strings.Contains(plain.String(), "\x1b[") {
 		t.Fatalf("colour without a terminal:\n%q", plain.String())
@@ -53,6 +53,19 @@ func TestStatusColorsKeepColumnsAligned(t *testing.T) {
 	}
 }
 
+func TestStatusShowsWhoIsAtRest(t *testing.T) {
+	var out bytes.Buffer
+	st := sampleStatus()
+	st.Tasks = []api.Task{
+		{Name: "alice", Instance: "claude 1", Task: "invite expiry", ForSecs: 7200, IdleSecs: 2400},
+		{Name: "bob", Task: "docs", ForSecs: 60},
+	}
+	renderStatus(&Env{Stdout: &out}, st, nil)
+	if want := "Working on:\n  alice (claude 1)  invite expiry  2h00m, idle for 40m\n  bob               docs           1m\n"; !strings.Contains(out.String(), want) {
+		t.Fatalf("status:\n%s\nwant in it:\n%s", out.String(), want)
+	}
+}
+
 func TestStatusGroupsWhatNobodyWorksOn(t *testing.T) {
 	left := func(path, name, instance string, waiting int, secs int64) api.Lease {
 		return api.Lease{Path: path, Name: name, Instance: instance, Branch: "main", Edited: true, Parked: true, Waiting: waiting, LeftSecs: secs}
@@ -61,7 +74,7 @@ func TestStatusGroupsWhatNobodyWorksOn(t *testing.T) {
 		var out bytes.Buffer
 		st := sampleStatus()
 		st.Leases = leases
-		renderStatus(&Env{Stdout: &out}, st)
+		renderStatus(&Env{Stdout: &out}, st, nil)
 		_, files, _ := strings.Cut(out.String(), "\n\n") // what follows the people
 		return files
 	}

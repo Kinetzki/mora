@@ -43,6 +43,19 @@ func (r Ref) IsZero() bool { return r.key == "" }
 
 func (r Ref) String() string { return r.display }
 
+// MarshalText writes the path as people see it.
+func (r Ref) MarshalText() ([]byte, error) { return []byte(r.display), nil }
+
+// UnmarshalText reads a path as Parse does, and refuses what Parse refuses.
+func (r *Ref) UnmarshalText(text []byte) error {
+	ref, err := Parse(string(text))
+	if err != nil {
+		return err
+	}
+	*r = ref
+	return nil
+}
+
 // Parse validates a repo-relative, slash-separated path and returns its Ref.
 func Parse(p string) (Ref, error) {
 	if reason := problem(p); reason != "" {

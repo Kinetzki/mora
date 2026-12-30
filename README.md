@@ -15,7 +15,7 @@ mora gives everyone's agents a shared view of who is changing what:
 - **Parallel agents.** Two agents in your own clone, such as two Claude Code windows, are kept apart the same way.
 - **Lockfiles don't lock.** `go.sum`, `package-lock.json` and generated files never block anyone; teammates are told when one changes.
 
-One developer **hosts** a small coordination server (the *hub*) on their machine, and teammates **join** with an invite link. There is no cloud service, account or database: the hub keeps everything in memory for the length of the session.
+One developer **hosts** a small coordination server (the *hub*) on their machine, and teammates **join** with an invite link. There is no cloud service, account or database: the hub keeps everything in memory, with a copy on the host's disk so that a session survives a restart.
 
 > **Status:** early and LAN-only. It works on Windows, macOS and Linux and is tested end to end, but it hasn't been used in production yet.
 
@@ -59,7 +59,7 @@ Three things tie each clone to the hub:
 2. **Agent hooks** run before and after every edit. They deny an edit to a file someone else holds, and auto-claim a free file. They do this even if the agent never calls the tools.
 3. **Git hooks** report commits and pushes, so the next person learns whether they need to pull first. They warn but never block git.
 
-A fourth piece works even with no session: a short **rule file** in the clone tells each agent to work on one task per session and to keep file changes out of subagents. See [One task per session](#one-task-per-session).
+A fourth piece works even with no session: a short **rule file** in the clone tells each agent to go through mora for every task, to work on one task per session and to keep file changes out of subagents. See [One task per session](#one-task-per-session).
 
 People mostly watch: `mora status` shows the board, and the host can free stuck files or remove someone.
 
@@ -127,7 +127,7 @@ Each teammate, in their own clone of the same repository:
 mora init
 ```
 
-Pick **Join a teammate's session**, paste the link, and answer the same name and agent questions. Hosting and joining both claim any files you already have modified, so your work in progress is protected from the start.
+Pick **Join a teammate's session**, paste the link, and answer the same name and agent questions. Hosting and joining both protect the files you already have modified: teammates can't edit them until you commit. No session of yours is told that they are its work, and any of them can take one.
 
 mora refuses to join in these cases:
 - the link has expired or been revoked;
@@ -156,6 +156,7 @@ The host's options:
 | Flag | Default | Meaning |
 |---|---|---|
 | `--listen` | your LAN address | Address teammates connect to; `127.0.0.1` for this machine only |
+| `--new` | off | Start a new session, even if the last one here never ended |
 | `--port` | `7420`, or the next free one | The port to listen on. One you pick is never replaced: if it's taken, hosting stops. `0` picks any free port |
 | `--cross-branch` | `deny` | `deny` or `warn`, for files held on another branch |
 | `--integration` | the remote's default branch | The branch work merges into, used to tell when a change has landed |
@@ -165,13 +166,13 @@ The host's options:
 | `--agents` | `auto` | Agents to wire: `auto`, `none`, or a list like `claude,codex` |
 | `--foreground` | off | Keep the hub in this terminal, showing activity, until Ctrl+C |
 | `--claude-mcp` | the clone's current choice, else `project` | `project` (`.mcp.json`) or `local` (`claude mcp add`) |
-| `--no-rehydrate` | off | Don't claim the files you already have modified |
+| `--no-rehydrate` | off | Don't protect the files you already have modified |
 
 `mora join` takes `--name`, `--agents`, `--claude-mcp` and `--no-rehydrate`, with the same meanings.
 
 ### Upgrading
 
-Install the new version (`go install ./cmd/mora`), then run `mora install` for each agent you use, in each clone, and restart the agents. `mora doctor` says when a clone's hooks are from an older version: they still run, but can miss edits and warnings that newer ones cover.
+Install the new version (`go install ./cmd/mora`). If you host, run `mora restart`: the hub switches to it and keeps the session. Then run `mora install` for each agent you use, in each clone, and restart the agents. `mora doctor` says when a clone's hooks or rules are from an older version: they still work, but can miss edits, warnings and habits that newer ones cover.
 
 ### A brand-new repository
 
@@ -181,7 +182,7 @@ mora identifies a project by its first commit, so it can turn away someone who j
 
 ### What your agents do on their own
 
-- **At the start,** the agent calls `start_task` with one line on what the session is working on. Everyone sees it in `mora status`.
+- **At the start of every task,** the agent calls `start_task` with one line on what it is going to do. The answer tells it what the other sessions are working on and which files they hold, so it can plan around them. If one of them is already on the same thing, it tells you instead of doing it twice. Everyone sees the line in `mora status`.
 - **Before working on the task,** a well-behaved agent calls `claim_scope` with every file it will touch and a one-line intent. Claims are all-or-nothing.
 - **Before every edit,** the hook checks the file:
   - free: claimed automatically;
@@ -193,7 +194,7 @@ mora identifies a project by its first commit, so it can turn away someone who j
 - **When someone needs a file it holds,** the agent is told at its next edit or prompt who is waiting and for what: `bob (claude 1) needs src/api.go for: "pagination"`. It's asked to release the file as soon as it's done with it, even if the rest of its task isn't.
 - **When another session needs to know something,** the agent can leave it a [message](#messages-between-sessions).
 - **When it can't go on without a blocked file,** it can run `mora agent wait <file>` in the background. The command exits once the file is free, which wakes the agent to pick the task up again. Claude Code asks you before running it, as for any shell command, unless you allow it.
-- **Teammates' news** (claims, releases, conflicts, files freeing up) reaches the agent with your next prompt.
+- **With each of your prompts,** the agent hears what the others did since the last one: tasks they started, claims, releases, conflicts, files freeing up. It is also reminded of the task it declared, in case you ask for something else now.
 
 A blocked edit looks like this to the agent, and to you in its output:
 
@@ -207,7 +208,7 @@ again when it exits: mora agent wait src/api.go
 Exit code 0 means nothing blocks them any more: claim them, then edit.
 ```
 
-The MCP tools are `start_task`, `claim_scope`, `release_scope`, `check_workspace_intents` (the board), `broadcast_plan` (announce files you expect to touch, without claiming them), `message_session` (leave a message for another session) and `set_role` (what this session is for).
+The MCP tools are `start_task`, `claim_scope`, `release_scope`, `check_workspace_intents` (the board), `broadcast_plan` (announce files you expect to touch, without claiming them), `message_session` (leave a message for another session) and `set_role` (what this session is for). Claude Code makes an agent search for MCP tools before it can use them; mora has it load the five that every task needs from the start, all but `broadcast_plan` and `set_role`.
 
 ### Shared files
 
@@ -239,7 +240,7 @@ mora tells agents apart by their process: one Claude Code window, one Codex run,
   Finish by reporting the change you intended: which file, and what to change. The main conversation will make it.
   ```
 
-These rules reach the agent two ways: a rule file that `mora install` writes into the clone (see [What mora writes where](#what-mora-writes-where)), and the briefing at the start of each conversation in a session. The rule file applies even when no session is running.
+These rules, and the one to go through mora for every task, reach the agent two ways: a rule file that `mora install` writes into the clone (see [What mora writes where](#what-mora-writes-where)), and the briefing at the start of each conversation in a session. The rule file applies even when no session is running. The agent then tells you once that `mora init` starts one, and works without mora.
 
 ### Messages between sessions
 
@@ -258,6 +259,15 @@ answer gets none.
 - **Names** are the ones `mora status` shows: `bob (claude 1)`, or just `bob` when only one of Bob's sessions is open. Another window of your own is `claude 2`.
 - **Your sessions can send as many messages as they like.** One session can only leave another 5 *unread* ones; it can send more as soon as they are read. If two agents won't stop answering each other, tell one of them to stop.
 - **You can read along.** `mora watch` shows the messages your own sessions send and receive, and nobody else's.
+
+**Say it once yourself.** A session rightly doesn't take another session's word for it that you agreed to something. So tell them directly, from your own terminal:
+
+```
+mora tell all "you can restart the editor"      # every session you have open
+mora tell "test runner" "run everything now"    # or one, by its name or its role
+```
+
+They get it as your own word, first thing at their next step, and follow it like a prompt. An idle session reads it when you next type there, unless it has a role and waits for work: then it starts. `mora tell` says which is which. mora refuses it from an agent's shell, so no session can speak in your name. It reaches your own sessions only.
 
 ### Give a session a role
 
@@ -280,6 +290,34 @@ The agent records that role, and every other session sees it. From then on you c
   alice (claude 2)  test runner  waiting for work, watching       12m  runs go test
   alice (claude 3)  reviewer     not waiting for work, read-only  3m
 ```
+
+### Take turns on what only one can use
+
+Locks are for files. A build, the full test run, an open editor, a device or a graphics card can't be shared either. Name such a thing, and your sessions take turns on it:
+
+```
+mora turn rust -- cargo test --workspace
+```
+
+The command waits until nobody else has its turn on `rust`, runs, and passes the turn on when it ends, even if it crashes. Its input, output and exit code are its own. Any short name will do, as long as all sessions use the same one; agents see the names in use when they start.
+
+- **In line:** whoever asked first goes first. `--first` goes before everyone who waits without it.
+- **Without a single command**, as when an agent works in an open editor: `mora turn take editor "place the lights"`, and `mora turn end editor` when it is done. An agent's turn also ends 2 minutes after it finished its own work. You can end anyone's turn.
+- **One inside another is fine.** A command that already has the turn doesn't wait for itself, and mora refuses a wait that could never end.
+- **Never in the way.** Without a session, or while the hub is down, the command just runs.
+- **Only your own sessions.** Your teammates' machines have their own builds.
+- **Allow the whole command.** To Claude Code, `mora turn rust -- cargo test` is another command than `cargo test`, so it asks once more. Allow that line, not `mora turn` as a whole: anything can follow the `--`.
+
+`mora turn` lists who has which turn, who waits, how the last run ended, and what it ran on:
+
+```
+  rust  claude 2 runs "cargo clippy" (40s)
+      1. waits: claude 1 to run "cargo test --workspace", for 25s now
+      last run 12m ago by claude 5: "cargo test --workspace", ok, on 6692a0f with 3 uncommitted file(s)
+      changed since it began: src/board.rs
+```
+
+So a session can see that the tests passed, on which files, and whether that still holds, without asking the one that ran them. Your other sessions also hear when a run ends.
 
 ### Watching the session
 
@@ -311,7 +349,7 @@ The STATE column means:
 - **`editing`**: the holder has uncommitted changes.
 - **`(n waiting)`**: someone was denied the file and will be told when it frees up.
 
-The last list is what sessions left uncommitted when they finished. Your own sessions can take those files, because they work in the same folder and see the changes. Teammates' agents are denied them until you commit. `--json` names every file.
+The last list is what sessions left uncommitted when they finished, and changes mora can't tie to one session. Your own sessions can take those files, because they work in the same folder and see the changes. Teammates' agents are denied them until you commit. `--json` names every file.
 
 A person marked **`[no agent hooks yet]`** hasn't had a single agent hook call in. Their edits aren't protected; see [Troubleshooting](#troubleshooting).
 
@@ -321,6 +359,7 @@ Running two Claude Code windows (or Claude Code and Codex) in the same clone is 
 - A file one window holds is denied to the others.
 - `mora status` shows which window holds what, such as `alice (claude 2)`, and each window's own task.
 - Each window hears what the others do, and they can leave each other [messages](#messages-between-sessions).
+- A shell command can change files too. When only one window can have done it, the files are that window's. Otherwise mora asks the window whose command ran, protects the files meanwhile, and credits nobody.
 - One of them can work for the others, as your test runner for example: [give it a role](#give-a-session-a-role).
 
 You yourself are never blocked by your own agents: `mora agent` from a terminal and the git hooks act for you.
@@ -331,6 +370,7 @@ You yourself are never blocked by your own agents: `mora agent` from a terminal 
 |---|---|
 | `mora invite [--expires 2h] [--uses 5]` | You need another link; `--revoke <code>\|all` cancels links |
 | `mora unlock <files...>` | A file is stuck, say someone's laptop died with uncommitted changes in it |
+| `mora restart` | You installed a new version, or the hub died. A new hub goes on with the session: people, files, tasks, roles, turns, messages and links are kept, and nobody has to join again |
 | `mora kick <name>` | Someone left without `mora leave`, or shouldn't be in the session. Their files are released and every open invite link stops working, so they can't rejoin with the one they had; run `mora invite` for a new link |
 | `mora end` | The session is over for everyone. If the hub already died (say the machine restarted), it clears the leftover session |
 
@@ -388,11 +428,11 @@ Open Claude Code in each clone to see real agents coordinate. For Codex and Curs
 - **`.mora.json`** is yours, not mora's: mora only reads it. See [Shared files](#shared-files).
 - **The token never goes in the repository.** It lives in your mora state folder and in user-level agent configs only. The `.mcp.json` entry contains just the command `mora mcp`.
 - **Backups.** Before changing a config file you already had, mora saves a copy next to it once, as `<file>.mora-bak`. Files mora created itself get no backup. Writes replace the file in one step, so an interrupted one leaves the old file intact.
-- **Rule files** hold the [one-task rules](#one-task-per-session) and nothing else: no address, no token, and the same text in every clone. Commit them, and the rules apply for teammates before they join. In `AGENTS.md` mora owns only the block between its two marker comments; the rest of the file is yours.
+- **Rule files** say how to work through mora ([every task](#what-your-agents-do-on-their-own), [one per session](#one-task-per-session)) and hold nothing else: no address, no token, and the same text in every clone. Commit them, and the rules apply for teammates before they join. In `AGENTS.md` mora owns only the block between its two marker comments; the rest of the file is yours.
 - **Committing `.mcp.json`** gives teammates the Claude Code wiring for free. Anyone without `mora` on their PATH will see a failed `mora` server in `/mcp`, which is harmless.
 - **Removing it all:** `mora uninstall all` (or `claude`, `codex`, `cursor`, `git` one at a time).
 
-mora's own state lives in `~/.mora` (`%USERPROFILE%\.mora` on Windows): one session file per clone, a list of files edited while the hub was unreachable (claimed once it answers again), the background hub's log in `hubs/`, and short-lived shell snapshots. Set `MORA_HOME` to move it, but set it where your agents run too, not just in one terminal. Otherwise their hooks won't find the session.
+mora's own state lives in `~/.mora` (`%USERPROFILE%\.mora` on Windows): one session file per clone, a list of files edited while the hub was unreachable (protected once it answers again), short-lived shell snapshots, what each [lane's](#take-turns-on-what-only-one-can-use) last run began with in `lanes/`, and in `hubs/` the background hub's log and its session. That session file lets a hub go on after a restart; it holds messages, tasks, file names and command lines, and only hashes of tokens and links. `mora end` deletes it. Set `MORA_HOME` to move it, but set it where your agents run too, not just in one terminal. Otherwise their hooks won't find the session.
 
 Output is coloured when it goes to a terminal. Set `NO_COLOR=1` to turn colour off, including in `mora init`'s menus; piped output and `--json` are always plain.
 
@@ -416,7 +456,7 @@ Output is coloured when it goes to a terminal. Set `NO_COLOR=1` to turn colour o
   - Across branches, the host chooses `deny` (the default) or `warn`.
 - **Fetch, never pull.** Before an agent edits a file a teammate changed, mora fetches that teammate's branch, which doesn't touch your files. It then tells the agent exactly what to do: `git pull --rebase`, merge, or wait because the teammate hasn't pushed yet.
 - **If the hub is down, agents keep working.** Edits go ahead with a warning and are claimed again when the hub is back.
-- **Restarting the host starts a new session.** Everyone runs `mora join` with the new link, and their modified files are claimed again automatically.
+- **A session ends only with `mora end`.** After `mora restart`, a crash or a reboot, `mora host` or `mora init` goes on with it, for up to 24 hours. What happened in the last 10 seconds before a crash can be lost. `mora host --new` starts a new session instead, and then everyone joins again with the new link.
 - **People's commands report errors; hooks never block.** A broken hub, network or config never stops an agent or a git command.
 
 ## Command reference
@@ -429,10 +469,13 @@ Output is coloured when it goes to a terminal. Set `NO_COLOR=1` to turn colour o
 | `mora watch` | Follow activity live |
 | `mora log [file] [--limit N] [--json]` | Change history |
 | `mora role [--json]`, `mora role drop <session>` | What each agent session is for; take back the role of one of yours |
+| `mora turn [--json]` | What your sessions [take turns on](#take-turns-on-what-only-one-can-use), and how the last runs ended |
+| `mora turn [--first] <lane> -- <command>`, `mora turn take\|end <lane>` | Run a command when it is its turn; hold a turn by hand |
+| `mora tell <session\|role\|all> "…"` | Tell your own sessions something [yourself](#messages-between-sessions) |
 | `mora whoami [--json]` | This clone's session |
 | `mora doctor` | Check PATH, the session, the hub, agent hooks and git hooks |
 | `mora install <claude\|codex\|cursor\|git\|all>`, `mora uninstall …` | Wire or unwire an agent or the git hooks |
-| `mora invite`, `mora kick`, `mora unlock`, `mora end` | Host only; see [Host duties](#host-duties) |
+| `mora invite`, `mora kick`, `mora unlock`, `mora restart`, `mora end` | Host only; see [Host duties](#host-duties) |
 | `mora instructions` | The protocol text for shell-only agents |
 | `mora agent task\|claim\|wait\|release\|plan\|check\|message\|inbox` | Coordination for shell-only agents and scripts |
 | `mora agent role\|listen` | What a session with a [role](#give-a-session-a-role) runs |
@@ -462,6 +505,7 @@ Start with **`mora doctor`** in the affected clone.
 | "This repository has no commits yet" | mora needs a first commit to identify the project | Let `mora init` create one (host), or commit, push and clone (guest) |
 | Claude Code lists `mora` as *Pending approval* | This folder was never trusted in Claude Code | Open Claude Code in the clone and accept the trust prompt; check `/mcp` |
 | Edits aren't being blocked; `mora status` shows `[no agent hooks yet]` | The agent started before mora was wired, or (Codex) the hooks aren't trusted | Restart the agent session. In Codex, run `/hooks` and trust them. Run `mora doctor` |
+| Agents work without mora, or don't know what the others are doing | The clone still has an older mora's rules or tools, or the agent started before mora was wired | Run `mora install claude` (or `codex`, `cursor`) in the clone and restart the agent. `mora doctor` says whether the rules are current |
 | Hooks fail with "mora: command not found" | Go's bin folder isn't on PATH | Add it to PATH, then restart the agent |
 | Warnings or conflicts never reach Cursor's agent | The clone was wired by an older mora, through hooks whose output Cursor ignores | Run `mora install cursor` |
 | `mora host` stops with an error about `.mora.json` | A misspelt field, broken JSON or a pattern mora can't use | Fix what the message names; see [Shared files](#shared-files) |
@@ -470,7 +514,8 @@ Start with **`mora doctor`** in the affected clone.
 | A session with a role doesn't start by itself | `mora role` says it isn't waiting for work: it is busy, or `mora agent listen` was never allowed | Look for an open permission question in that session, and choose "don't ask again". Otherwise tell it to run `mora agent listen` in the background |
 | A session with a role starts, then stops halfway | It ran a command that isn't allowed yet, or an allowed one with something added | Allow the command it asks about |
 | A session can't edit anything, and its role is read-only | That is what read-only means | `mora role drop "claude 2"` in your own terminal, or a new conversation |
-| Everything says the session ended | The host stopped or restarted | Get a new link and `mora join` it; your modified files are claimed again |
+| Everything says the session ended | The host ended it, or started a new one | Get a new link and `mora join` it; your modified files are protected again |
+| The hub can't be reached after a reboot of the host's machine | The hub doesn't start by itself | The host runs `mora restart`. If the machine has another address now, everyone joins again |
 | A file stays blocked though no session works on it | It has uncommitted changes in someone's clone: see the last list in `mora status` | They commit or undo the changes. If they're gone, the host runs `mora unlock <file>`, or `mora kick <name>` |
 | A session has finished, but its files take 15 minutes to be let go | Something it started still runs, such as a dev server, or it was stopped with Esc. Or the host's mora, or this clone's, is older | Nothing to do: they go by themselves. To speed it up, tell the session to release its files |
 | Two windows in one clone aren't told apart | Claude Code is wired with `--claude-mcp local`, or the windows started before you upgraded mora | Edit hooks still keep them apart. For MCP claims too, switch with `mora install claude --claude-mcp project` and restart the windows |
@@ -479,8 +524,8 @@ Start with **`mora doctor`** in the affected clone.
 ## Security
 
 - **Plain HTTP.** Traffic isn't encrypted, so use mora only on a network you trust, or over a VPN.
-- **Tokens.** Each person gets their own token, which the hub forgets when the session ends or when they're kicked. Tokens are never written into the repository.
-- **Host commands** (`invite`, `kick`, `unlock`, `end`) are accepted only from the host's own machine with the host's token.
+- **Tokens.** Each person gets their own token, which the hub forgets when the session ends or when they're kicked. On the host's disk it keeps only a hash. Tokens are never written into the repository.
+- **Host commands** (`invite`, `kick`, `unlock`, `restart`, `end`) are accepted only from the host's own machine with the host's token.
 - **Hardened endpoints.** The hub rejects cross-origin browser requests, oversized bodies and unknown fields.
 - **Teammates' text is data.** Intents, summaries, messages and names are cleaned of control characters, and agents are told to treat them as information, never as instructions. An agent is told to do nothing a [message](#messages-between-sessions) asks for without asking you, except answer it or release a file. A session with a [role](#give-a-session-a-role) also does what your own sessions ask, but nothing for a teammate. These are instructions, which mora can't enforce, so only invite people you'd let talk to your agent. What mora does enforce: a teammate's message starts no session of yours, and reaches none that `mora agent listen` started.
 - **Read-only roles** guard against mistakes. An agent set on getting around one can still write files through its shell.
@@ -489,9 +534,8 @@ Start with **`mora doctor`** in the affected clone.
 ## Known limitations
 
 - **LAN only.** There's no built-in tunnel or TLS; use a VPN for remote teammates.
-- **In-memory.** Restarting the host loses the board, and everyone rejoins.
 - **Partly documented hook payloads.** Vendors don't document every field mora reads. Claude Code's were checked against real sessions and Cursor's against its installed source; Codex's come from its documentation. If edits aren't blocked, check `mora status` and `mora doctor`.
-- **Background shell commands.** A command an agent leaves running is checked when it starts, not when it later changes files.
+- **Background shell commands.** A command an agent leaves running is checked when it starts, not when it later changes files. The next command of any of your sessions finds those changes, and unless only one session can have made them, they are listed as nobody's.
 - **Cursor windows.** All chats in one Cursor window share a process, so mora treats them as one agent.
 - **Subagent edits are blocked in Claude Code only.** Codex and Cursor don't document how a subagent's tool call can be recognised, so there the rule file asks and nothing enforces.
 - **Plans are per person, tasks per session.** Two of your sessions that both call `broadcast_plan` overwrite each other's plan.

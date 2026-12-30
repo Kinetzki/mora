@@ -34,7 +34,7 @@ func runStatus(ctx context.Context, env *Env, args []string) error {
 	if _, err := parseFlags(fs, args); err != nil {
 		return err
 	}
-	sess, _, _, err := joined(env)
+	sess, repo, _, err := joined(env)
 	if err != nil {
 		return err
 	}
@@ -59,7 +59,7 @@ func runStatus(ctx context.Context, env *Env, args []string) error {
 		if *watch && env.IsTTY {
 			printf(env, "\x1b[H\x1b[2J")
 		}
-		renderStatus(env, st)
+		renderStatus(env, st, laneViews(env, repo, st.Lanes))
 		if !*watch {
 			return nil
 		}
@@ -71,10 +71,13 @@ func runStatus(ctx context.Context, env *Env, args []string) error {
 	}
 }
 
-func renderStatus(env *Env, st api.StatusResponse) {
+func renderStatus(env *Env, st api.StatusResponse, lanes []laneView) {
 	s := env.out()
 	printf(env, "%s hosted by %s. Cross-branch edits: %s. Integration branch: %s.\n",
 		s.bold("Session "+st.SessionID), s.bold(st.HostName), st.CrossBranch, st.IntegrationBranch)
+	if hubIsOlder(st) {
+		printf(env, "%s\n", s.yellow("Its hub runs mora "+st.HubVersion+", and you have "+Version+" now. mora restart switches to it and keeps everything."))
+	}
 	var people []string
 	for _, g := range st.Guests {
 		p := g.Name
@@ -101,7 +104,11 @@ func renderStatus(env *Env, st api.StatusResponse) {
 			if t.Instance != "" {
 				who.text += " (" + t.Instance + ")"
 			}
-			rows = append(rows, []cell{who, {t.Task, nil}, {dur(t.ForSecs), s.dim}})
+			since := dur(t.ForSecs)
+			if t.IdleSecs > 0 {
+				since += ", idle for " + dur(t.IdleSecs)
+			}
+			rows = append(rows, []cell{who, {t.Task, nil}, {since, s.dim}})
 		}
 		printTable(env.Stdout, rows)
 		printf(env, "\n")
@@ -109,6 +116,11 @@ func renderStatus(env *Env, st api.StatusResponse) {
 	if len(st.Roles) > 0 {
 		printf(env, "%s\n", s.bold("Roles:"))
 		printTable(env.Stdout, roleRows(s, st))
+		printf(env, "\n")
+	}
+	if len(lanes) > 0 {
+		printf(env, "%s\n", s.bold("Taking turns:"))
+		renderLanes(env, lanes)
 		printf(env, "\n")
 	}
 	rows := [][]cell{{{"FILE", s.bold}, {"HOLDER", s.bold}, {"BRANCH", s.bold}, {"STATE", s.bold}, {"HELD", s.bold}, {"LEFT", s.bold}, {"INTENT", s.bold}}}
@@ -150,6 +162,12 @@ func renderStatus(env *Env, st api.StatusResponse) {
 			printf(env, "  %s\n", recordLine(s, r))
 		}
 	}
+}
+
+// hubIsOlder reports whether the reader hosts a hub that still runs another
+// version than the one installed, which mora restart changes.
+func hubIsOlder(st api.StatusResponse) bool {
+	return st.You == st.HostName && st.HubVersion != "" && st.HubVersion != Version
 }
 
 func holderCell(s style, st api.StatusResponse, l api.Lease) cell {
@@ -490,6 +508,9 @@ func runTask(ctx context.Context, env *Env, args []string) error {
 	if len(resp.Holding) > 0 {
 		warnf(env, "mora: you still hold files from your last task (%q): %s. Release the ones that task is done with before you go on.\n",
 			resp.Previous, strings.Join(resp.Holding, ", "))
+	}
+	if resp.Others != "" {
+		printf(env, "\n%s\n", resp.Others)
 	}
 	return nil
 }

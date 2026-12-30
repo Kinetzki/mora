@@ -1,6 +1,7 @@
 package hub
 
 import (
+	"errors"
 	"fmt"
 	"net/http"
 	"slices"
@@ -55,6 +56,7 @@ func (h *Hub) status(m *member, recordLimit int) api.StatusResponse {
 	resp := api.StatusResponse{
 		SessionID:         h.sessionID,
 		HostName:          h.cfg.HostName,
+		HubVersion:        h.cfg.Version,
 		You:               h.nameOf(m.id),
 		CrossBranch:       h.cfg.State.CrossBranch.String(),
 		IntegrationBranch: h.cfg.IntegrationBranch,
@@ -62,6 +64,7 @@ func (h *Hub) status(m *member, recordLimit int) api.StatusResponse {
 		Plans:             toPlans(board.Plans, now),
 		Tasks:             toTasks(board.Tasks),
 		Roles:             toRoles(board.Roles),
+		Lanes:             toLanes(h.st.Lanes(now, m.id)),
 		Records:           toRecords(board.Records),
 	}
 	for _, g := range h.st.Guests() {
@@ -239,7 +242,8 @@ func (h *Hub) task(m *member, inst state.InstanceID, description string) (api.Ta
 	if err != nil {
 		return api.TaskResponse{}, err
 	}
-	return api.TaskResponse{Previous: res.Previous, Holding: displays(res.Holding)}, nil
+	others := othersText(h.status(m, 0), h.st.InstanceLabel(m.id, inst))
+	return api.TaskResponse{Previous: res.Previous, Holding: displays(res.Holding), Others: others}, nil
 }
 
 // handleMessage serves mora agent message, for agents that only have a shell.
@@ -269,6 +273,27 @@ func (h *Hub) message(m *member, inst state.InstanceID, req api.MessageRequest) 
 		return api.MessageResponse{}, err
 	}
 	return api.MessageResponse{Sent: toRecipients(sent)}, nil
+}
+
+var errNotTheUser = errors.New("only a person can say something as the user, in a terminal outside their coding agent. A session tells another one something with message_session, or mora agent message")
+
+// handleTell serves mora tell, with which a person tells their own sessions
+// something. What an agent sends must never pass for that: the sessions act on it.
+// An agent the hub hasn't heard of is still known by its program.
+func (h *Hub) handleTell(_ http.ResponseWriter, r *http.Request, m *member) (any, error) {
+	var req api.TellRequest
+	if err := decode(r, &req); err != nil {
+		return nil, err
+	}
+	program, _, _ := strings.Cut(string(instanceOf(r.Header)), ":")
+	if h.callingAgent(m, r) != "" || program == "claude" || program == "codex" {
+		return nil, errNotTheUser
+	}
+	told, err := h.st.Tell(h.cfg.Now(), m.id, req.To, req.Text)
+	if err != nil {
+		return nil, err
+	}
+	return api.MessageResponse{Sent: toRecipients(told)}, nil
 }
 
 // handleInbox serves mora agent inbox. Agents with hooks or MCP don't need it:

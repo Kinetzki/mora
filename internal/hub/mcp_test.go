@@ -97,7 +97,7 @@ func TestMCPTools(t *testing.T) {
 	}
 
 	text, _ = callText(t, bobMCP, "check_workspace_intents", map[string]any{})
-	if !strings.Contains(text, "src/auth.ts: alice") {
+	if !strings.Contains(text, `- alice on an unknown branch, "OAuth refactor": src/auth.ts`) {
 		t.Fatalf("check_workspace_intents = %q, want alice's lease", text)
 	}
 

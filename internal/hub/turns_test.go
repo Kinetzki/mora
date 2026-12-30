@@ -174,7 +174,7 @@ func TestBriefingListsWhatNobodyWorksOn(t *testing.T) {
 	if !found {
 		t.Fatalf("no list of the files left behind:\n%s", brief)
 	}
-	wantText(t, "files others hold", theirs, "Files others hold right now (don't edit these):\n- bobs.go: bob (claude 1) on main")
+	wantText(t, "files others hold", theirs, "Files others hold right now (don't edit these):\n- bob (claude 1) on main, \"(edited without declared intent)\" (parked: uncommitted changes nobody is working on): bobs.go")
 	wantNoText(t, "files others hold", theirs, "many00.go", "Files you hold")
 	wantText(t, "files left behind", left, "You can take these files", "many18.go, many19.go and 5 more (left by claude 1)", "- mine.go (left by you)")
 	wantNoText(t, "files left behind", left, "many20.go", "bobs.go")
@@ -191,7 +191,7 @@ func TestWarningsStayShort(t *testing.T) {
 	one.endTurn("a1", api.SourceFinished, all...)
 	th.tick(state.DefaultConfig().Grace)
 
-	got := two.hook("shell-diff", api.HookRequest{Session: "a2", Agent: "claude", Branch: "main", Paths: all}).Context
+	got := two.shell("a2", time.Second, all...)
 	wantText(t, "a formatter over what another session left", got, "f09.go has uncommitted changes that alice (claude 1) left in it", "\n- and 30 more like these")
 	wantNoText(t, "a formatter over what another session left", got, "f10.go")
 }

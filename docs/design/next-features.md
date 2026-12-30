@@ -1,7 +1,7 @@
 # Release workflow, freeing files on commit, waking waiting agents and messages: System Design
 
-**Status:** Agreed. B5 (messages) is built; B1 to B4 are not started
-**Last updated:** 2026-12-27 · **Design of what exists:** [flow.md](../flow.md) · **Test spec:** [next-features.tests.md](next-features.tests.md)
+**Status:** Agreed. B5 (messages) is built; B1 and B2 are not started; B3 and B4 are dropped
+**Last updated:** 2026-12-30 · **Design of what exists:** [flow.md](../flow.md) · **Test spec:** [next-features.tests.md](next-features.tests.md)
 
 ## Decision brief
 
@@ -10,6 +10,8 @@ Confirmed on 2026-12-23. Messages between sessions (R8) were asked for on 2026-1
 **Not confirmed yet:** A23 to A27, picked while building B5. The numbers in them are settings in `internal/state/config.go`, so changing one is a one-line edit. The two that matter most:
 - A23: 20 unread messages per session, 5 from one sender. How many are sent isn't limited: the user removed the cap of 20 in 30 minutes, which stopped sessions that were only sharing out work.
 - A25: a message left unread for 30 minutes goes to another session of the same person.
+
+**Dropped on 2026-12-30:** waking a blocked agent (R2, R4, R7; slices B3 and B4). In ten hours of two busy sessions, an agent had to wait for a file five times, and most messages were read within a minute. What those sessions did wait for were builds, test runs and an open editor, which `mora turn` now handles. B1 and B2 stand.
 
 **Accepted defaults** (all in §8). The ones most likely to be wrong:
 - A22: files denied together wake the agent once, when all are free. If wrong: one is woken only after the last, though it could have started earlier.
@@ -419,8 +421,8 @@ B5's rows are real tests, and the spec names them. They are in `internal/state/m
 |---|---|---|---|---|
 | B1 | A release can be run from GitHub | VersionCheck, ReleaseWorkflow | none | T-VERSION-*, T-WORKFLOW-*, T-SEAM-01, T-SEAM-02, T-E2E-01 |
 | B2 | A commit frees finished files | CommitRule, CommitAPI, PostCommit | none | T-COMMITRULE-*, T-COMMITAPI-*, T-POSTCOMMIT-*, T-SEAM-03, T-SEAM-04, T-E2E-02 |
-| B3 | Check the wake-up in VS Code, then wake one waiter | WakeState (record, poll), WakeAPI, WakeHook, ClaudeWiring | B2 | T-MANUAL-01, T-MANUAL-02, T-WAKESTATE-01, T-WAKESTATE-02, T-WAKESTATE-03, T-WAKEAPI-01, T-WAKEHOOK-01, T-WIRING-01, T-SEAM-05, T-SEAM-06, T-SEAM-07, T-SEAM-08, T-E2E-03 |
-| B4 | The wake-up holds up: replaced, re-taken, shell waits, several files, failures, `mora init` | WakeState (rest), WakeAPI, WakeHook, ClaudeWiring | B3 | T-WAKESTATE-04, T-WAKESTATE-05, T-WAKESTATE-06, T-WAKESTATE-07, T-WAKESTATE-08, T-WAKESTATE-09, T-WAKESTATE-10, T-WAKESTATE-11, T-WAKEAPI-02, T-WAKEAPI-03, T-WAKEHOOK-02, T-WAKEHOOK-03, T-WAKEHOOK-04, T-WAKEHOOK-05, T-WAKEHOOK-06, T-WAKEHOOK-07, T-WAKEHOOK-08, T-WAKEHOOK-09, T-WIRING-02, T-WIRING-03, T-WIRING-04, T-E2E-04 |
+| B3 | (**dropped**) Check the wake-up in VS Code, then wake one waiter | WakeState (record, poll), WakeAPI, WakeHook, ClaudeWiring | B2 | T-MANUAL-01, T-MANUAL-02, T-WAKESTATE-01, T-WAKESTATE-02, T-WAKESTATE-03, T-WAKEAPI-01, T-WAKEHOOK-01, T-WIRING-01, T-SEAM-05, T-SEAM-06, T-SEAM-07, T-SEAM-08, T-E2E-03 |
+| B4 | (**dropped**) The wake-up holds up: replaced, re-taken, shell waits, several files, failures, `mora init` | WakeState (rest), WakeAPI, WakeHook, ClaudeWiring | B3 | T-WAKESTATE-04, T-WAKESTATE-05, T-WAKESTATE-06, T-WAKESTATE-07, T-WAKESTATE-08, T-WAKESTATE-09, T-WAKESTATE-10, T-WAKESTATE-11, T-WAKEAPI-02, T-WAKEAPI-03, T-WAKEHOOK-02, T-WAKEHOOK-03, T-WAKEHOOK-04, T-WAKEHOOK-05, T-WAKEHOOK-06, T-WAKEHOOK-07, T-WAKEHOOK-08, T-WAKEHOOK-09, T-WIRING-02, T-WIRING-03, T-WIRING-04, T-E2E-04 |
 | B5 | Sessions leave each other messages (**built**) | Messages, MessageAPI, MessageCommands | none | T-MESSAGES-*, T-MESSAGEAPI-*, T-MESSAGECMD-*, T-SEAM-09, T-SEAM-10, T-E2E-05 |
 
 If T-MANUAL-01 or T-MANUAL-02 fails, B3 stops there and the design comes back to you.

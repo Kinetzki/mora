@@ -29,8 +29,26 @@ func runInit(ctx context.Context, env *Env, args []string) error {
 	if err != nil {
 		return err
 	}
+	if err := refuseIfJoined(ctx, env, repo); err != nil {
+		return err
+	}
 	p := env.Prompt
 	p.Intro("mora")
+
+	last, _ := loadSavedSession(env, repo.Root) // mora host says what is wrong with one it can't read
+	if last != nil {
+		choice, err := p.Select(fmt.Sprintf("Your last session here never ended (its hub stopped %s ago). What do you want to do?", dur(int64(env.Now().Sub(last.SavedAt).Seconds()))), []option{
+			{Label: "Go on with it", Hint: "people, files, tasks, roles and messages are kept"},
+			{Label: "Something else", Hint: "host a new one, or join a teammate's"},
+		}, 0)
+		if err != nil {
+			return canceled(p, err)
+		}
+		if choice == 0 {
+			p.Outro("Starting its hub again…")
+			return runRestart(ctx, env, nil)
+		}
+	}
 
 	mode, err := p.Select("What do you want to do?", []option{
 		{Label: "Host a new session", Hint: "you get an invite link to share"},
@@ -123,6 +141,9 @@ func runInit(ctx context.Context, env *Env, args []string) error {
 	hostArgs := append(wiring, "--cross-branch", []string{"deny", "warn"}[cross])
 	if where == 1 {
 		hostArgs = append(hostArgs, "--listen", "127.0.0.1")
+	}
+	if last != nil {
+		hostArgs = append(hostArgs, "--new")
 	}
 	p.Outro("Starting the session…")
 	return runHost(ctx, env, hostArgs)

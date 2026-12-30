@@ -316,7 +316,7 @@ func TestHooks(t *testing.T) {
 
 	t.Run("session start briefs the agent", func(t *testing.T) {
 		resp := bob.hook("session-start", api.HookRequest{Session: "s1", Agent: "claude-code", Branch: "main"})
-		for _, want := range []string{"claim_scope", "src/auth.ts: alice on main", `"alice's task"`} {
+		for _, want := range []string{"claim_scope", `- alice on main, "alice's task": src/auth.ts`} {
 			if !strings.Contains(resp.Context, want) {
 				t.Errorf("briefing lacks %q:\n%s", want, resp.Context)
 			}

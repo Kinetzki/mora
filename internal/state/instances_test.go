@@ -58,20 +58,20 @@ func TestTheDeveloperIsNotBlockedByTheirOwnAgents(t *testing.T) {
 	f := newFixture(t)
 	f.agentClaim(window1, "backend", "server.ts")
 
-	// mora agent claim from a terminal, a git hook or a shell diff carry no
-	// instance: they act for the developer, who owns every lease.
+	// mora agent claim from a terminal and a git hook carry no instance: they
+	// act for the developer, who owns every lease.
 	if res := f.take("alice", "main", "server.ts"); !res.Granted || res.Paths[0].Outcome != OutcomeRenewed {
 		t.Fatalf("developer's own claim: %v", outcomes(res.Paths))
 	}
-	if got := outcomes(f.edit("alice", "", "main", "server.ts")); !slices.Equal(got, []Outcome{OutcomeRenewed}) {
-		t.Fatalf("shell diff touching an agent's file = %v, want renewed (a clone-wide diff can't tell whose edit it was)", got)
+	if got := outcomes(f.found("", "", 0, "server.ts").Paths); !slices.Equal(got, []Outcome{OutcomeRenewed}) {
+		t.Fatalf("joining again with an agent's file changed = %v, want renewed", got)
 	}
 	if l := f.lease("alice", "server.ts"); l.Instance != window1 {
 		t.Fatalf("holder = %q; the developer's call must not take the file from the agent", l.Instance)
 	}
 
-	// A lease the developer took (rehydrate after joining) passes to the first
-	// agent that works on it, and then blocks the others.
+	// A lease the developer took passes to the first agent that works on it, and
+	// then blocks the others.
 	f.take("alice", "main", "util.ts")
 	if res := f.agentClaim(window2, "refactor", "util.ts"); !res.Granted {
 		t.Fatalf("adopting a developer lease: %v", outcomes(res.Paths))
@@ -200,6 +200,49 @@ func TestAnAgentHearsWhatItsOtherAgentsDo(t *testing.T) {
 	}
 }
 
+func TestOneCallMakesOneEvent(t *testing.T) {
+	f := newFixture(t)
+	f.window("alice", "a1", window1)
+	f.window("alice", "a2", window2)
+	f.open("bob", "mcp")
+	news := func() []string {
+		t.Helper()
+		var out []string
+		for _, e := range f.notices("bob", "mcp") {
+			out = append(out, e.Message)
+		}
+		return out
+	}
+	want := func(why string, want ...string) {
+		t.Helper()
+		if got := news(); !slices.Equal(got, want) {
+			t.Fatalf("%s: bob reads\n%s\nwant\n%s", why, strings.Join(got, "\n"), strings.Join(want, "\n"))
+		}
+	}
+
+	f.agentClaim(window1, "the API", "a.go", "b.go", "c.go", "d.go", "e.go")
+	want("a claim of five files", "alice (claude 1) took 5 files (a.go, b.go, c.go and 2 more) on main: the API")
+	f.agentClaim(window1, "the API and its docs", "d.go", "e.go", "docs.md")
+	want("a claim that adds one", "alice (claude 1) took docs.md on main: the API and its docs")
+	if _, err := f.s.ReportEdits(f.now, EditReport{Guest: "alice", Session: "a2", Instance: window2, Branch: "main", Paths: refs("x.go", "y.go")}); err != nil {
+		t.Fatal(err)
+	}
+	want("edits of two files", "alice (claude 2) took x.go and y.go on main: "+autoIntent)
+
+	// An event names a few files and stands for all, so whoever is about to edit one still finds it.
+	f.open("carol", "session:c1")
+	f.agentRelease("alice", window1, "new API", "a.go", "b.go", "c.go", "d.go")
+	b, err := f.s.Notices(f.now, NoticeQuery{Guest: "carol", Channel: "session:c1", Paths: refs("d.go")})
+	if err != nil || len(b.Events) != 1 || b.Events[0].Message != "alice (claude 1) released 4 files (a.go, b.go, c.go and 1 more): new API" {
+		t.Fatalf("carol, before she edits d.go, reads %+v (%v)", b.Events, err)
+	}
+	news()
+
+	// The developer releases what two agents hold.
+	f.release("alice", "", "e.go", "docs.md", "x.go")
+	want("a release by hand", "alice (claude 1) released e.go and docs.md", "alice (claude 2) released x.go")
+}
+
 func TestABusyAgentKeepsAllItsFiles(t *testing.T) {
 	f := newFixture(t)
 	edit := func(inst InstanceID, sess SessionID, path string) {
@@ -301,8 +344,8 @@ func TestParkedLeasePickedUpByTheDeveloperForgetsTheAgentThatLeft(t *testing.T) 
 		"mora agent claim": func(f *fixture) {
 			f.claim(ClaimRequest{Guest: "alice", Branch: "main", Intent: "by hand", Source: SourceCLI, Hold: 2 * time.Hour, Paths: refs("a.go")})
 		},
-		"rehydrate":  func(f *fixture) { f.edit("alice", "", "main", "a.go") },
-		"shell diff": func(f *fixture) { f.edit("alice", "conv-9", "main", "a.go") },
+		"joining again":   func(f *fixture) { f.found("", "", 0, "a.go") },
+		"a shell command": func(f *fixture) { f.found(window2, "conv-9", time.Second, "a.go") },
 	}
 	for name, pickUp := range pickUps {
 		t.Run(name, func(t *testing.T) {
@@ -329,9 +372,9 @@ func TestParkedLeasePickedUpByTheDeveloperForgetsTheAgentThatLeft(t *testing.T) 
 }
 
 // T-STATE-03
-func TestShellDiffLeaseIsRenewedByItsSessionsAgent(t *testing.T) {
+func TestAFileKnownOnlyByItsConversationIsRenewedByItsAgent(t *testing.T) {
 	f := newFixture(t)
-	f.edit("alice", "conv-1", "main", "gen.go") // a shell diff names the session, never the agent
+	f.edit("alice", "conv-1", "main", "gen.go") // the hook couldn't tell which agent it ran in
 
 	for range 4 { // 20 minutes of steady work, past the idle time
 		f.tick(5 * time.Minute)
@@ -341,7 +384,7 @@ func TestShellDiffLeaseIsRenewedByItsSessionsAgent(t *testing.T) {
 	}
 
 	if l := f.lease("alice", "gen.go"); l == nil || l.Parked {
-		t.Fatalf("lease = %+v; a working agent lost the file its own shell command changed", l)
+		t.Fatalf("lease = %+v; a working agent lost the file it changed", l)
 	}
 }
 
@@ -400,7 +443,7 @@ func TestAShellDiffDoesNotKeepAnotherAgentsFileHeld(t *testing.T) {
 	f.resume("conv-1", window1)
 	f.resume("conv-2", window2)
 	f.claim(ClaimRequest{Guest: "alice", Session: "conv-1", Instance: window1, Agent: "claude", Branch: "main", Paths: refs("server.ts"), Edit: true})
-	f.edit("alice", "conv-2", "main", "server.ts") // changed while window 2 ran a command
+	f.found(window2, "conv-2", time.Second, "server.ts") // changed while window 2 ran a command
 
 	f.s.EndSession(f.now, "alice", "conv-1")
 	f.tick(f.s.Config().Grace + time.Second)

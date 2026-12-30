@@ -61,11 +61,13 @@ type State struct {
 	inbox      map[GuestID][]letter       // unread messages, oldest first
 	roles      map[instanceKey]*Role      // what each running agent is for, when its user gave it a role
 	released   map[instanceKey][]string   // files an agent let go while it still holds others
+	lanes      map[laneKey]*lane          // what each guest's sessions take turns on
 	cursors    map[cursorKey]uint64
 	feed       *feed
 	lastLease  uint64
 	lastRecord uint64
-	lastTicket uint64 // of the commands that wait for work
+	lastTicket uint64 // of the commands that wait for work or for a turn
+	lastCall   time.Time
 }
 
 // New returns an empty session model.
@@ -84,6 +86,7 @@ func New(cfg Config) *State {
 		inbox:      map[GuestID][]letter{},
 		roles:      map[instanceKey]*Role{},
 		released:   map[instanceKey][]string{},
+		lanes:      map[laneKey]*lane{},
 		cursors:    map[cursorKey]uint64{},
 		feed:       newFeed(cfg.EventBuffer, cfg.EventQuotaPerGuest),
 	}
@@ -97,7 +100,21 @@ func (s *State) Config() Config { return s.cfg }
 func (s *State) Advance(now time.Time) { s.advance(now) }
 
 func (s *State) advance(now time.Time) {
+	// The hub's sweeper calls in every few seconds. After a longer silence it
+	// was the hub that didn't run, as when the machine slept, and the commands
+	// waiting or running in a lane had nobody to call.
+	if away := now.Sub(s.lastCall); !s.lastCall.IsZero() && away > s.cfg.LaneSilence/2 {
+		for _, ln := range s.lanes {
+			for _, u := range ln.queue {
+				if !u.hold || !u.begun {
+					u.seen = u.seen.Add(away)
+				}
+			}
+		}
+	}
+	s.lastCall = now
 	s.expireLeases(now) // first: of a session that finished its turn and closed, that it finished is what counts
+	s.expireLanes(now)  // while the sessions that just closed are still known
 	s.expireSessions(now)
 	s.expireSoftState(now)
 }
@@ -127,6 +144,7 @@ func (s *State) expireSessions(now time.Time) {
 			delete(s.tasks, gone)
 			delete(s.released, gone)
 			s.endRole(now, gone, "", "", "its session ended")
+			s.dropUserWord(gone)
 		}
 		var lost []*Lease
 		for _, l := range s.leasesOf(k.guest) {
@@ -288,12 +306,7 @@ func (s *State) letGo(now time.Time, by lapse, ls []*Lease) {
 // free removes a lease, reports it, and tells the waiting guests it no longer
 // blocks.
 func (s *State) free(now time.Time, l *Lease, actor GuestID, typ EventType, msg string) {
-	s.freeBy(now, l, actor, "", typ, msg)
-}
-
-// freeBy is free when one of actor's running agents (inst) ends the lease.
-func (s *State) freeBy(now time.Time, l *Lease, actor GuestID, inst InstanceID, typ EventType, msg string) {
-	s.end(now, []*Lease{l}, Event{Type: typ, Actor: actor, ActorInstance: inst, Message: msg})
+	s.end(now, []*Lease{l}, Event{Type: typ, Actor: actor, Message: msg})
 }
 
 // end removes leases, reports them in one event, and tells whoever waits for
@@ -428,7 +441,7 @@ func (s *State) letRest(now time.Time, guest GuestID) {
 
 // follows reports whether l lives on what the agent inst does in its
 // conversation sid: that agent holds it, or that conversation is attached to it
-// while no other agent is named on it, as on a shell diff's.
+// while no agent is named on it.
 func follows(l *Lease, inst InstanceID, sid SessionID) bool {
 	_, attached := l.Sessions[sid]
 	return inst != "" && l.Instance == inst || attached && (inst == "" || l.Instance == "")

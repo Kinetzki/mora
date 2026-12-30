@@ -38,6 +38,11 @@ type claudePayload struct {
 	} `json:"background_tasks"`
 }
 
+// notTyped are the beginnings of the prompts that start a turn without the user:
+// a background command ended (seen in a payload of 2.1.358), or another session
+// or a subagent sent a message (seen in session logs only).
+var notTyped = []string{"<task-notification>", "Another Claude session sent a message:", "<cross-session-message", "<agent-message"}
+
 func (Claude) Parse(e Event, payload []byte) (Input, error) {
 	var p claudePayload
 	if err := json.Unmarshal(payload, &p); err != nil {
@@ -48,9 +53,7 @@ func (Claude) Parse(e Event, payload []byte) (Input, error) {
 	case PreEdit, PostEdit:
 		in.Paths = pathsFromToolInput(p.ToolInput)
 	case Prompt:
-		// Claude Code starts a turn when a background command ends, with a
-		// prompt of its own (seen in 2.1.358).
-		if strings.HasPrefix(p.Prompt, "<task-notification>") {
+		if slices.ContainsFunc(notTyped, func(start string) bool { return strings.HasPrefix(p.Prompt, start) }) {
 			in.Source = api.SourceWake
 		}
 	case Stop:
@@ -92,7 +95,7 @@ func renderHookSpecific(e Event, out Output) ([]byte, int) {
 		spec["permissionDecision"] = "deny"
 		spec["permissionDecisionReason"] = out.Reason
 	case out.Context != "":
-		spec["additionalContext"] = out.Context
+		spec["additionalContext"] = clipContext(out.Context)
 	default:
 		return nil, 0
 	}
@@ -132,7 +135,7 @@ func (c Claude) Install(env Env) ([]Change, error) {
 	if err != nil {
 		return nil, err
 	}
-	rules, err := writeRules(claudeRulesPath(env), claudeRules())
+	rules, err := writeRules(c.rulesPath(env), claudeRules())
 	if err != nil {
 		return nil, err
 	}
@@ -167,7 +170,7 @@ func (c Claude) Uninstall(env Env) ([]Change, error) {
 	if err != nil {
 		return nil, err
 	}
-	rules, err := removeRules(claudeRulesPath(env))
+	rules, err := removeRules(c.rulesPath(env))
 	if err != nil {
 		return nil, err
 	}

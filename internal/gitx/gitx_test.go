@@ -492,6 +492,17 @@ func TestDirtyLeavesOutARepositoryInsideTheClone(t *testing.T) {
 	}
 }
 
+func TestDirtyLeavesOutLitter(t *testing.T) {
+	r := newRepo(t)
+	for _, name := range []string{"a.py", "pycache.py", "tools/__pycache__/a.cpython-313.pyc", "old.pyc", ".pytest_cache/v/x", "web/node_modules/pkg/index.js", ".DS_Store", "docs/Thumbs.db"} {
+		write(t, r.Root, name, "x\n")
+	}
+	dirty, err := r.Dirty()
+	if err != nil || !slices.Equal(dirty, []string{"a.py", "pycache.py"}) {
+		t.Fatalf("Dirty = %q, %v; want only the code", dirty, err)
+	}
+}
+
 // Hooks list files while the agent or the user runs git. Refreshing the index
 // takes its lock, and a commit at that moment would fail.
 func TestDirtyDoesNotTouchTheIndex(t *testing.T) {

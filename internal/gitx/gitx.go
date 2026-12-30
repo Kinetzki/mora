@@ -16,6 +16,8 @@ import (
 	"slices"
 	"strings"
 	"time"
+
+	"mora/internal/pathkey"
 )
 
 // ErrNotRepo means the directory is not inside a git work tree.
@@ -108,16 +110,23 @@ func (r *Repo) Head() (string, error) {
 	return strings.TrimSpace(out), err
 }
 
+// litter is what tools and systems leave beside the code. Most repositories
+// ignore it. In one that doesn't, nobody needs to know who holds it.
+var litter = pathkey.MustParsePatterns("__pycache__/", "*.pyc", ".pytest_cache/", ".mypy_cache/", ".ruff_cache/", "node_modules/", ".DS_Store", "Thumbs.db")
+
 // Dirty lists files modified relative to HEAD, including new untracked files
-// but not ignored ones, as repo-relative slash paths. A repository inside the
-// clone, which git lists as a directory ("vendored/"), is left out: it is no
-// file, and its own files aren't this repository's.
+// but not ignored ones or litter, as repo-relative slash paths. A repository
+// inside the clone, which git lists as a directory ("vendored/"), is left out:
+// it is no file, and its own files aren't this repository's.
 func (r *Repo) Dirty() ([]string, error) {
 	out, err := r.Git("status", "--porcelain=v1", "-z", "--untracked-files=all")
 	if err != nil {
 		return nil, err
 	}
-	return parseStatus(out), nil
+	return slices.DeleteFunc(parseStatus(out), func(p string) bool {
+		ref, err := pathkey.Parse(p)
+		return err == nil && litter.Match(ref)
+	}), nil
 }
 
 func parseStatus(out string) []string {
@@ -139,6 +148,15 @@ func parseStatus(out string) []string {
 		}
 	}
 	return paths
+}
+
+// ChangedBetween lists the files that differ between two commits.
+func (r *Repo) ChangedBetween(a, b string) ([]string, error) {
+	out, err := r.Git("diff", "--name-only", "-z", "--no-renames", a, b, "--")
+	if err != nil {
+		return nil, err
+	}
+	return strings.FieldsFunc(out, func(c rune) bool { return c == 0 }), nil
 }
 
 // Numstat returns "+added -removed" per tracked file changed relative to HEAD.

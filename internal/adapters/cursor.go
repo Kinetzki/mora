@@ -72,16 +72,17 @@ func (Cursor) Render(e Event, out Output) ([]byte, int) {
 	return mustJSON(resp), 0
 }
 
-// cursorContextLimit is the longest additional_context Cursor takes, in UTF-16
-// units. It drops a longer one whole.
-const cursorContextLimit = 10_000
+// contextLimit is the longest text an agent takes from a hook, in UTF-16 units.
+// Cursor drops a longer one whole. Claude Code shows its first 2,000 characters
+// and puts the rest in a file that it doesn't tell the agent to read.
+const contextLimit = 10_000
 
 func clipContext(s string) string {
 	const note = "\n\n(mora cut this short: call check_workspace_intents for the rest)"
-	if len(s) <= cursorContextLimit { // bytes are never fewer than UTF-16 units
+	if len(s) <= contextLimit { // bytes are never fewer than UTF-16 units
 		return s
 	}
-	left := cursorContextLimit - len(note)
+	left := contextLimit - len(note)
 	total, cut := 0, 0
 	for i, r := range s {
 		if total <= left {
@@ -89,7 +90,7 @@ func clipContext(s string) string {
 		}
 		total += utf16.RuneLen(r)
 	}
-	if total <= cursorContextLimit {
+	if total <= contextLimit {
 		return s
 	}
 	return s[:cut] + note
@@ -146,7 +147,7 @@ func (c Cursor) Install(env Env) ([]Change, error) {
 	if err != nil {
 		return nil, err
 	}
-	rules, err := writeRules(cursorRulesPath(env), cursorRules())
+	rules, err := writeRules(c.rulesPath(env), cursorRules())
 	if err != nil {
 		return nil, err
 	}
@@ -167,7 +168,7 @@ func (c Cursor) Uninstall(env Env) ([]Change, error) {
 	if err != nil {
 		return nil, err
 	}
-	rules, err := removeRules(cursorRulesPath(env))
+	rules, err := removeRules(c.rulesPath(env))
 	if err != nil {
 		return nil, err
 	}

@@ -80,14 +80,20 @@ func (h *Hub) toNotices(b state.NoticeBatch) api.Notices {
 }
 
 // notices reads the member's unread events on one channel, as their running
-// agent inst ("" for the developer). A failure here only loses hints, so it
-// yields empty notices instead of failing the call.
+// agent inst ("" for the developer).
 func (h *Hub) notices(m *member, channel string, inst state.InstanceID, paths []pathkey.Ref, peek bool, limit int) api.Notices {
-	b, err := h.st.Notices(h.cfg.Now(), state.NoticeQuery{Guest: m.id, Instance: inst, Channel: channel, Paths: paths, Peek: peek, Limit: limit})
+	return h.toNotices(h.news(m, state.NoticeQuery{Instance: inst, Channel: channel, Paths: paths, Peek: peek, Limit: limit}))
+}
+
+// news asks for the member's unread events. A failure here only loses hints, so
+// it yields none instead of failing the call.
+func (h *Hub) news(m *member, q state.NoticeQuery) state.NoticeBatch {
+	q.Guest = m.id
+	b, err := h.st.Notices(h.cfg.Now(), q)
 	if err != nil {
-		return api.Notices{}
+		return state.NoticeBatch{}
 	}
-	return h.toNotices(b)
+	return b
 }
 
 func toLeases(ls []state.LeaseInfo) []api.Lease {
@@ -127,7 +133,7 @@ func toPlans(ps []state.Plan, now time.Time) []api.Plan {
 func toTasks(ts []state.TaskInfo) []api.Task {
 	out := make([]api.Task, 0, len(ts))
 	for _, t := range ts {
-		out = append(out, api.Task{Name: t.Name, Instance: t.Instance, Task: t.Text, ForSecs: secs(t.For)})
+		out = append(out, api.Task{Name: t.Name, Instance: t.Instance, Task: t.Text, ForSecs: secs(t.For), IdleSecs: secs(t.Idle)})
 	}
 	return out
 }
@@ -154,7 +160,7 @@ func toRoles(rs []state.RoleInfo) []api.Role {
 func toRecipients(rs []state.Recipient) []api.Recipient {
 	out := make([]api.Recipient, 0, len(rs))
 	for _, r := range rs {
-		out = append(out, api.Recipient{Name: r.Name, Open: r.Open, Role: r.Role, Own: r.Own, Listening: r.Listening})
+		out = append(out, api.Recipient{Name: r.Name, Open: r.Open, Role: r.Role, Own: r.Own, Listening: r.Listening, Idle: r.Idle})
 	}
 	return out
 }
@@ -162,7 +168,7 @@ func toRecipients(rs []state.Recipient) []api.Recipient {
 func toMessages(ms []state.Message) []api.Message {
 	out := make([]api.Message, 0, len(ms))
 	for _, m := range ms {
-		out = append(out, api.Message{From: m.From, Own: m.Own, For: m.For, Path: m.Path, Text: m.Text, AgeSecs: secs(m.Age)})
+		out = append(out, api.Message{From: m.From, Own: m.Own, User: m.User, For: m.For, Path: m.Path, Text: m.Text, AgeSecs: secs(m.Age)})
 	}
 	return out
 }

@@ -35,7 +35,10 @@ func (h *Hub) Handler() http.Handler {
 	mux.HandleFunc("POST /v1/task", h.authed(h.handleTask))
 	mux.HandleFunc("POST /v1/role", h.authed(h.handleRole))
 	mux.HandleFunc("POST /v1/listen", h.authed(h.handleListen))
+	mux.HandleFunc("POST /v1/lane", h.authed(h.handleLane))
+	mux.HandleFunc("POST /v1/lane/leave", h.authed(h.handleLeaveLane))
 	mux.HandleFunc("POST /v1/message", h.authed(h.handleMessage))
+	mux.HandleFunc("POST /v1/tell", h.authed(h.handleTell))
 	mux.HandleFunc("POST /v1/inbox", h.authed(h.handleInbox))
 	mux.HandleFunc("GET /v1/log", h.authed(h.handleLog))
 	mux.HandleFunc("GET /v1/feed", h.authed(h.handleFeed))
@@ -49,6 +52,7 @@ func (h *Hub) Handler() http.Handler {
 	mux.HandleFunc("POST /v1/admin/invite", h.admin(h.handleInvite))
 	mux.HandleFunc("POST /v1/admin/kick", h.admin(h.handleKick))
 	mux.HandleFunc("POST /v1/admin/end", h.admin(h.handleEnd))
+	mux.HandleFunc("POST /v1/admin/stop", h.admin(h.handleStop))
 
 	mcpHandler := mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return h.mcp },
 		&mcp.StreamableHTTPOptions{Stateless: true, JSONResponse: true, MaxRequestBodyBytes: api.MaxBodyBytes})
@@ -183,11 +187,11 @@ func classify(err error) (int, string) {
 		return http.StatusRequestEntityTooLarge, api.ErrorCodeBadRequest
 	case errors.Is(err, state.ErrUnknownGuest):
 		return http.StatusUnauthorized, api.ErrorCodeUnauthorized
-	case errors.Is(err, state.ErrNotAdmin), errors.Is(err, state.ErrRoleLocked), errors.Is(err, state.ErrNotYourRole), errors.Is(err, errReadOnly):
+	case errors.Is(err, state.ErrNotAdmin), errors.Is(err, state.ErrRoleLocked), errors.Is(err, state.ErrNotYourRole), errors.Is(err, errReadOnly), errors.Is(err, errNotTheUser):
 		return http.StatusForbidden, api.ErrorCodeForbidden
 	case errors.Is(err, state.ErrUnknownRecord), errors.Is(err, state.ErrNoRecipient):
 		return http.StatusNotFound, api.ErrorCodeNotFound
-	case errors.Is(err, state.ErrNameTaken), errors.Is(err, errWrongRepo):
+	case errors.Is(err, state.ErrNameTaken), errors.Is(err, errWrongRepo), errors.Is(err, state.ErrStuck):
 		return http.StatusConflict, api.ErrorCodeConflict
 	case errors.Is(err, errBadInvite):
 		return http.StatusForbidden, api.ErrorCodeForbidden

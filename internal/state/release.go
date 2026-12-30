@@ -19,7 +19,7 @@ type ReleaseRequest struct {
 	// of the guest's agents holds; empty (the developer) releases any.
 	Instance InstanceID
 	Paths    []pathkey.Ref
-	All      bool // every lease the guest holds; Paths is ignored
+	All      bool // every lease that agent holds, or for the developer every one someone works on; Paths is ignored
 	Summary  string
 	Force    bool // host only: release whoever holds Paths
 }
@@ -54,8 +54,10 @@ func (s *State) Release(now time.Time, req ReleaseRequest) (ReleaseResult, error
 	if req.All {
 		// The guest's own leases: already distinct, and bounded by the lease
 		// limit rather than the per-call cap on what a caller may send.
+		// What nobody has claimed, or another agent left, goes only by name: its
+		// uncommitted changes would lose their protection unnoticed.
 		for _, l := range s.leasesOf(g.ID) {
-			if !heldByOtherAgent(l, req.Instance) {
+			if req.Instance == "" && !l.Parked || req.Instance != "" && l.Instance == req.Instance {
 				paths = append(paths, l.Path)
 			}
 		}
@@ -68,11 +70,14 @@ func (s *State) Release(now time.Time, req ReleaseRequest) (ReleaseResult, error
 	summary := s.clean(req.Summary)
 
 	var res ReleaseResult
-	done := map[InstanceID][]pathkey.Ref{} // by the agent that held the file, whoever released it
+	done := map[InstanceID][]*Lease{} // by the agent that held the file, whoever released it
 	for _, p := range paths {
 		if req.Force {
 			for _, l := range slices.Clone(s.leases[p.Key()]) {
-				s.endLease(now, l, g.ID, "", summary, fmt.Sprintf("host %s force-released %s from %s", g.Name, p, s.who(l)))
+				if l.Edited || summary != "" {
+					s.recordRelease(now, l, summary)
+				}
+				s.free(now, l, g.ID, EventLockReleased, fmt.Sprintf("host %s force-released %s from %s", g.Name, p, s.who(l)))
 				res.Released = append(res.Released, p)
 			}
 			continue
@@ -82,14 +87,15 @@ func (s *State) Release(now time.Time, req ReleaseRequest) (ReleaseResult, error
 			continue // another of the guest's agents is working on it
 		}
 		if l != nil {
-			edited, since := l.Edited, l.GrantedAt
-			s.endLease(now, l, g.ID, req.Instance, summary, releaseMessage(s.who(l), p, summary))
+			if l.Edited || summary != "" {
+				s.recordRelease(now, l, summary)
+			}
 			res.Released = append(res.Released, p)
 			by := cmp.Or(l.Instance, req.Instance)
-			done[by] = append(done[by], p)
-			if edited {
+			done[by] = append(done[by], l)
+			if l.Edited {
 				res.Uncommitted = append(res.Uncommitted, p)
-			} else if r := s.latestRecord(p.Key(), g.ID, since); r != nil && r.Commit != "" && !r.Pushed {
+			} else if r := s.latestRecord(p.Key(), g.ID, l.GrantedAt); r != nil && r.Commit != "" && !r.Pushed {
 				res.Unpushed = append(res.Unpushed, p)
 			}
 			continue
@@ -100,23 +106,15 @@ func (s *State) Release(now time.Time, req ReleaseRequest) (ReleaseResult, error
 		}
 	}
 	for _, by := range slices.Sorted(maps.Keys(done)) {
-		s.letGoOf(now, instanceKey{g.ID, by}, done[by], Finished{Summary: summary})
+		files := refsOf(done[by])
+		msg := fmt.Sprintf("%s released %s", s.agentName(g.ID, by), fileList(files))
+		if summary != "" {
+			msg += ": " + summary
+		}
+		s.end(now, done[by], Event{Type: EventLockReleased, Actor: g.ID, ActorInstance: req.Instance, Message: msg})
+		s.letGoOf(now, instanceKey{g.ID, by}, files, Finished{Summary: summary})
 	}
 	return res, nil
-}
-
-func releaseMessage(name string, p pathkey.Ref, summary string) string {
-	if summary == "" {
-		return fmt.Sprintf("%s released %s", name, p)
-	}
-	return fmt.Sprintf("%s released %s: %s", name, p, summary)
-}
-
-func (s *State) endLease(now time.Time, l *Lease, actor GuestID, inst InstanceID, summary, msg string) {
-	if l.Edited || summary != "" {
-		s.recordRelease(now, l, summary)
-	}
-	s.freeBy(now, l, actor, inst, EventLockReleased, msg)
 }
 
 // recordRelease writes or updates the change record for work done under l.
@@ -148,7 +146,7 @@ func (s *State) recordLate(now time.Time, g *Guest, inst InstanceID, p pathkey.R
 	} else {
 		s.addRecord(now, &Record{Path: p, Guest: g.ID, Branch: g.LastBranch, Summary: summary})
 	}
-	msg := fmt.Sprintf("%s recorded a change to %s after their lease ended: %s", g.Name, p, summary)
+	msg := fmt.Sprintf("%s recorded a change to %s after their lease ended: %s", s.agentName(g.ID, inst), p, summary)
 	if s.shared(p) { // it never had a lease
 		msg = fmt.Sprintf("%s changed %s: %s", s.agentName(g.ID, inst), p, summary)
 	}

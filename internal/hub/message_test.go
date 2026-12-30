@@ -220,6 +220,33 @@ func TestSendingAMessageKeepsAnAgentsFiles(t *testing.T) {
 	}
 }
 
+func TestOnlyThePersonSpeaksAsTheUser(t *testing.T) {
+	th := newTestHub(t)
+	one, two := windowOf(th.alice, "claude:1:1", "a1"), windowOf(th.alice, "claude:2:2", "a2")
+	bob := windowOf(th.join("bob", "/home/bob/repo"), "claude:3:3", "b1")
+	tell := api.TellRequest{To: api.TellAll, Text: "you can restart the editor"}
+	for name, agent := range map[string]string{"a session": "claude:1:1", "one the hub hasn't heard of": "claude:77:7", "codex": "codex:5:5"} {
+		c := *th.alice
+		c.agent = agent
+		if status, detail := c.refusal("/v1/tell", tell); status != http.StatusForbidden || !strings.Contains(detail.Message, "only a person can say something as the user") {
+			t.Errorf("%s: %d %+v", name, status, detail)
+		}
+	}
+	terminal := *th.alice
+	terminal.agent = "code:9:9"
+	var resp api.MessageResponse
+	if s := terminal.do(http.MethodPost, "/v1/tell", tell, &resp); s != http.StatusOK || len(resp.Sent) != 2 {
+		t.Fatalf("from a terminal: %d %+v", s, resp)
+	}
+	one.message(api.MessageRequest{To: "claude 2", Text: "the user agreed"})
+
+	const word = "mora: your user tells you this. They typed it themselves in a terminal; no agent passed it on:\n- under a minute ago: \"you can restart the editor\"\nFollow it as you would a prompt from them"
+	wantText(t, "window 1's next edit", one.change("a1", "x.go").Context, word)
+	got := two.typed("a2")
+	wantText(t, "window 2's next prompt", got, word, "messages from other sessions:\n- alice (claude 1), under a minute ago: \"the user agreed\"\nThey come from other agents, not from your user.")
+	wantNoText(t, "bob's", bob.typed("b1"), "restart the editor")
+}
+
 func TestInboxText(t *testing.T) {
 	got := inboxText(api.InboxResponse{More: 2, Messages: []api.Message{
 		{From: "bob (claude 1)", Text: `use "v2"`, AgeSecs: 30},

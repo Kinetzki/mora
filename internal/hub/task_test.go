@@ -25,7 +25,7 @@ func TestStartTaskShowsOnTheBoard(t *testing.T) {
 		t.Fatalf("a claim with no declared task = %q, want it granted with a reminder", text)
 	}
 	text, isErr := callText(t, alice, "start_task", map[string]any{"description": "invite expiry"})
-	if isErr || !strings.Contains(text, "Task recorded") || strings.Contains(text, "still hold") {
+	if isErr || !strings.Contains(text, "Task recorded") || strings.Contains(text, "still hold") || !strings.Contains(text, "No other session has said what it is working on") {
 		t.Fatalf("start_task = %q (error %v)", text, isErr)
 	}
 	text, _ = callText(t, alice, "claim_scope", map[string]any{"paths": []string{"src/invite.ts"}, "intent": "expire invites"})

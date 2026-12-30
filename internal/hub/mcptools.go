@@ -28,11 +28,17 @@ type ToolHandlers struct {
 	Message mcp.ToolHandlerFor[MessageInput, any]
 }
 
+// everyTask marks the tools a session needs for every task. Claude Code puts MCP
+// tools behind a search, so without this an agent sees only their names, and has
+// to look them up again each time its conversation was compacted.
+var everyTask = mcp.Meta{"anthropic/alwaysLoad": true}
+
 // NewMCPServer declares the MCP tools with handlers h. The hub serves it over
 // HTTP and mora mcp over stdio, so the two can't drift apart.
 func NewMCPServer(h ToolHandlers) *mcp.Server {
 	s := mcp.NewServer(&mcp.Implementation{Name: "mora", Version: api.Version}, &mcp.ServerOptions{Instructions: protocolText})
 	mcp.AddTool(s, &mcp.Tool{
+		Meta: everyTask,
 		Name: "claim_scope",
 		Description: "Claim files before changing them, so teammates' agents don't edit the same files at the same time. " +
 			"List every file the task will create, edit, delete or rename, with a one-line intent. " +
@@ -40,22 +46,30 @@ func NewMCPServer(h ToolHandlers) *mcp.Server {
 			"Claiming files you already hold renews them.",
 	}, h.Claim)
 	mcp.AddTool(s, &mcp.Tool{
+		Meta: everyTask,
 		Name: "release_scope",
 		Description: "Release files you are done with, with a one-line summary of what changed " +
 			"(mention changed function signatures, APIs or config). Teammates waiting for the files are notified and see the summary.",
 	}, h.Release)
 	mcp.AddTool(s, &mcp.Tool{
+		Meta:        everyTask,
+		Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true},
 		Name:        "check_workspace_intents",
-		Description: "Show which files teammates hold right now and why, their announced plans, and recent changes. Call it before planning work on shared code.",
+		Description: "See what every other session is working on, a teammate's or another of your user's: its task, the files it holds, its role, whose turn it is, plans and recent changes. " +
+			"Look before you plan a larger change, when you come back to a task after a break, and when a file changed that you didn't touch. " +
+			"It changes nothing, so it works in plan mode.",
 	}, h.Check)
 	mcp.AddTool(s, &mcp.Tool{
 		Name:        "broadcast_plan",
 		Description: "Announce the files you expect to touch for an upcoming task without claiming them. Teammates see the plan, and you learn about overlaps with their claims and plans.",
 	}, h.Plan)
 	mcp.AddTool(s, &mcp.Tool{
+		Meta: everyTask,
 		Name: "start_task",
-		Description: "Say in one line what this session is working on, when you begin a task and whenever the task changes. " +
-			"A session works on one task at a time; teammates and the user's other agents see it on the board.",
+		Description: "Start every task with this, before you plan it: say in one line what this session is going to do. Call it again whenever your user asks for something else. " +
+			"The reply shows what the other sessions are working on and which files they hold, so that two of them don't do the same work. " +
+			"A session works on one task at a time, and the others see it on the board. " +
+			"Where this is refused, as in plan mode, call check_workspace_intents, and this one when the work begins.",
 	}, h.Task)
 	mcp.AddTool(s, &mcp.Tool{
 		Name: "set_role",
@@ -68,6 +82,7 @@ func NewMCPServer(h ToolHandlers) *mcp.Server {
 			"The reply says how work reaches this session and what you have to start for that.",
 	}, h.Role)
 	mcp.AddTool(s, &mcp.Tool{
+		Meta: everyTask,
 		Name: "message_session",
 		Description: "Send a message to another agent session working in this repository, a teammate's or another of the user's own: " +
 			"something it needs to know, a question about a file it holds, work that fits its role, or an answer. " +
@@ -190,17 +205,17 @@ func (h *Hub) toolRelease(_ context.Context, req *mcp.CallToolRequest, in Releas
 
 func (h *Hub) toolCheck(_ context.Context, req *mcp.CallToolRequest, _ CheckInput) (*mcp.CallToolResult, any, error) {
 	return h.tool(req, func(m *member) (string, error) {
-		st := h.status(m, 10)
-		text := strings.TrimSpace(strings.TrimPrefix(briefing(st, nil, h.st.InstanceLabel(m.id, mcpInstance(req))), protocolText))
-		var recent []string
+		st := h.status(m, 30)
+		text := boardText(st, nil, h.st.InstanceLabel(m.id, mcpInstance(req)), boardFiles)
+		var recent groups
 		for _, r := range st.Records {
-			recent = append(recent, recordLines(r.Path, []api.Record{r})...)
+			recent.add(changeText(r), r.Path)
 		}
-		if len(recent) > 0 {
-			text += "\n\nRecent changes:\n- " + strings.Join(recent, "\n- ")
+		if lines := recent.lines(boardFiles); len(lines) > 0 {
+			text += "\n\nRecent changes:\n" + strings.Join(lines, "\n")
 		}
 		return text, nil
-	})
+	}, onBoard...)
 }
 
 func (h *Hub) toolPlan(_ context.Context, req *mcp.CallToolRequest, in PlanInput) (*mcp.CallToolResult, any, error) {
@@ -235,7 +250,7 @@ func (h *Hub) toolTask(_ context.Context, req *mcp.CallToolRequest, in StartTask
 			return "", err
 		}
 		return taskText(res), nil
-	})
+	}, state.EventTaskStarted, state.EventLockAcquired)
 }
 
 func (h *Hub) toolMessage(_ context.Context, req *mcp.CallToolRequest, in MessageInput) (*mcp.CallToolResult, any, error) {
@@ -277,8 +292,9 @@ func mcpBranch(req *mcp.CallToolRequest) string {
 }
 
 // tool runs fn for the calling member under h.mu and appends their unread
-// notices. Errors become tool errors the agent can read.
-func (h *Hub) tool(req *mcp.CallToolRequest, fn func(m *member) (string, error)) (*mcp.CallToolResult, any, error) {
+// notices, except those of the kinds in told, which fn's text covers. Errors
+// become tool errors the agent can read.
+func (h *Hub) tool(req *mcp.CallToolRequest, fn func(m *member) (string, error), told ...state.EventType) (*mcp.CallToolResult, any, error) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	var id state.GuestID
@@ -300,6 +316,7 @@ func (h *Hub) tool(req *mcp.CallToolRequest, fn func(m *member) (string, error))
 	if inst != "" {
 		channel += ":" + string(inst)
 	}
-	text = joinText(text, noticesText(h.notices(m, channel, inst, nil, false, 10)), h.saidOnce(m, inst, false))
+	news := h.news(m, state.NoticeQuery{Instance: inst, Channel: channel, Limit: 10, Except: told})
+	text = joinText(text, noticesText(h.toNotices(news)), h.saidOnce(m, inst, false))
 	return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: text}}}, nil, nil
 }

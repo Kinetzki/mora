@@ -126,11 +126,11 @@ func (f *mcpForwarder) call(ctx context.Context, name string, args json.RawMessa
 	sess, err := client.Find(f.env.Home, f.root)
 	switch {
 	case errors.Is(err, client.ErrNoSession):
-		return nil, errors.New("this clone isn't in a mora session, so edits aren't coordinated. Carry on, and tell the user they can run mora init to host or join one")
+		return nil, errors.New("this clone isn't in a mora session, so nobody sees what you do here. Carry on without mora. If you haven't told your user yet, tell them once that mora init hosts or joins one")
 	case err != nil:
 		return nil, fmt.Errorf("can't read this clone's mora session: %w", err)
 	case sess.Ended:
-		return nil, errors.New("the mora session this clone joined has ended, so edits aren't coordinated. Carry on, and tell the user to join the new session with mora join <link>")
+		return nil, errors.New("the mora session this clone joined has ended, so nobody sees what you do here. Carry on without mora. If you haven't told your user yet, tell them once that mora join <link> joins a new one")
 	}
 
 	ctx, cancel := context.WithTimeout(ctx, mcpCallTimeout)

@@ -15,6 +15,7 @@ const (
 	EventLockAcquired     EventType = "LOCK_ACQUIRED"
 	EventLockReleased     EventType = "LOCK_RELEASED"
 	EventIntentUpdated    EventType = "INTENT_UPDATED"
+	EventTaskStarted      EventType = "TASK_STARTED"
 	EventConflictDetected EventType = "CONFLICT_DETECTED"
 	EventLeaseExpired     EventType = "LEASE_EXPIRED"
 	EventLeaseParked      EventType = "LEASE_PARKED"
@@ -24,6 +25,7 @@ const (
 	EventFileWanted       EventType = "FILE_WANTED"
 	EventMessageSent      EventType = "MESSAGE_SENT"
 	EventRoleUpdated      EventType = "ROLE_UPDATED"
+	EventLaneRun          EventType = "LANE_RUN"
 	EventGuestJoined      EventType = "GUEST_JOINED"
 	EventGuestLeft        EventType = "GUEST_LEFT"
 )
@@ -172,6 +174,7 @@ type NoticeQuery struct {
 	Paths    []pathkey.Ref // only events touching these paths; empty means all
 	Peek     bool          // read without moving the cursor
 	Limit    int           // 0 means no limit
+	Except   []EventType   // what the caller tells the agent in some other way
 }
 
 // NoticeBatch is the result of Notices. Notices are hints: lease state in
@@ -180,6 +183,7 @@ type NoticeBatch struct {
 	Events []Event
 	More   int  // matching events left out by Limit
 	Gap    bool // events were lost to buffer overflow; re-read the board
+	Except bool // something of the kinds in NoticeQuery.Except happened, or may have
 }
 
 // Notices returns events for one of a guest's channels, skipping the reader's
@@ -205,9 +209,14 @@ func (s *State) Notices(now time.Time, q NoticeQuery) (NoticeBatch, error) {
 		keys[p.Key()] = true
 	}
 	b := NoticeBatch{Gap: cur+1 < s.feed.firstSeq()}
+	b.Except = b.Gap
 	for e := range s.feed.after(cur) {
 		own := e.Actor == g.ID && (e.ActorInstance == "" || e.ActorInstance == q.Instance)
 		if own || e.Type == EventFileWanted || e.Type == EventMessageSent || !e.visibleTo(g.ID) || !e.touches(keys) {
+			continue
+		}
+		if slices.Contains(q.Except, e.Type) {
+			b.Except = true
 			continue
 		}
 		if q.Limit > 0 && len(b.Events) >= q.Limit {
