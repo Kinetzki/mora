@@ -92,6 +92,13 @@ func (h *Hub) handleClaim(_ http.ResponseWriter, r *http.Request, m *member) (an
 	if err != nil {
 		return nil, err
 	}
+	if req.HoldSecs < 0 {
+		return nil, fmt.Errorf("%w: files can't be held for a negative time", errBadRequest)
+	}
+	tree, err := treeOf(r.Header)
+	if err != nil {
+		return nil, err
+	}
 	// The claim is the developer's, whichever agent runs the command. Only a
 	// read-only role follows that agent.
 	if reason := h.readOnlyReason(m, h.callingAgent(m, r)); reason != "" && !req.DryRun {
@@ -101,6 +108,7 @@ func (h *Hub) handleClaim(_ http.ResponseWriter, r *http.Request, m *member) (an
 		Guest:  m.id,
 		Agent:  "cli",
 		Branch: req.Branch,
+		Tree:   tree,
 		Paths:  paths,
 		Intent: req.Intent,
 		Source: state.SourceCLI,
@@ -122,10 +130,15 @@ func (h *Hub) handleWait(_ http.ResponseWriter, r *http.Request, m *member) (any
 	if err != nil {
 		return nil, err
 	}
+	tree, err := treeOf(r.Header)
+	if err != nil {
+		return nil, err
+	}
 	res, err := h.st.Claim(h.cfg.Now(), state.ClaimRequest{
 		Guest:    m.id,
 		Instance: h.callingAgent(m, r), // so the guest's other agents count as holders too
 		Branch:   req.Branch,
+		Tree:     tree,
 		Paths:    paths,
 		DryRun:   true,
 		Wait:     true,
@@ -362,6 +375,10 @@ func (h *Hub) handleCommit(_ http.ResponseWriter, r *http.Request, m *member) (a
 	if err := decode(r, &req); err != nil {
 		return nil, err
 	}
+	tree, err := treeOf(r.Header)
+	if err != nil {
+		return nil, err
+	}
 	files := make([]state.CommitFile, 0, len(req.Files))
 	for _, f := range req.Files {
 		refs, err := m.parsePaths([]string{f.Path})
@@ -373,7 +390,7 @@ func (h *Hub) handleCommit(_ http.ResponseWriter, r *http.Request, m *member) (a
 	if len(files) == 0 {
 		return api.CommitResponse{}, nil
 	}
-	released, err := h.st.Commit(h.cfg.Now(), state.CommitRequest{Guest: m.id, Instance: h.callingAgent(m, r), Sha: req.Sha, Branch: req.Branch, Files: files})
+	released, err := h.st.Commit(h.cfg.Now(), state.CommitRequest{Guest: m.id, Instance: h.callingAgent(m, r), Sha: req.Sha, Branch: req.Branch, Tree: tree, Files: files})
 	if err != nil {
 		return nil, err
 	}
@@ -441,16 +458,22 @@ func (h *Hub) handleInvite(_ http.ResponseWriter, r *http.Request, _ *member) (a
 		return nil, err
 	}
 	if req.Revoke != "" {
-		if h.revokeInvite(req.Revoke) == 0 {
-			return nil, fmt.Errorf("%w: no invite %q", state.ErrUnknownRecord, req.Revoke)
+		switch n := h.revokeInvite(req.Revoke); {
+		case n == 0 && req.Revoke == "all":
+			return nil, fmt.Errorf("%w: no invite link is open", state.ErrNotFound)
+		case n == 0:
+			return nil, fmt.Errorf("%w: no invite %q", state.ErrNotFound, req.Revoke)
 		}
 		return api.InviteResponse{}, nil
+	}
+	if req.ExpiresSecs < 0 || req.Uses < 0 {
+		return nil, fmt.Errorf("%w: an invite's time and number of uses can't be negative", errBadRequest)
 	}
 	ttl := time.Duration(req.ExpiresSecs) * time.Second
 	if ttl <= 0 {
 		ttl = DefaultInviteTTL
 	}
-	code, expires := h.newInvite(ttl, max(req.Uses, 0))
+	code, expires := h.newInvite(ttl, req.Uses)
 	return api.InviteResponse{Code: code, URL: h.InviteURL(code), ExpiresAt: expires}, nil
 }
 
@@ -473,7 +496,7 @@ func (h *Hub) handleKick(_ http.ResponseWriter, r *http.Request, host *member) (
 		// The link they joined with would let them straight back in.
 		return api.KickResponse{InvitesRevoked: h.revokeInvite("all")}, nil
 	}
-	return nil, fmt.Errorf("%w: nobody named %q", state.ErrUnknownRecord, req.Name)
+	return nil, fmt.Errorf("%w: nobody named %q", state.ErrNotFound, req.Name)
 }
 
 func (h *Hub) handleEnd(_ http.ResponseWriter, _ *http.Request, _ *member) (any, error) {

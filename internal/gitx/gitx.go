@@ -4,6 +4,7 @@ package gitx
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -24,7 +25,7 @@ import (
 var ErrNotRepo = errors.New("not inside a git repository")
 
 // Timeout bounds every git command, so a hung git can't hang an agent hook.
-const Timeout = 5 * time.Second
+var Timeout = 5 * time.Second
 
 // FindRoot walks up from dir to the nearest directory containing .git without
 // starting a process, so agent hooks can bail out fast outside a session.
@@ -54,8 +55,12 @@ type Repo struct {
 // superproject, so paths are keyed the same in every clone.
 func Open(dir string) (*Repo, error) {
 	out, err := run(dir, "rev-parse", "--show-superproject-working-tree", "--show-toplevel")
-	if err != nil {
+	switch {
+	case err == nil:
+	case strings.Contains(err.Error(), "not a git repository"), strings.Contains(err.Error(), "must be run in a work tree"):
 		return nil, ErrNotRepo
+	default:
+		return nil, err
 	}
 	lines := strings.Split(strings.TrimSpace(out), "\n")
 	return &Repo{Root: canonical(filepath.FromSlash(lines[0]))}, nil
@@ -233,9 +238,11 @@ type ChangedFile struct {
 	Blob string
 }
 
-// CommitFiles lists the files a commit changed relative to its first parent.
+// CommitFiles lists the files a commit changed. Of a merge, those are the ones
+// that differ from every parent: it is the commit that made them, and what it
+// took over unchanged is in another one.
 func (r *Repo) CommitFiles(sha string) ([]ChangedFile, error) {
-	out, err := r.Git("diff-tree", "-r", "-z", "--no-commit-id", "--root", sha)
+	out, err := r.Git("diff-tree", "-r", "-z", "-c", "--no-commit-id", "--root", sha)
 	if err != nil {
 		return nil, err
 	}
@@ -243,6 +250,7 @@ func (r *Repo) CommitFiles(sha string) ([]ChangedFile, error) {
 }
 
 // parseDiffTree reads raw diff-tree -z output: ":old new oldblob newblob S\0path\0".
+// For a merge, each parent has a colon, a mode and a blob of its own in front.
 func parseDiffTree(out string) []ChangedFile {
 	var files []ChangedFile
 	fields := strings.Split(out, "\x00")
@@ -251,7 +259,7 @@ func parseDiffTree(out string) []ChangedFile {
 		if len(meta) < 5 {
 			continue
 		}
-		blob := meta[3]
+		blob := meta[len(meta)-2]
 		if strings.Trim(blob, "0") == "" {
 			blob = ""
 		}
@@ -377,23 +385,84 @@ func (r *Repo) HooksDir() (string, error) {
 	return dir, nil
 }
 
-// Rel converts an OS path (absolute, or relative to cwd) to a repo-relative
-// slash path. ok is false for paths outside the work tree or inside .git.
+// Rel is Locate for callers that only need the file's path.
 func (r *Repo) Rel(cwd, p string) (rel string, ok bool) {
+	_, rel, ok = r.Locate(cwd, p)
+	return rel, ok
+}
+
+// Locate finds the file that an OS path (absolute, or relative to cwd) names: the
+// work tree it is in (see Tree), and its slash path there. That path is what
+// leases are keyed by, so a file has the same one in every work tree and clone. ok
+// is false for paths outside this work tree or inside .git.
+func (r *Repo) Locate(cwd, p string) (tree *Repo, rel string, ok bool) {
 	p = native(p, cwd)
 	if !filepath.IsAbs(p) {
+		if filepath.VolumeName(p) != "" {
+			return nil, "", false // the working directory of another drive
+		}
 		p = filepath.Join(cwd, p)
 	}
 	p = canonical(filepath.Clean(p))
-	root := r.Root
-	if len(p) <= len(root) || !samePath(p[:len(root)], root) || !os.IsPathSeparator(p[len(root)]) {
-		return "", false
+	if !r.contains(p) {
+		return nil, "", false
 	}
-	rel = filepath.ToSlash(p[len(root)+1:])
+	tree = r.Tree(filepath.Dir(p))
+	rel = filepath.ToSlash(p[len(tree.Root)+1:])
 	if rel == ".git" || strings.HasPrefix(rel, ".git/") {
-		return "", false
+		return nil, "", false
 	}
-	return rel, true
+	return tree, rel, true
+}
+
+// contains reports whether the canonical path p is below the work tree's root.
+func (r *Repo) contains(p string) bool {
+	return len(p) > len(r.Root) && samePath(p[:len(r.Root)], r.Root) && os.IsPathSeparator(p[len(r.Root)])
+}
+
+// Tree returns the work tree of this repository that the canonical directory dir
+// is in: a linked one inside this one, which is where Claude Code makes them
+// (.claude/worktrees/<name>), or else r itself. A submodule or another
+// repository belongs to the work tree around it. Hooks ask on every edit, so this
+// reads files and starts no git.
+func (r *Repo) Tree(dir string) *Repo {
+	for ; r.contains(dir); dir = filepath.Dir(dir) {
+		if _, shared := linkedGitDir(dir); shared != "" {
+			own, common := linkedGitDir(r.Root)
+			if samePath(canonical(shared), canonical(cmp.Or(common, own, filepath.Join(r.Root, ".git")))) {
+				return &Repo{Root: dir}
+			}
+		}
+	}
+	return r
+}
+
+// linkedGitDir returns the git directory of the work tree at root when that is
+// elsewhere, which a file .git says, and the one it shares with the repository's
+// other work trees when root is a linked one. A submodule shares none.
+func linkedGitDir(root string) (own, shared string) {
+	data, err := os.ReadFile(filepath.Join(root, ".git"))
+	if err != nil {
+		return "", "" // no top of a work tree, or .git is a directory
+	}
+	link, ok := strings.CutPrefix(string(data), "gitdir:")
+	if !ok {
+		return "", ""
+	}
+	own = below(root, link)
+	if data, err = os.ReadFile(filepath.Join(own, "commondir")); err != nil {
+		return own, ""
+	}
+	return own, below(own, string(data))
+}
+
+// below resolves a path that git wrote into a file, relative to dir or absolute.
+func below(dir, p string) string {
+	p = filepath.FromSlash(strings.TrimSpace(p))
+	if filepath.IsAbs(p) {
+		return p
+	}
+	return filepath.Join(dir, p)
 }
 
 // Canonical spells a directory the way Repo.Root is spelled, so the path an
@@ -439,14 +508,48 @@ func samePath(a, b string) bool {
 // Windows itself reads it. Go doesn't count such a path as absolute, so
 // without this it would be joined to cwd and look like a file in the clone.
 func native(p, cwd string) string {
-	if runtime.GOOS != "windows" || p == "" || !os.IsPathSeparator(p[0]) || (len(p) > 1 && os.IsPathSeparator(p[1])) {
-		return p // not Windows, relative, has a drive letter, or UNC
+	if runtime.GOOS != "windows" || p == "" {
+		return p
+	}
+	p = plainName(p, cwd)
+	if p == "" || !os.IsPathSeparator(p[0]) || (len(p) > 1 && os.IsPathSeparator(p[1])) {
+		return p // relative, has a drive letter, or UNC
 	}
 	rest := strings.TrimPrefix(filepath.ToSlash(p), "/mnt")
 	if len(rest) >= 2 && isDriveLetter(rest[1]) && (len(rest) == 2 || rest[2] == '/') {
 		return strings.ToUpper(rest[1:2]) + `:\` + filepath.FromSlash(strings.TrimPrefix(rest[2:], "/"))
 	}
 	return filepath.VolumeName(cwd) + filepath.FromSlash(p)
+}
+
+// plainName undoes the longer names Windows has for a file, each of which would
+// get past the lease on it: \\?\C:\a.go, C:a.go from a working directory on C:, and
+// a.go::$DATA or src::$INDEX_ALLOCATION\a.go, which name a stream.
+func plainName(p, cwd string) string {
+	if !strings.ContainsAny(p, ":?") && !strings.HasPrefix(filepath.ToSlash(p), "//./") {
+		return p
+	}
+	full := filepath.FromSlash(p)
+	for _, device := range []string{`\\?\`, `\\.\`} {
+		rest, ok := strings.CutPrefix(full, device)
+		switch {
+		case !ok:
+		case len(rest) > 1 && isDriveLetter(rest[0]) && rest[1] == ':':
+			full = rest
+		case len(rest) > 4 && strings.EqualFold(rest[:4], `UNC\`):
+			full = `\\` + rest[4:]
+		}
+	}
+	vol := filepath.VolumeName(full)
+	names := strings.Split(full[len(vol):], `\`)
+	for i, name := range names {
+		names[i], _, _ = strings.Cut(name, ":")
+	}
+	rest := strings.Join(names, `\`)
+	if vol != "" && !filepath.IsAbs(full) && strings.EqualFold(vol, filepath.VolumeName(cwd)) {
+		return rest
+	}
+	return vol + rest
 }
 
 func isDriveLetter(c byte) bool { return 'a' <= c && c <= 'z' || 'A' <= c && c <= 'Z' }
@@ -469,10 +572,25 @@ func runTimeout(dir string, timeout time.Duration, args ...string) (string, erro
 	cmd.Stdout, cmd.Stderr = &stdout, &stderr
 	if err := cmd.Run(); err != nil {
 		msg := strings.TrimSpace(stderr.String())
-		if msg == "" {
+		switch {
+		case ctx.Err() != nil:
+			msg = fmt.Sprintf("timed out after %s", timeout)
+		case msg == "":
 			msg = err.Error()
 		}
-		return stdout.String(), fmt.Errorf("git %s: %s", args[0], msg)
+		return stdout.String(), fmt.Errorf("git %s: %s", subcommand(args), msg)
 	}
 	return stdout.String(), nil
+}
+
+// subcommand finds what git was asked to do behind its own options.
+func subcommand(args []string) string {
+	for i := 0; i < len(args); i++ {
+		if args[i] == "-c" {
+			i++
+		} else if !strings.HasPrefix(args[i], "-") {
+			return args[i]
+		}
+	}
+	return ""
 }

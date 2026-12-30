@@ -146,7 +146,12 @@ func (s *State) finish(now time.Time, by instanceKey, f Finished) {
 		if k.guest != by.guest || k == by || !r.Watch {
 			continue
 		}
-		r.work = append(r.work, f)
+		done := f
+		if i := slices.IndexFunc(r.work, func(w Finished) bool { return f.Commit != "" && w.Commit == f.Commit && w.By == f.By }); i >= 0 {
+			done.Files = slices.Concat(r.work[i].Files, f.Files) // a commit of more than Config.MaxPathsPerCall files comes in parts
+			r.work = slices.Delete(r.work, i, i+1)
+		}
+		r.work = append(r.work, done)
 		if over := len(r.work) - s.cfg.MaxFinished; over > 0 {
 			r.work = slices.Delete(r.work, 0, over)
 		}

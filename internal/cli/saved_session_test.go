@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -108,6 +109,48 @@ func TestRestartKeepsTheSession(t *testing.T) {
 	eventually(t, "the saved session goes with it", func() bool { return len(savedFiles(t, alice)) == 0 })
 	if code, _, errOut := run("", "restart"); code != ExitError || !strings.Contains(errOut, "no session here to go on with") {
 		t.Fatalf("restarting an ended session: exit %d, %s", code, errOut)
+	}
+}
+
+// A hub stops listening before it answers its last requests, and writes its
+// session only after them.
+func TestRestartWaitsForTheHandOver(t *testing.T) {
+	t.Parallel()
+	env, root := &Env{Home: t.TempDir(), Now: time.Now}, t.TempDir()
+	write := func(handedOver bool) error {
+		data, err := json.Marshal(savedSession{SavedAt: time.Now(), HandedOver: handedOver})
+		if err != nil {
+			return err
+		}
+		return client.ReplaceFile(hubFile(env, root, ".session.json"), data)
+	}
+	if err := os.MkdirAll(filepath.Join(env.Home, "hubs"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := write(false); err != nil {
+		t.Fatal(err)
+	}
+	var handing atomic.Bool
+	written := make(chan error, 1)
+	var srv *httptest.Server
+	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		srv.Listener.Close()
+		time.AfterFunc(500*time.Millisecond, func() {
+			handing.Store(true)
+			written <- write(true)
+		})
+		_, _ = w.Write([]byte("{}"))
+	}))
+	defer srv.Close()
+	sess := client.ForRoot(env.Home, root)
+	sess.HubURL, sess.Token, sess.Host = srv.URL, "token", true
+
+	err := stopHub(context.Background(), env, root, sess)
+	if early := !handing.Load(); err != nil || early {
+		t.Errorf("stopHub = %v, before the hub handed over = %v", err, early)
+	}
+	if err := <-written; err != nil {
+		t.Fatal(err)
 	}
 }
 

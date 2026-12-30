@@ -59,8 +59,12 @@ func runTurn(ctx context.Context, env *Env, args []string) error {
 		return showLanes(ctx, env, *asJSON)
 	case pos[0] == "take" && len(pos) >= 2:
 		return takeLane(ctx, env, pos[1], strings.Join(pos[2:], " "), *first)
+	case pos[0] == "take":
+		return usagef("name the lane, and what you need it for: mora turn take rust \"what for\"")
 	case pos[0] == "end" && len(pos) == 2:
 		return endLane(ctx, env, pos[1])
+	case pos[0] == "end":
+		return usagef("name the one lane whose turn is over: mora turn end rust. mora turn lists them")
 	}
 	return usagef("to run a command when it is its turn: mora turn %s -- <command>. Without one, mora turn lists the lanes, and mora turn take and mora turn end hold one by hand", cmp.Or(pos[len(pos)-1], "<lane>"))
 }

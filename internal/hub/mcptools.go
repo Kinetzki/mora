@@ -10,6 +10,7 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"mora/internal/api"
+	"mora/internal/pathkey"
 	"mora/internal/state"
 )
 
@@ -137,7 +138,11 @@ func (h *Hub) toolClaim(_ context.Context, req *mcp.CallToolRequest, in ClaimInp
 		if reason := h.readOnlyReason(m, mcpInstance(req)); reason != "" {
 			return "", fmt.Errorf("%w: %s", errReadOnly, reason)
 		}
-		res, err := h.st.Claim(h.cfg.Now(), state.ClaimRequest{Guest: m.id, Instance: mcpInstance(req), Agent: "mcp", Branch: mcpBranch(req), Paths: paths, Intent: in.Intent})
+		tree, err := mcpTree(req)
+		if err != nil {
+			return "", err
+		}
+		res, err := h.st.Claim(h.cfg.Now(), state.ClaimRequest{Guest: m.id, Instance: mcpInstance(req), Agent: "mcp", Branch: mcpBranch(req), Tree: tree, Paths: paths, Intent: in.Intent})
 		if err != nil {
 			return "", err
 		}
@@ -280,8 +285,8 @@ func (h *Hub) working(m *member, req *mcp.CallToolRequest) error {
 	return h.st.AgentActive(h.cfg.Now(), m.id, mcpInstance(req), "")
 }
 
-// mcpBranch is the branch mora mcp reports the clone is on; "" when unknown,
-// and then the guest's last reported branch applies.
+// mcpBranch is the branch that mora mcp says a call is about; "" when unknown, and
+// then the one the clone was last seen on applies.
 func mcpBranch(req *mcp.CallToolRequest) string {
 	if req.Extra == nil || req.Extra.Header == nil {
 		return ""
@@ -291,6 +296,14 @@ func mcpBranch(req *mcp.CallToolRequest) string {
 		return ""
 	}
 	return branch // state cleans it like any branch a client reports
+}
+
+// mcpTree is the linked work tree that mora mcp says a call is about.
+func mcpTree(req *mcp.CallToolRequest) (pathkey.Ref, error) {
+	if req.Extra == nil {
+		return pathkey.Ref{}, nil
+	}
+	return treeOf(req.Extra.Header)
 }
 
 // tool runs fn for the calling member under h.mu and appends their unread

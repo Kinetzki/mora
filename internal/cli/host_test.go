@@ -141,6 +141,34 @@ func TestBackgroundHostStopsTheHubWhenCanceled(t *testing.T) {
 	}
 }
 
+// With an idle time of 0 every lock would run out as it is made, and a link that
+// lasts for less than nothing would be printed all the same.
+func TestTimesAndNumbersThatCannotWorkAreRefused(t *testing.T) {
+	t.Parallel()
+	alice := hosted(t)
+	fresh := newPerson(t, newOrigin(t), "alice")
+	for _, args := range [][]string{
+		{"host", "--idle-ttl", "0"}, {"host", "--idle-ttl", "-5m"}, {"host", "--idle-ttl", "900ms"},
+		{"host", "--parked-ttl", "0"}, {"host", "--invite-ttl", "-1h"}, {"host", "--invite-uses", "-1"},
+		{"invite", "--expires", "-1h"}, {"invite", "--expires", "500ms"}, {"invite", "--expires", "0"}, {"invite", "--uses", "-2"},
+		{"agent", "claim", "src/a.go", "--intent", "x", "--for", "-1h"}, {"agent", "claim", "src/a.go", "--intent", "x", "--for", "0"},
+	} {
+		p := alice
+		if args[0] == "host" {
+			p = fresh
+		}
+		flag := args[len(args)-2]
+		if code, out, errOut := p.run("", args...); code != ExitUsage || !strings.Contains(errOut, flag+" ") || out != "" {
+			t.Errorf("mora %s: exit %d, %q, %q; want a usage error about %s", strings.Join(args, " "), code, out, errOut, flag)
+		}
+	}
+	if l := leaseOf(t, alice, "src/a.go"); l != nil {
+		t.Errorf("a refused claim took the file: %+v", l)
+	}
+	alice.mustRun("invite", "--expires", "1s", "--uses", "0") // 0 uses: any number
+	alice.mustRun("agent", "claim", "src/a.go", "--intent", "x", "--for", "1s")
+}
+
 func TestEndClearsTheSessionOfAHubThatDied(t *testing.T) {
 	if _, err := exec.LookPath("git"); err != nil {
 		t.Skip("git not installed")

@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"context"
 	"encoding/json"
+	"flag"
 	"fmt"
 	"net/http"
 	"net/url"
@@ -253,6 +254,14 @@ func runClaim(ctx context.Context, env *Env, args []string) error {
 	}
 	if strings.TrimSpace(*intent) == "" {
 		return usagef("--intent is required: say what you are about to change, so teammates know")
+	}
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == "for" {
+			err = checkLasts("for", *hold)
+		}
+	})
+	if err != nil {
+		return err
 	}
 	return claimOrCheck(ctx, env, pos, api.ClaimRequest{Intent: *intent, HoldSecs: int64(hold.Seconds())}, *asJSON)
 }

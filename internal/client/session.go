@@ -2,6 +2,7 @@ package client
 
 import (
 	"bytes"
+	"cmp"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -10,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"time"
 )
 
@@ -50,6 +52,10 @@ type Session struct {
 	Ended     bool                 `json:"ended,omitempty"`     // the hub said the session is over
 	HubDownAt time.Time            `json:"hubDownAt,omitempty"` // last failed call, for the circuit breaker
 	Fetched   map[string]time.Time `json:"fetched,omitempty"`   // teammates' commits last fetched for, by sha
+
+	// Tree is the linked work tree inside the clone that this command runs in, as
+	// its path there; "" for the clone itself.
+	Tree string `json:"-"`
 
 	path string
 }
@@ -96,7 +102,11 @@ func ForRoot(home, root string) *Session {
 }
 
 func loadFile(path string) (*Session, error) {
-	data, err := os.ReadFile(path)
+	var data []byte
+	err := onceFree(func() (err error) {
+		data, err = os.ReadFile(path)
+		return err
+	})
 	if err != nil {
 		return nil, err
 	}
@@ -139,11 +149,26 @@ func ReplaceFile(path string, data []byte) error {
 	if err := tmp.Close(); err != nil {
 		return err
 	}
-	// Windows refuses to replace a file while someone reads it, which is over in
-	// a moment.
+	return onceFree(func() error { return os.Rename(tmp.Name(), path) })
+}
+
+// RemoveFile deletes a file that others may be reading. One that isn't there is fine.
+func RemoveFile(path string) error {
+	err := onceFree(func() error { return os.Remove(path) })
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	return err
+}
+
+// onceFree tries again while Windows refuses use of a file because another process
+// has it open, which is over in a moment. Every hook reads the session file, and a
+// session that ends just then must not leave it behind.
+func onceFree(use func() error) error {
+	const sharingViolation = syscall.Errno(32)
 	for try := 0; ; try++ {
-		err := os.Rename(tmp.Name(), path)
-		if err == nil || !isWindows() || !errors.Is(err, os.ErrPermission) || try == 20 {
+		err := use()
+		if !isWindows() || try == 20 || !errors.Is(err, os.ErrPermission) && !errors.Is(err, sharingViolation) {
 			return err
 		}
 		time.Sleep(10 * time.Millisecond)
@@ -170,16 +195,15 @@ func (s *Session) Update() error {
 
 // Remove deletes the session file and the offline edits noted beside it.
 func (s *Session) Remove() error {
-	for _, path := range []string{s.path, s.offlineFile()} {
-		if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
-			return err
-		}
-	}
-	return nil
+	return cmp.Or(RemoveFile(s.path), RemoveFile(s.offlineFile()))
 }
 
 // Client returns a hub client for this session.
-func (s *Session) Client(timeout time.Duration) *Client { return New(s.HubURL, s.Token, timeout) }
+func (s *Session) Client(timeout time.Duration) *Client {
+	c := New(s.HubURL, s.Token, timeout)
+	c.Tree = s.Tree
+	return c
+}
 
 // Breaking reports whether the hub failed recently enough to skip calling it.
 func (s *Session) Breaking(now time.Time) bool {
@@ -306,7 +330,7 @@ func (s *Session) DropOffline(e OfflineEdits) error {
 	case !ok:
 		return nil // another hook reported them at the same time and dropped them first
 	case len(rest) == 0:
-		return os.Remove(s.offlineFile())
+		return RemoveFile(s.offlineFile())
 	}
 	return ReplaceFile(s.offlineFile(), rest)
 }

@@ -152,7 +152,7 @@ func (s *State) DropRole(now time.Time, guest GuestID, by InstanceID, session st
 	case k.guest != guest || by != "" && k.id != by:
 		return RoleInfo{}, ErrNotYourRole
 	case r == nil:
-		return RoleInfo{}, fmt.Errorf("%w: this session has no role", ErrUnknownRecord)
+		return RoleInfo{}, fmt.Errorf("%w: this session has no role", ErrNotFound)
 	case by != "" && r.ReadOnly:
 		return RoleInfo{}, ErrRoleLocked
 	}
@@ -179,7 +179,7 @@ func (s *State) roleCalled(guest GuestID, name string) (instanceKey, error) {
 	}
 	switch len(byRole) {
 	case 0:
-		return instanceKey{}, fmt.Errorf("%w: no session with a role is called %q", ErrUnknownRecord, name)
+		return instanceKey{}, fmt.Errorf("%w: no session with a role is called %q", ErrNotFound, name)
 	case 1:
 		return byRole[0], nil
 	}

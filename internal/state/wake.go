@@ -138,6 +138,7 @@ func (s *State) endWaits(who waiter, which func(wait) bool) {
 
 // blocked reports whether anyone keeps w from the file.
 func (s *State) blocked(key string, w waiter) bool {
-	_, blocking, _ := s.holdersOf(key, w.guest, w.inst, s.guests[w.guest].LastBranch)
+	branch := cmp.Or(s.waiters[key][w].branch, s.guests[w.guest].LastBranch)
+	_, blocking, _ := s.holdersOf(key, w.guest, w.inst, branch)
 	return len(blocking) > 0
 }

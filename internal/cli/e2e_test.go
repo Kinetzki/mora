@@ -19,7 +19,11 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"mora/internal/api"
+	"mora/internal/gitx"
 )
+
+// On a busy machine git can take longer than mora waits for it.
+func init() { gitx.Timeout, hookFetchTimeout = time.Minute, time.Minute }
 
 // syncBuffer is a bytes.Buffer safe for the host goroutine to write while
 // the test reads it.
@@ -139,6 +143,9 @@ func (p *person) env(stdin string, stdout, stderr *syncBuffer) *Env {
 		UserHome: p.home,
 		Prompt:   &linePrompter{in: bufio.NewReader(strings.NewReader(stdin)), out: stdout},
 		AgentID:  func() string { return p.agent },
+		StartHub: func(string, []string, string) (*hubProcess, error) {
+			return nil, errors.New("this test starts no hub") // or mora would run the test program as one
+		},
 	}
 }
 

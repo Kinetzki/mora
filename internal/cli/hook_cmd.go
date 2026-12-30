@@ -2,14 +2,15 @@ package cli
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
-	"net/http"
 	"os"
+	"path"
 	"path/filepath"
 	"runtime/debug"
 	"slices"
@@ -24,11 +25,14 @@ import (
 
 const (
 	hookTimeout       = 2 * time.Second // below the 5 s timeout mora writes into agent hook configs
-	hookFetchTimeout  = 2 * time.Second // after the hub call, still inside those 5 s
 	replayTimeout     = time.Second     // the hub has just answered, so it won't take long
+	elsewhereTime     = 2 * time.Second // for looking at other work trees at the end of a turn, whose hook has 10 s
 	sessionEndTimeout = time.Second     // Codex gives SessionEnd hooks 1-3 s
 	maxHookPaths      = 200
+	keepSnapshots     = 24 * time.Hour // a command that runs longer goes unreported
 )
+
+var hookFetchTimeout = 2 * time.Second // after the hub call, still inside the agent's 5 s
 
 // runHook serves `mora hook <agent> <event>`, called by coding agents. It
 // must never break the agent: every failure allows the edit (fail open) and,
@@ -74,13 +78,15 @@ func runHook(ctx context.Context, env *Env, args []string) (code int) {
 	if err != nil || sess.Ended {
 		return ExitOK
 	}
+	clone := &gitx.Repo{Root: sess.RepoRoot}
+	at := placeOf(clone, in.Cwd)
 	if event == adapters.Wake {
 		if adapter.Name() != "claude" {
 			return ExitOK
 		}
-		return runWake(ctx, env, sess.RepoRoot)
+		return runWake(ctx, env, at.repo.Root)
 	}
-	run := &hookRun{ctx: ctx, env: env, agent: adapter.Name(), instance: env.agentID(), sess: sess, repo: &gitx.Repo{Root: sess.RepoRoot}, in: in, session: safeSessionID(in.Session)}
+	run := &hookRun{ctx: ctx, env: env, agent: adapter.Name(), instance: env.agentID(), sess: sess, clone: clone, at: at, in: in, session: safeSessionID(in.Session)}
 	out := run.handle(event)
 	if out.Deny {
 		out.Reason = joinLines(out.Reason, run.replayed)
@@ -100,7 +106,8 @@ type hookRun struct {
 	agent    string
 	instance string // the running agent (window) the hook fires in, so the hub tells parallel agents apart
 	sess     *client.Session
-	repo     *gitx.Repo
+	clone    *gitx.Repo
+	at       place // where in the clone the agent works
 	in       adapters.Input
 	session  string
 	ran      time.Duration // how long the shell command ran whose changes are reported; 0 for none
@@ -117,53 +124,74 @@ func (r *hookRun) client(timeout time.Duration) *client.Client {
 func (r *hookRun) handle(event adapters.Event) adapters.Output {
 	switch event {
 	case adapters.SessionStart:
-		dirty, _ := r.repo.Dirty()
-		resp, err := r.call("session-start", api.HookRequest{Branch: r.repo.Branch(), Dirty: capPaths(dirty), Source: r.in.Source}, hookTimeout)
+		dirty, _ := r.at.repo.Dirty()
+		resp, err := r.call(r.at, "session-start", api.HookRequest{Branch: r.at.repo.Branch(), Dirty: capPaths(dirty), Source: r.in.Source}, hookTimeout)
 		return adapters.Output{Context: joinLines(resp.Context, r.failure(err))}
 	case adapters.Prompt:
-		resp, err := r.call("prompt", api.HookRequest{Branch: r.repo.Branch(), Source: r.in.Source}, hookTimeout)
+		resp, err := r.call(r.at, "prompt", api.HookRequest{Branch: r.at.repo.Branch(), Source: r.in.Source}, hookTimeout)
 		return adapters.Output{Context: joinLines(resp.Context, r.failure(err))}
 	case adapters.PreEdit:
 		return r.preEdit()
 	case adapters.PostEdit:
-		paths := r.paths()
-		if len(paths) == 0 {
-			return adapters.Output{}
+		var said []string
+		for _, files := range r.edited() {
+			resp, err := r.call(files.place, "post-edit", api.HookRequest{Branch: files.repo.Branch(), Paths: files.paths}, hookTimeout)
+			if client.IsUnreachable(err) {
+				r.rememberOffline(files)
+			}
+			said = append(said, resp.Context, r.failure(err))
 		}
-		resp, err := r.call("post-edit", api.HookRequest{Branch: r.repo.Branch(), Paths: paths}, hookTimeout)
-		if client.IsUnreachable(err) {
-			r.rememberOffline(paths)
-		}
-		return adapters.Output{Context: joinLines(resp.Context, r.failure(err))}
+		return adapters.Output{Context: joinLines(said...)}
 	case adapters.PreShell:
 		r.saveShellSnapshot()
 		return adapters.Output{}
 	case adapters.PostShell, adapters.PostShellFailed:
 		return r.postShell()
 	case adapters.Stop:
-		dirty, err := r.repo.Dirty()
+		left, err := r.at.uncommitted()
 		if err != nil {
 			// An empty list would tell the hub every file was reverted, and it
 			// would free the leases that protect uncommitted work.
 			warnf(r.env, "mora: couldn't list modified files (%v), so this turn's snapshot was skipped\n", err)
 			return adapters.Output{}
 		}
-		capped := capPaths(dirty)
-		_, err = r.call("stop", api.HookRequest{Source: r.in.Source, Dirty: capped, Diffstat: r.repo.Numstat(capped), Complete: len(capped) == len(dirty)}, hookTimeout)
+		left.Source = r.in.Source
+		resp, err := r.call(r.at, "stop", left, hookTimeout)
 		if err != nil && !client.IsUnreachable(err) && !client.IsSessionGone(err) {
 			warnf(r.env, "mora: %v\n", err)
 		}
+		r.lookElsewhere(resp.Trees)
 		return adapters.Output{}
 	case adapters.SessionEnd:
-		_, _ = r.call("session-end", api.HookRequest{}, sessionEndTimeout) // leases expire on their own if this is lost
+		_, _ = r.call(r.at, "session-end", api.HookRequest{}, sessionEndTimeout) // leases expire on their own if this is lost
 		return adapters.Output{}
 	}
 	return adapters.Output{}
 }
 
+// lookElsewhere reports what is modified in the work trees this turn didn't end in,
+// as far as files of the user's are held for changes there. Undoing the changes or
+// removing the work tree ends them, and no session may be left there to say so. It
+// speaks for the user: with a session, it would be at work again.
+func (r *hookRun) lookElsewhere(trees []string) {
+	until := time.Now().Add(elsewhereTime)
+	for _, name := range trees {
+		if name == r.at.name || time.Now().After(until) {
+			continue
+		}
+		at, left, err := changesIn(r.clone, name)
+		if err == nil {
+			_, err = at.post(r.ctx, r.sess.Client(hookTimeout), "stop", left)
+		}
+		if err != nil {
+			warnf(r.env, "mora: couldn't report what is modified in %s: %v\n", cmp.Or(name, r.clone.Root), err)
+		}
+	}
+}
+
 func (r *hookRun) preEdit() adapters.Output {
-	paths := r.paths()
-	if len(paths) == 0 {
+	edited := r.edited()
+	if len(edited) == 0 {
 		return adapters.Output{}
 	}
 	if r.in.Subagent {
@@ -171,67 +199,66 @@ func (r *hookRun) preEdit() adapters.Output {
 		// work from the parent's: the session would be on two tasks at once.
 		return adapters.Output{Deny: true, Reason: subagentEditReason}
 	}
-	branch := r.repo.Branch()
-	r.wakes = r.agent == "claude" && r.env.startedAgain(r.repo.Root, r.instance)
-	resp, err := r.call("pre-edit", api.HookRequest{Branch: branch, Paths: paths}, hookTimeout)
-	if err != nil {
-		if client.IsUnreachable(err) {
-			r.rememberOffline(paths)
+	r.wakes = r.agent == "claude" && r.env.startedAgain(r.clone, r.instance)
+	var said []string
+	for _, files := range edited {
+		branch := files.repo.Branch()
+		resp, err := r.call(files.place, "pre-edit", api.HookRequest{Branch: branch, Paths: files.paths}, hookTimeout)
+		if err != nil {
+			if client.IsUnreachable(err) {
+				r.rememberOffline(files)
+			}
+			said = append(said, r.failure(err))
+			continue
 		}
-		return adapters.Output{Context: r.failure(err)}
+		if resp.Deny {
+			return adapters.Output{Deny: true, Reason: joinLines(append([]string{resp.Reason}, said...)...)}
+		}
+		warnings, settled := staleWarnings(files.repo, resp.Paths, branch, r.sess.IntegrationBranch, r.fetcher(files.repo))
+		settle(r.ctx, r.sess, settled)
+		said = append(said, resp.Context)
+		if len(warnings) > 0 {
+			said = append(said, "mora: before editing, note:\n- "+strings.Join(warnings, "\n- "))
+		}
 	}
-	if resp.Deny {
-		return adapters.Output{Deny: true, Reason: resp.Reason}
-	}
-	warnings, settled := staleWarnings(r.repo, resp.Paths, branch, r.sess.IntegrationBranch, r.fetcher())
-	settle(r.ctx, r.sess, settled)
-	text := resp.Context
-	if len(warnings) > 0 {
-		text = joinLines(text, "mora: before editing, note:\n- "+strings.Join(warnings, "\n- "))
-	}
-	return adapters.Output{Context: text}
+	return adapters.Output{Context: joinLines(said...)}
 }
 
 // fetcher fetches a teammate's branch at most once per missing commit per
 // client.FetchWindow, within what is left of the hook's time budget.
-func (r *hookRun) fetcher() fetcher {
+func (r *hookRun) fetcher(repo *gitx.Repo) fetcher {
 	return func(branch, commit string) bool {
 		if !r.sess.ShouldFetch(commit, r.env.Now()) {
 			return false
 		}
 		r.save()
-		return fetchBranch(r.repo, branch, hookFetchTimeout)
+		return fetchBranch(repo, branch, hookFetchTimeout)
 	}
 }
 
-// paths turns the tool call's paths into repo-relative ones, dropping files
-// outside the clone, inside .git, or ignored by git.
-func (r *hookRun) paths() []string {
-	var rel []string
-	for _, p := range r.in.Paths {
-		if q, ok := r.repo.Rel(r.in.Cwd, p); ok && !slices.Contains(rel, q) {
-			rel = append(rel, q)
-		}
+// edited lists the files the tool call names, without those outside the clone,
+// inside .git, or ignored by git. A work tree is often in an ignored folder, so
+// each has its own say.
+func (r *hookRun) edited() []filesAt {
+	found := locate(r.clone, r.in.Cwd, r.in.Paths)
+	for i, at := range found {
+		ignored := at.repo.Ignored(at.paths)
+		found[i].paths = slices.DeleteFunc(at.paths, func(p string) bool { return ignored[p] })
 	}
-	if len(rel) == 0 {
-		return nil
-	}
-	ignored := r.repo.Ignored(rel)
-	return slices.DeleteFunc(rel, func(p string) bool { return ignored[p] })
+	return slices.DeleteFunc(found, func(at filesAt) bool { return len(at.paths) == 0 })
 }
 
-// call posts one hook event to the hub. A recent failure skips the network
+// call posts one hook event about at to the hub. A recent failure skips the network
 // for a while (circuit breaker) so an offline hub costs one timeout, not one
 // per edit. Once the hub answers again, files edited meanwhile are claimed.
-func (r *hookRun) call(event string, req api.HookRequest, timeout time.Duration) (api.HookResponse, error) {
-	var resp api.HookResponse
+func (r *hookRun) call(at place, event string, req api.HookRequest, timeout time.Duration) (api.HookResponse, error) {
 	now := r.env.Now()
 	if r.sess.Breaking(now) {
-		return resp, fmt.Errorf("%w (skipped for %s after a recent failure)", client.ErrUnreachable, client.BreakerWindow)
+		return api.HookResponse{}, fmt.Errorf("%w (skipped for %s after a recent failure)", client.ErrUnreachable, client.BreakerWindow)
 	}
 	req.Session, req.Agent = r.session, r.agent
 	heard := event != "stop" && event != "session-end" // agents ignore what these two hooks print
-	err := r.client(timeout).Do(r.ctx, http.MethodPost, "/v1/hook/"+event, req, &resp)
+	resp, err := at.post(r.ctx, r.client(timeout), event, req)
 	switch {
 	case client.IsUnreachable(err):
 		r.sess.HubDownAt = now
@@ -258,8 +285,12 @@ func (r *hookRun) call(event string, req api.HookRequest, timeout time.Duration)
 	return resp, nil
 }
 
-func (r *hookRun) rememberOffline(paths []string) {
-	if err := r.sess.AddOffline(paths...); err != nil {
+func (r *hookRun) rememberOffline(files filesAt) {
+	inClone := make([]string, len(files.paths))
+	for i, p := range files.paths {
+		inClone[i] = path.Join(files.name, p)
+	}
+	if err := r.sess.AddOffline(inClone...); err != nil {
 		warnf(r.env, "mora: couldn't note the edited files for later: %v\n", err)
 	}
 }
@@ -273,10 +304,14 @@ func (r *hookRun) replayOffline() {
 	if err == nil && len(batch.Paths) == 0 {
 		return
 	}
-	var back api.HookResponse
-	if err == nil {
-		err = r.sess.Client(replayTimeout).Do(r.ctx, http.MethodPost, "/v1/hook/post-edit",
-			api.HookRequest{Agent: r.agent, Branch: r.repo.Branch(), Paths: batch.Paths}, &back)
+	var said []string
+	for _, files := range locate(r.clone, r.clone.Root, batch.Paths) {
+		if err != nil {
+			break
+		}
+		var back api.HookResponse
+		back, err = files.post(r.ctx, r.sess.Client(replayTimeout), "post-edit", api.HookRequest{Agent: r.agent, Branch: files.repo.Branch(), Paths: files.paths})
+		said = append(said, back.Context)
 	}
 	if err == nil {
 		err = r.sess.DropOffline(batch)
@@ -284,8 +319,8 @@ func (r *hookRun) replayOffline() {
 	if err != nil {
 		warnf(r.env, "mora: couldn't report the files edited while the hub was unreachable: %v\n", err)
 	}
-	if back.Context != "" {
-		r.replayed = "mora: the hub is reachable again. About the files edited in this clone while it wasn't:\n\n" + back.Context
+	if text := joinLines(said...); text != "" {
+		r.replayed = "mora: the hub is reachable again. About the files edited in this clone while it wasn't:\n\n" + text
 	}
 }
 
@@ -318,9 +353,14 @@ const (
 		"Don't change more files; say in your report which files this command changed, so the main conversation can review them."
 )
 
-// Shell commands (formatters, codegen, sed -i) edit files without an edit
-// tool. A snapshot of modified files before the command, diffed after it,
-// shows what the command touched.
+// shellSnapshot is what was modified in a work tree before a shell command ran.
+// Shell commands (formatters, codegen, sed -i) edit files without an edit tool, and
+// comparing this with what is modified after one shows what it touched. The command
+// can leave its shell in another directory, so the snapshot says where it was taken.
+type shellSnapshot struct {
+	Root  string               `json:"root"`
+	Files map[string]fileState `json:"files"`
+}
 
 func (r *hookRun) snapshotPath() string {
 	sum := sha256.Sum256([]byte(r.sess.RepoRoot + "|" + r.session + "|" + r.in.ToolUseID))
@@ -328,7 +368,7 @@ func (r *hookRun) snapshotPath() string {
 }
 
 func (r *hookRun) saveShellSnapshot() {
-	dirty, err := r.repo.Dirty()
+	dirty, err := r.at.repo.Dirty()
 	if err != nil {
 		return
 	}
@@ -337,7 +377,7 @@ func (r *hookRun) saveShellSnapshot() {
 		return
 	}
 	cleanOldSnapshots(dir)
-	data, _ := json.Marshal(statesOf(r.repo.Root, dirty))
+	data, _ := json.Marshal(shellSnapshot{Root: r.at.repo.Root, Files: statesOf(r.at.repo.Root, dirty)})
 	_ = os.WriteFile(r.snapshotPath(), data, 0o600) // without a snapshot, the after-hook just skips
 }
 
@@ -353,17 +393,21 @@ func (r *hookRun) postShell() adapters.Output {
 	}
 	os.Remove(path)
 	r.ran = max(r.env.Now().Sub(info.ModTime()), time.Millisecond) // the snapshot was taken as the command started
-	var before map[string]fileState
+	var before shellSnapshot
 	if json.Unmarshal(data, &before) != nil {
 		return adapters.Output{}
 	}
-	after, err := r.repo.Dirty()
+	at := placeOf(r.clone, before.Root)
+	if at.repo.Root != before.Root {
+		return adapters.Output{} // the command removed that work tree
+	}
+	after, err := at.repo.Dirty()
 	if err != nil {
 		return adapters.Output{}
 	}
 	var changed []string
 	for _, p := range after {
-		if was, ok := before[p]; !ok || was.changed(r.repo.Root, p) {
+		if was, ok := before.Files[p]; !ok || was.changed(at.repo.Root, p) {
 			changed = append(changed, p)
 		}
 	}
@@ -371,9 +415,9 @@ func (r *hookRun) postShell() adapters.Output {
 		return adapters.Output{}
 	}
 	changed = capPaths(changed)
-	resp, err := r.call("shell-diff", api.HookRequest{Branch: r.repo.Branch(), Paths: changed}, hookTimeout)
+	resp, err := r.call(at, "shell-diff", api.HookRequest{Branch: at.repo.Branch(), Paths: changed}, hookTimeout)
 	if client.IsUnreachable(err) {
-		r.rememberOffline(changed)
+		r.rememberOffline(filesAt{at, changed})
 	}
 	warning := ""
 	if r.in.Subagent {
@@ -388,7 +432,7 @@ func cleanOldSnapshots(dir string) {
 		return
 	}
 	for _, e := range entries {
-		if info, err := e.Info(); err == nil && time.Since(info.ModTime()) > time.Hour {
+		if info, err := e.Info(); err == nil && time.Since(info.ModTime()) > keepSnapshots {
 			os.Remove(filepath.Join(dir, e.Name()))
 		}
 	}

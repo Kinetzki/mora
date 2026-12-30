@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -11,6 +12,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"mora/internal/api"
 )
@@ -83,6 +86,96 @@ func TestAShellEditToAnAlreadyModifiedFileIsReported(t *testing.T) {
 	changed := shell("tu-2", func() { writeFile(t, bob.root, "src/a.go", "package src // sed went over it\n") })
 	if !strings.Contains(changed, "CONFLICT") {
 		t.Fatalf("stdout = %q; bob's command changed a file alice holds", changed)
+	}
+}
+
+// Snapshots of commands that never ended are cleared away, and one whose command
+// still runs has to survive that.
+func TestAShellCommandThatRanForLongIsReported(t *testing.T) {
+	t.Parallel()
+	alice, bob := pair(t)
+	snapshots := func() []string {
+		t.Helper()
+		found, err := filepath.Glob(filepath.Join(bob.home, "shell", "*.json"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return found
+	}
+	began := func(ago time.Duration) {
+		t.Helper()
+		for _, path := range snapshots() {
+			if err := os.Chtimes(path, time.Now().Add(-ago), time.Now().Add(-ago)); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	bob.run(shellPayload(t, bob.root, "PreToolUse", "never ends"), "hook", "claude", "pre-shell")
+	began(25 * time.Hour)
+	bob.run(shellPayload(t, bob.root, "PreToolUse", "long"), "hook", "claude", "pre-shell")
+	if n := len(snapshots()); n != 1 {
+		t.Fatalf("%d snapshots, want only that of the new command", n)
+	}
+	began(23 * time.Hour)
+	bob.run(shellPayload(t, bob.root, "PreToolUse", "short"), "hook", "claude", "pre-shell")
+	writeFile(t, bob.root, "src/b.go", "package src // generated\n")
+	bob.run(shellPayload(t, bob.root, "PostToolUse", "long"), "hook", "claude", "post-shell")
+
+	if l := leaseOf(t, alice, "src/b.go"); l == nil || l.Name != "bob" {
+		t.Fatalf("src/b.go = %+v; a command of bob's that ran for 23 hours changed it", l)
+	}
+}
+
+// git can fail once, as when the machine is busy starting up. mora mcp lives as
+// long as its agent, so it has to get over that.
+func TestMCPRecoversWhenGitFailedAsItStarted(t *testing.T) {
+	t.Parallel()
+	_, bob := pair(t)
+	dotGit, away := filepath.Join(bob.root, ".git"), filepath.Join(bob.root, "git-away")
+	if err := os.Rename(dotGit, away); err != nil {
+		t.Fatal(err)
+	}
+	cs := connectMCPProxy(t, bob)
+	board := func() *mcp.CallToolResult {
+		t.Helper()
+		res, err := cs.CallTool(context.Background(), &mcp.CallToolParams{Name: "check_workspace_intents", Arguments: map[string]any{}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return res
+	}
+	if res := board(); !res.IsError || !strings.Contains(textOf(res), "isn't inside a git clone") {
+		t.Fatalf("while there is no repository: %s", textOf(res))
+	}
+	if err := os.Rename(away, dotGit); err != nil {
+		t.Fatal(err)
+	}
+	if res := board(); res.IsError {
+		t.Fatalf("once git answers: %s", textOf(res))
+	}
+}
+
+func TestOnlyAMissingRepositoryIsCalledOne(t *testing.T) {
+	t.Parallel()
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git not installed")
+	}
+	outside := t.TempDir()
+	for name, tt := range map[string]struct {
+		dir     string
+		missing bool
+	}{
+		"outside any repository": {outside, true},
+		"git can't run":          {filepath.Join(outside, "gone"), false},
+	} {
+		p := &person{t: t, name: "solo", root: tt.dir, home: t.TempDir()}
+		code, _, errOut := p.run("", "status")
+		if code != ExitError || strings.Contains(errOut, "run mora inside your clone") != tt.missing {
+			t.Errorf("%s: mora status exits %d, %q", name, code, errOut)
+		}
+		if res, err := connectMCPProxy(t, p).CallTool(context.Background(), &mcp.CallToolParams{Name: "check_workspace_intents", Arguments: map[string]any{}}); err != nil || !res.IsError || strings.Contains(textOf(res), "isn't inside a git clone") != tt.missing {
+			t.Errorf("%s: the MCP tool says %v, %s", name, err, textOf(res))
+		}
 	}
 }
 

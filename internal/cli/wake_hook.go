@@ -99,9 +99,17 @@ func staysOpen(env *Env, agent string) bool {
 }
 
 // startedAgain reports whether the session this process works for is started once
-// files it was denied are free.
-func (env *Env) startedAgain(root, agent string) bool {
-	return agent != "" && staysOpen(env, agent) && adapters.ClaudeWakes(adapters.Env{RepoRoot: root})
+// files it was denied are free. Its hooks are those of the work tree it was opened
+// in, wherever it went from there.
+func (env *Env) startedAgain(clone *gitx.Repo, agent string) bool {
+	if agent == "" || !staysOpen(env, agent) {
+		return false
+	}
+	opened := clone
+	if dir := env.Getenv("CLAUDE_PROJECT_DIR"); dir != "" {
+		opened = clone.Tree(gitx.Canonical(dir))
+	}
+	return adapters.ClaudeWakes(wiringIn(clone.Root, opened.Root))
 }
 
 // uncommittedText names the free files that still have uncommitted changes in

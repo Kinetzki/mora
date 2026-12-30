@@ -15,10 +15,11 @@ import (
 // mora claim, mora check (DryRun) and the pre-edit hook (Edit).
 type ClaimRequest struct {
 	Guest    GuestID
-	Session  SessionID  // the agent session behind a hook call; empty for MCP and CLI
-	Instance InstanceID // the running agent behind a hook or mora mcp call; empty for the developer
-	Agent    string     // display label such as "claude-code" or "cli"
-	Branch   string     // empty means the guest's last reported branch
+	Session  SessionID   // the agent session behind a hook call; empty for MCP and CLI
+	Instance InstanceID  // the running agent behind a hook or mora mcp call; empty for the developer
+	Agent    string      // display label such as "claude-code" or "cli"
+	Branch   string      // empty means the guest's last reported branch
+	Tree     pathkey.Ref // the linked work tree the call comes from; zero for the clone itself
 	Paths    []pathkey.Ref
 	Intent   string // empty marks a new lease as auto-claimed
 	Source   Source
@@ -54,7 +55,7 @@ func (s *State) Claim(now time.Time, req ClaimRequest) (ClaimResult, error) {
 	if err != nil {
 		return ClaimResult{}, err
 	}
-	branch := s.useBranch(g, req.Branch)
+	branch := s.useBranch(g, req.Branch, req.Tree)
 	if !req.DryRun {
 		s.ensureInstance(g.ID, req.Instance)
 	}
@@ -89,7 +90,11 @@ func (s *State) Claim(now time.Time, req ClaimRequest) (ClaimResult, error) {
 		}
 		if !req.DryRun || req.Wait {
 			why := cmp.Or(s.clean(req.Intent), s.TaskOf(g.ID, req.Instance))
-			s.recordDenials(now, g, req.Instance, why, req.DryRun, res.Paths)
+			on := ""
+			if !req.Tree.IsZero() {
+				on = branch
+			}
+			s.recordDenials(now, g, req.Instance, on, why, req.DryRun, res.Paths)
 		}
 		return res, nil
 	}
@@ -107,6 +112,7 @@ func (s *State) Claim(now time.Time, req ClaimRequest) (ClaimResult, error) {
 	opts := takeOpts{
 		session:  req.Session,
 		instance: req.Instance,
+		tree:     req.Tree,
 		agent:    s.clean(req.Agent),
 		intent:   s.clean(req.Intent),
 		edit:     req.Edit,
@@ -140,6 +146,7 @@ type EditReport struct {
 	Instance InstanceID // the running agent that made the edits, when known
 	Agent    string
 	Branch   string
+	Tree     pathkey.Ref // as in ClaimRequest
 	Paths    []pathkey.Ref
 }
 
@@ -162,7 +169,7 @@ func (s *State) ReportEdits(now time.Time, rep EditReport) ([]PathResult, error)
 	if err != nil {
 		return nil, err
 	}
-	branch := s.useBranch(g, rep.Branch)
+	branch := s.useBranch(g, rep.Branch, rep.Tree)
 	s.ensureInstance(g.ID, rep.Instance)
 
 	added := 0
@@ -175,12 +182,12 @@ func (s *State) ReportEdits(now time.Time, rep EditReport) ([]PathResult, error)
 		return nil, ErrLeaseLimit
 	}
 
-	opts := takeOpts{session: rep.Session, instance: rep.Instance, agent: s.clean(rep.Agent), edit: true, source: SourceAgent}
+	opts := takeOpts{session: rep.Session, instance: rep.Instance, tree: rep.Tree, agent: s.clean(rep.Agent), edit: true, source: SourceAgent}
 	out := make([]PathResult, 0, len(paths))
 	var taken []*Lease
 	for _, p := range paths {
 		if s.shared(p) {
-			out = append(out, s.editShared(now, g, rep.Instance, branch, p))
+			out = append(out, s.editShared(now, g, rep.Instance, branch, rep.Tree, p))
 			continue
 		}
 		own, blocking, overlapping := s.holdersOf(p.Key(), g.ID, rep.Instance, branch)
@@ -212,6 +219,7 @@ func (s *State) ReportEdits(now time.Time, rep EditReport) ([]PathResult, error)
 type takeOpts struct {
 	session  SessionID
 	instance InstanceID
+	tree     pathkey.Ref
 	agent    string
 	intent   string
 	edit     bool
@@ -243,15 +251,19 @@ func (s *State) take(now time.Time, g *Guest, p pathkey.Ref, branch string, own 
 	case l.Parked:
 		// No agent works on it: the lease now belongs to whoever picked it
 		// up, the developer when no agent did.
+		advice := ": read it before you change it, and keep them"
+		if !sameTree(l.Tree, o.tree) {
+			advice = fmt.Sprintf(", in %s. Your copy doesn't have them, and the two will have to be merged: look at them before you change it", treeName(l.Tree))
+		}
 		switch by := cmp.Or(o.instance, s.InstanceOf(g.ID, o.session)); {
 		case by == "" || by == l.Instance:
 		case l.Instance != "":
-			warnings = append(warnings, fmt.Sprintf("%s has uncommitted changes that %s left in it: read it before you change it, and keep them", p, s.who(l)))
+			warnings = append(warnings, fmt.Sprintf("%s has uncommitted changes that %s left in it%s", p, s.who(l), advice))
 			l.Intent, l.Auto = autoIntent, true
 			passed = o.instance != ""
 		default:
 			if !s.askedAbout(l, by) {
-				warnings = append(warnings, fmt.Sprintf("%s has uncommitted changes that no session has claimed: read it before you change it, and keep them", p))
+				warnings = append(warnings, fmt.Sprintf("%s has uncommitted changes that no session has claimed%s", p, advice))
 			}
 			passed = o.instance != ""
 		}
@@ -261,7 +273,9 @@ func (s *State) take(now time.Time, g *Guest, p pathkey.Ref, branch string, own 
 		l.Source = o.source
 		clear(l.Sessions)
 	}
-	l.Branch = branch
+	if o.edit || !l.Edited || sameTree(l.Tree, o.tree) { // else it is still held for the changes it has elsewhere
+		l.Branch = branch
+	}
 	if o.agent != "" {
 		l.Agent = o.agent
 	}
@@ -278,6 +292,9 @@ func (s *State) take(now time.Time, g *Guest, p pathkey.Ref, branch string, own 
 		l.Source, l.Hold = SourceCLI, s.holdFor(o.hold)
 	}
 	if o.edit {
+		if !sameTree(l.Tree, o.tree) {
+			l.Tree, l.Diffstat = o.tree, ""
+		}
 		l.Edited = true
 	}
 	warnings = append(warnings, s.attachSession(now, g, l, o.session, o.instance, o.agent)...)
@@ -297,6 +314,15 @@ func (s *State) take(now time.Time, g *Guest, p pathkey.Ref, branch string, own 
 		warnings = append(warnings, msg)
 	}
 	return l, own == nil || passed, warnings
+}
+
+func sameTree(a, b pathkey.Ref) bool { return a.Key() == b.Key() }
+
+func treeName(tree pathkey.Ref) string {
+	if tree.IsZero() {
+		return "the clone's own work tree"
+	}
+	return "the work tree " + tree.Display()
 }
 
 // announce tells the others which files one call gave an agent, in one event for
@@ -357,8 +383,9 @@ func (s *State) emitConflict(now time.Time, g *Guest, inst InstanceID, p pathkey
 
 // recordDenials makes the denied agent a waiter on each denied path, says so
 // when it wasn't one, and reports any hold-and-want cycle that the denial
-// completes. asks says that mora agent wait only asked again.
-func (s *State) recordDenials(now time.Time, g *Guest, inst InstanceID, why string, asks bool, results []PathResult) {
+// completes. on is the branch of the linked work tree it asked from, "" in the clone
+// itself. asks says that mora agent wait only asked again.
+func (s *State) recordDenials(now time.Time, g *Guest, inst InstanceID, on, why string, asks bool, results []PathResult) {
 	var keys, paths []string
 	for i := range results {
 		pr := &results[i]
@@ -371,7 +398,7 @@ func (s *State) recordDenials(now time.Time, g *Guest, inst InstanceID, why stri
 			s.waiters[pr.Path.Key()] = ws
 		}
 		before, waiting := ws[waiter{g.ID, inst}]
-		next := wait{path: pr.Path, at: now, denied: now, why: cmp.Or(why, before.why), told: before.told}
+		next := wait{path: pr.Path, branch: on, at: now, denied: now, why: cmp.Or(why, before.why), told: before.told}
 		if asks {
 			next.asked = now
 			if waiting {

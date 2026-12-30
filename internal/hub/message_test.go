@@ -267,6 +267,39 @@ func TestInboxText(t *testing.T) {
 	}
 }
 
+func TestAReplySaysThatMoreMessagesWait(t *testing.T) {
+	for name, send := range map[string]func(th *testHub, n int){
+		"another session's": func(th *testHub, _ int) {
+			windowOf(th.alice, "claude:2:2", "a2").message(api.MessageRequest{To: "claude 1", Text: "note"})
+		},
+		"the user's own words": func(th *testHub, _ int) {
+			th.alice.do(http.MethodPost, "/v1/tell", api.TellRequest{To: api.TellAll, Text: "note"}, nil)
+		},
+		"one of each": func(th *testHub, n int) {
+			if n == 0 {
+				th.alice.do(http.MethodPost, "/v1/tell", api.TellRequest{To: api.TellAll, Text: "note"}, nil)
+			} else {
+				windowOf(th.alice, "claude:2:2", "a2").message(api.MessageRequest{To: "claude 1", Text: "note"})
+			}
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			th := newTestHub(t, func(c *Config) { c.State.MessagesPerReply = 2 })
+			reader := windowOf(th.alice, "claude:1:1", "a1")
+			for n := range 3 {
+				send(th, n)
+			}
+			first, second := reader.typed("a1"), reader.typed("a1")
+			if strings.Count(first, `"note"`) != 2 || strings.Count(first, "- and 1 more, which come with your next mora call") != 1 {
+				t.Errorf("the first reply, want two messages and one announced once: %s", first)
+			}
+			if strings.Count(second, `"note"`) != 1 || strings.Contains(second, "more, which come") {
+				t.Errorf("the second reply, want the last message alone: %s", second)
+			}
+		})
+	}
+}
+
 func TestBriefingNamesWhoCanBeMessaged(t *testing.T) {
 	th := newTestHub(t)
 	if got := th.alice.hook("session-start", api.HookRequest{Session: "a1", Agent: "claude"}).Context; strings.Contains(got, "Teammates here") {

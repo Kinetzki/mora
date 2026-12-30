@@ -26,12 +26,12 @@ func (s *State) shared(p pathkey.Ref) bool { return s.cfg.Shared.Match(p) }
 // to tell teammates of it, so its uncommitted change record does: everyone
 // hears of the first edit, and again only once that change was committed or
 // reverted and a new one begins.
-func (s *State) editShared(now time.Time, g *Guest, inst InstanceID, branch string, p pathkey.Ref) PathResult {
+func (s *State) editShared(now time.Time, g *Guest, inst InstanceID, branch string, tree, p pathkey.Ref) PathResult {
 	pr := PathResult{Path: p, Outcome: OutcomeShared, Records: s.othersRecords(p.Key(), g.ID)}
-	if s.latestUncommitted(p.Key(), g.ID) != nil {
+	if s.latestUncommitted(p.Key(), g.ID, tree) != nil {
 		return pr
 	}
-	s.addRecord(now, &Record{Path: p, Guest: g.ID, Branch: branch})
+	s.addRecord(now, &Record{Path: p, Guest: g.ID, Branch: branch, Tree: tree})
 	s.emit(now, Event{
 		Type:          EventChangeRecorded,
 		Actor:         g.ID,

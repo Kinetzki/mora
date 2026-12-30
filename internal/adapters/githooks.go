@@ -30,11 +30,15 @@ func isOurGitHook(script []byte) bool {
 // gitHookScript runs any hook mora displaced first and keeps its exit code,
 // then mora, which never blocks. Without mora on PATH it does nothing.
 func gitHookScript(name string) string {
-	if name == "pre-push" { // the refs being pushed arrive on stdin; both hooks need them
+	if name == "pre-push" {
+		// The refs being pushed arrive on stdin, and both hooks need them exactly as git
+		// sent them, which is nothing when all is pushed already. $(...) drops the line
+		// end after the last one, so a dot stands behind it.
 		return "#!/bin/sh\n" + gitHookMarker + "\n" +
-			"input=$(cat)\n" +
-			"if [ -x \"$0.pre-mora\" ]; then\n  printf '%s\\n' \"$input\" | \"$0.pre-mora\" \"$@\" || exit $?\nfi\n" +
-			"if command -v mora >/dev/null 2>&1; then\n  printf '%s\\n' \"$input\" | mora git pre-push \"$@\" || true\nfi\n"
+			"input=$(cat; printf .)\n" +
+			"input=${input%.}\n" +
+			"if [ -x \"$0.pre-mora\" ]; then\n  printf '%s' \"$input\" | \"$0.pre-mora\" \"$@\" || exit $?\nfi\n" +
+			"if command -v mora >/dev/null 2>&1; then\n  printf '%s' \"$input\" | mora git pre-push \"$@\" || true\nfi\n"
 	}
 	return "#!/bin/sh\n" + gitHookMarker + "\n" +
 		"if [ -x \"$0.pre-mora\" ]; then\n  \"$0.pre-mora\" \"$@\" || exit $?\nfi\n" +

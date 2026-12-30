@@ -64,6 +64,7 @@ type savedWait struct {
 	Path   pathkey.Ref `json:"path"` // zero when an older mora saved it
 	Guest  GuestID     `json:"guest"`
 	Inst   InstanceID  `json:"inst"`
+	Branch string      `json:"branch,omitempty"`
 	At     time.Time   `json:"at"`
 	Denied time.Time   `json:"denied"`
 	Why    string      `json:"why,omitempty"`
@@ -174,7 +175,7 @@ func (s *State) Save() ([]byte, error) {
 	for _, key := range slices.Sorted(maps.Keys(s.waiters)) {
 		ws := s.waiters[key]
 		for _, w := range slices.SortedFunc(maps.Keys(ws), func(a, b waiter) int { return cmp.Or(cmp.Compare(a.guest, b.guest), cmp.Compare(a.inst, b.inst)) }) {
-			out.Waits = append(out.Waits, savedWait{key, ws[w].path, w.guest, w.inst, minute(ws[w].at), ws[w].denied, ws[w].why, ws[w].told, ws[w].woken})
+			out.Waits = append(out.Waits, savedWait{key, ws[w].path, w.guest, w.inst, ws[w].branch, minute(ws[w].at), ws[w].denied, ws[w].why, ws[w].told, ws[w].woken})
 		}
 	}
 	for _, id := range slices.Sorted(maps.Keys(s.inbox)) {
@@ -301,7 +302,7 @@ func Load(cfg Config, data []byte, now time.Time) (*State, error) {
 		if w.Path.IsZero() {
 			w.Path, w.Denied = p, w.At
 		}
-		s.waiters[w.Key][waiter{w.Guest, w.Inst}] = wait{path: w.Path, at: later(w.At, now.Add(cfg.Grace-cfg.WaiterTTL)), denied: w.Denied, why: w.Why, told: w.Told, woken: w.Woken}
+		s.waiters[w.Key][waiter{w.Guest, w.Inst}] = wait{path: w.Path, branch: w.Branch, at: later(w.At, now.Add(cfg.Grace-cfg.WaiterTTL)), denied: w.Denied, why: w.Why, told: w.Told, woken: w.Woken}
 	}
 	if in.Stalemates != nil {
 		s.stalemates = in.Stalemates

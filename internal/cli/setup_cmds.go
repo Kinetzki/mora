@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -78,11 +79,12 @@ func installOrUninstall(env *Env, args []string, install bool) error {
 			}
 		}
 		a, _ := adapters.Get(t)
+		at := placeOf(&gitx.Repo{Root: sess.RepoRoot}, repo.Root)
 		var changes []adapters.Change
 		if install {
-			changes, err = a.Install(agentEnv(env, sess, *claude))
+			changes, err = a.Install(agentEnv(env, sess, at.repo.Root, claude.startingFrom(sess.RepoRoot, at.repo.Root)))
 		} else {
-			changes, err = a.Uninstall(agentEnv(env, sess, claudeChoice{}))
+			changes, err = a.Uninstall(agentEnv(env, sess, at.repo.Root, claudeChoice{}))
 		}
 		printChanges(env, t, changes)
 		if err != nil {
@@ -187,6 +189,10 @@ func runDoctor(ctx context.Context, env *Env, args []string) error {
 		return errSilent
 	}
 	check(true, fmt.Sprintf("joined session %s as %s via %s", sess.SessionID, sess.Name, sess.HubURL), "")
+	at := placeOf(&gitx.Repo{Root: sess.RepoRoot}, repo.Root)
+	if at.name != "" {
+		check(true, fmt.Sprintf("%s is a work tree of the clone %s, so a file here is the clone's file on another branch", at.name, sess.RepoRoot), "")
+	}
 
 	var st api.StatusResponse
 	err = sess.Client(3*time.Second).Do(ctx, http.MethodGet, "/v1/status", nil, &st)
@@ -208,7 +214,7 @@ func runDoctor(ctx context.Context, env *Env, args []string) error {
 	}
 
 	for _, a := range adapters.All() {
-		doctorAgent(env, repo, a, check, note)
+		doctorAgent(env, sess.RepoRoot, at, a, check, note)
 	}
 	if hp := repo.HooksPath(); hp != "" {
 		note("core.hooksPath is " + hp + "; make sure it runs mora git pre-commit, post-commit and pre-push")
@@ -222,18 +228,17 @@ func runDoctor(ctx context.Context, env *Env, args []string) error {
 	return nil
 }
 
-func doctorAgent(env *Env, repo *gitx.Repo, a adapters.Adapter, check func(bool, string, string), note func(string)) {
-	name, wiring := a.Name(), adapters.Env{RepoRoot: repo.Root}
-	hookFile := adapters.HookFile(a, wiring)
-	data, err := os.ReadFile(hookFile)
-	wired := err == nil && strings.Contains(string(data), "mora hook "+name+" ")
-	if !wired {
-		if found := detectAgents(env); strings.Contains(strings.Join(found, ","), name) {
+func doctorAgent(env *Env, clone string, at place, a adapters.Adapter, check func(bool, string, string), note func(string)) {
+	name, wiring := a.Name(), wiringIn(clone, at.repo.Root)
+	if !wired(a, wiring) {
+		if at.name != "" && wired(a, wiringIn(clone, clone)) {
+			note(name + "'s hooks are in the clone but not in this work tree, so mora doesn't check what a session opened here edits: run mora install " + name + " here")
+		} else if slices.Contains(detectAgents(env), name) {
 			note(name + " is installed but not wired to this session: run mora install " + name)
 		}
 		return
 	}
-	check(true, name+" hooks are configured in "+hookFile, "")
+	check(true, name+" hooks are configured in "+adapters.HookFile(a, wiring), "")
 	if !adapters.HooksCurrent(a, wiring) {
 		note(name + ": those hooks differ from the ones this version of mora installs, so it may miss some edits or warnings: run mora install " + name)
 	}

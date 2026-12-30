@@ -134,14 +134,21 @@ type managedBlock struct {
 }
 
 // find locates the marked section: text[start:end] is all of it, markers included.
+// A bad merge can lose one of the two markers. What follows a begin marker without
+// its end can be the team's own text, so an end marker belongs to the nearest begin
+// marker before it.
 func (m managedBlock) find(text string) (start, end int, found bool) {
 	for _, markers := range m.sections {
-		begin := strings.Index(text, markers[0])
-		if begin < 0 {
-			continue
-		}
-		if n := strings.Index(text[begin:], markers[1]); n >= 0 {
-			return begin, begin + n + len(markers[1]), true
+		for from := 0; ; {
+			n := strings.Index(text[from:], markers[1])
+			if n < 0 {
+				break
+			}
+			next := from + n + len(markers[1])
+			if begin := strings.LastIndex(text[from:next], markers[0]); begin >= 0 {
+				return from + begin, next, true
+			}
+			from = next
 		}
 	}
 	return 0, 0, false

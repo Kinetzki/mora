@@ -113,11 +113,13 @@ func HooksCurrent(a Adapter, env Env) bool {
 
 // Env is where an install writes.
 type Env struct {
-	RepoRoot  string
-	UserHome  string // the user's home directory, for user-level agent config
-	CodexHome string // $CODEX_HOME, else UserHome/.codex
-	HubURL    string
-	Token     string
+	RepoRoot string // the clone, or a work tree inside it
+	// ClaudeRoot is where Claude Code keeps its local settings; "" is RepoRoot.
+	ClaudeRoot string
+	UserHome   string // the user's home directory, for user-level agent config
+	CodexHome  string // $CODEX_HOME, else UserHome/.codex
+	HubURL     string
+	Token      string
 	// ClaudeMCP is how Claude Code reaches the hub: MCPProject or MCPLocal.
 	// "" keeps what the clone already uses; a new clone gets MCPProject.
 	ClaudeMCP string

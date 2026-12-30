@@ -3,6 +3,7 @@ package state
 import (
 	"errors"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -99,6 +100,90 @@ func TestLateReleaseKeepsNewHoldersLease(t *testing.T) {
 	}
 	if got := types(f.notices("bob", "mcp")); !slices.Contains(got, EventChangeRecorded) {
 		t.Fatalf("bob's notices = %v, want CHANGE_RECORDED", got)
+	}
+}
+
+// A prompt shows ten events, so one per file would push everything else out.
+func TestFilesThatEndTogetherMakeOneEvent(t *testing.T) {
+	files := []string{"a.go", "b.go", "c.go"}
+	for name, tt := range map[string]struct {
+		end  func(*fixture) error
+		want string
+	}{
+		"release": {func(f *fixture) error {
+			_, err := f.s.Release(f.now, ReleaseRequest{Guest: "alice", Summary: "done", Paths: refs(files...)})
+			return err
+		}, "alice released a.go, b.go and c.go: done"},
+		"commit": {func(f *fixture) error { f.commit("alice", "abc1234", files...); return nil },
+			"alice committed abc1234, which frees a.go, b.go and c.go"},
+		"revert": {func(f *fixture) error {
+			return f.s.ReportSnapshot(f.now, Snapshot{Guest: "alice", Complete: true})
+		}, "alice's uncommitted changes in a.go, b.go and c.go no longer block anyone: they were undone or committed"},
+		"unlock": {func(f *fixture) error {
+			_, err := f.s.Release(f.now, ReleaseRequest{Guest: "alice", Force: true, Paths: refs(files...)})
+			return err
+		}, "host alice force-released a.go, b.go and c.go from alice"},
+		"kick": {func(f *fixture) error { return f.s.RemoveGuest(f.now, "alice", "kicked") },
+			"alice released a.go, b.go and c.go (kicked)"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newFixture(t)
+			f.parked("alice", files...)
+			f.open("bob", "b")
+			if err := tt.end(f); err != nil {
+				t.Fatal(err)
+			}
+			if held := f.s.Board(f.now, 0).Leases; len(held) != 0 {
+				t.Fatalf("still held: %+v", held)
+			}
+			var got []string
+			for _, e := range f.notices("bob", "b") {
+				if e.Type == EventLockReleased {
+					got = append(got, e.Message)
+				}
+			}
+			if !slices.Equal(got, []string{tt.want}) {
+				t.Fatalf("bob hears %q, want %q", got, tt.want)
+			}
+		})
+	}
+}
+
+// Files of several agents that end in one call are one event for each agent, and
+// a commit names the one that made it.
+func TestTheOtherWindowHearsOfAnAgentsCommit(t *testing.T) {
+	f := newMessageFixture(t)
+	hears := func(inst InstanceID) []string {
+		t.Helper()
+		b, err := f.s.Notices(f.now, NoticeQuery{Guest: "alice", Instance: inst, Channel: string(inst)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		var out []string
+		for _, e := range b.Events {
+			out = append(out, e.Message)
+		}
+		return out
+	}
+	hears(alice1)
+	hears(alice2)
+
+	f.agentCommit("alice", alice1, "abc1234", "a.go")
+	if own := hears(alice1); len(own) != 0 {
+		t.Fatalf("the window that committed is told of it: %q", own)
+	}
+	if got := hears(alice2); !slices.Equal(got, []string{"alice (claude 1) committed abc1234 on main (1 file)"}) {
+		t.Fatalf("alice's other window hears %q", got)
+	}
+
+	f.agentTake("bob", bob1, "a.go", "b.go")
+	f.take("bob", "main", "c.go")
+	if _, err := f.s.Release(f.now, ReleaseRequest{Guest: "alice", Instance: alice1, Force: true, Paths: refs("a.go", "b.go", "c.go")}); err != nil {
+		t.Fatal(err)
+	}
+	got := slices.DeleteFunc(hears(alice2), func(msg string) bool { return !strings.Contains(msg, "force-released") })
+	if want := []string{"host alice force-released c.go from bob", "host alice force-released a.go and b.go from bob (codex 1)"}; !slices.Equal(got, want) {
+		t.Fatalf("alice's other window hears %q, want %q", got, want)
 	}
 }
 

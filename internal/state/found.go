@@ -17,6 +17,7 @@ type FoundReport struct {
 	Ran      time.Duration // how long that command ran
 	Agent    string
 	Branch   string
+	Tree     pathkey.Ref // as in ClaimRequest
 	Paths    []pathkey.Ref
 }
 
@@ -48,7 +49,7 @@ func (s *State) ReportFound(now time.Time, rep FoundReport) (FoundResult, error)
 	if err != nil {
 		return FoundResult{}, err
 	}
-	branch, agent, since := s.useBranch(g, rep.Branch), s.clean(rep.Agent), now.Add(-max(rep.Ran, 0))
+	branch, agent, since := s.useBranch(g, rep.Branch, rep.Tree), s.clean(rep.Agent), now.Add(-max(rep.Ran, 0))
 
 	added := 0
 	for _, p := range paths {
@@ -62,7 +63,7 @@ func (s *State) ReportFound(now time.Time, rep FoundReport) (FoundResult, error)
 
 	var res FoundResult
 	var sess *Session
-	by := takeOpts{agent: agent, edit: true, source: SourceAgent}
+	by := takeOpts{tree: rep.Tree, agent: agent, edit: true, source: SourceAgent}
 	if rep.Session != "" {
 		sess = s.ensureSession(now, g, rep.Session, rep.Instance, agent)
 		res.Sure = s.aloneSince(sess, since)
@@ -76,7 +77,7 @@ func (s *State) ReportFound(now time.Time, rep FoundReport) (FoundResult, error)
 	var taken []*Lease
 	for _, p := range paths {
 		if s.shared(p) {
-			res.Paths = append(res.Paths, s.editShared(now, g, by.instance, branch, p))
+			res.Paths = append(res.Paths, s.editShared(now, g, by.instance, branch, rep.Tree, p))
 			continue
 		}
 		own, blocking, overlapping := s.holdersOf(p.Key(), g.ID, "", branch)
@@ -86,10 +87,12 @@ func (s *State) ReportFound(now time.Time, rep FoundReport) (FoundResult, error)
 			pr.Outcome, pr.Holders = OutcomeConflict, s.describe(now, blocking, g.ID)
 			s.emitConflict(now, g, by.instance, p, blocking)
 		case own != nil && !own.Parked && (sess == nil || own.Instance != sess.Instance):
-			own.Edited = true
+			if !own.Edited { // or it goes on being held for the changes it has
+				own.Edited, own.Tree = true, rep.Tree
+			}
 			s.renew(now, own)
 		case own != nil && !own.Parked:
-			_, _, pr.Warnings = s.take(now, g, p, branch, own, nil, takeOpts{session: sess.ID, instance: sess.Instance, agent: agent, edit: true, source: SourceAgent})
+			_, _, pr.Warnings = s.take(now, g, p, branch, own, nil, takeOpts{session: sess.ID, instance: sess.Instance, tree: rep.Tree, agent: agent, edit: true, source: SourceAgent})
 		case credited, own == nil && len(overlapping) > 0: // parked, a file would block the teammate who edits it on another branch
 			if own == nil {
 				pr.Outcome = OutcomeGranted
@@ -102,15 +105,15 @@ func (s *State) ReportFound(now time.Time, rep FoundReport) (FoundResult, error)
 			if l, isNew, pr.Warnings = s.take(now, g, p, branch, own, overlapping, by); isNew {
 				taken = append(taken, l)
 			}
-		case own == nil && s.releasedSince(p.Key(), g.ID, since):
+		case own == nil && s.releasedSince(p.Key(), g.ID, rep.Tree, since):
 			// Whoever changed it gave it up while the command ran.
 		default:
 			if own == nil {
 				pr.Outcome = OutcomeGranted
-				own = s.parkUnclaimed(now, g, p, branch, agent)
+				own = s.parkUnclaimed(now, g, p, branch, rep.Tree, agent)
 				unclaimed = append(unclaimed, p)
 			}
-			own.Edited, own.Deadline = true, now.Add(s.cfg.ParkedTTL)
+			own.Deadline = now.Add(s.cfg.ParkedTTL)
 			if sess == nil || s.readOnly(instanceKey{g.ID, sess.Instance}) {
 				break
 			}
@@ -131,7 +134,7 @@ func (s *State) ReportFound(now time.Time, rep FoundReport) (FoundResult, error)
 }
 
 // parkUnclaimed leases a changed file for the guest under no agent's name.
-func (s *State) parkUnclaimed(now time.Time, g *Guest, p pathkey.Ref, branch, agent string) *Lease {
+func (s *State) parkUnclaimed(now time.Time, g *Guest, p pathkey.Ref, branch string, tree pathkey.Ref, agent string) *Lease {
 	s.lastLease++
 	l := &Lease{
 		ID:        s.lastLease,
@@ -142,6 +145,8 @@ func (s *State) parkUnclaimed(now time.Time, g *Guest, p pathkey.Ref, branch, ag
 		Intent:    autoIntent,
 		Auto:      true,
 		GrantedAt: now,
+		Edited:    true,
+		Tree:      tree,
 		Parked:    true,
 		Sessions:  map[SessionID]struct{}{},
 	}
@@ -177,9 +182,9 @@ func (s *State) atWorkUntil(sess *Session) time.Time {
 }
 
 // releasedSince reports whether the guest gave the file up since then with
-// changes that aren't committed.
-func (s *State) releasedSince(key string, guest GuestID, since time.Time) bool {
-	r := s.latestUncommitted(key, guest)
+// changes in that work tree that aren't committed.
+func (s *State) releasedSince(key string, guest GuestID, tree pathkey.Ref, since time.Time) bool {
+	r := s.latestUncommitted(key, guest, tree)
 	return r != nil && !r.At.Before(since)
 }
 

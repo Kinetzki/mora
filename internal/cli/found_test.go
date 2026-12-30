@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"strings"
 	"testing"
+	"time"
 )
 
 // agentWindow is one agent session of a person: its hooks name the window they
@@ -75,6 +76,7 @@ func TestWorkIsCreditedToTheSessionThatDidIt(t *testing.T) {
 
 	// Nobody else is at work any more, so what changes now is window 2's.
 	one.finish(t)
+	time.Sleep(20 * time.Millisecond) // a command starts when its snapshot was written, and Linux stamps files with a clock some ms behind
 	two.shell(t, "tu-2", func() { writeFile(t, bob.root, "src/gen.go", "package src\n") })
 	if l := leaseOf(t, alice, "src/gen.go"); l == nil || l.Instance != "claude 2" || l.Parked {
 		t.Fatalf("src/gen.go = %+v, want it with window 2", l)

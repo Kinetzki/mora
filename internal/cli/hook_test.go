@@ -28,13 +28,18 @@ func otherSpelling(t *testing.T, dir string) string {
 	return ""
 }
 
-func leaseOf(t *testing.T, p *person, path string) *api.Lease {
+func leasesOf(t *testing.T, p *person) []api.Lease {
 	t.Helper()
 	var st api.StatusResponse
 	if err := json.Unmarshal([]byte(p.mustRun("status", "--json")), &st); err != nil {
 		t.Fatal(err)
 	}
-	for _, l := range st.Leases {
+	return st.Leases
+}
+
+func leaseOf(t *testing.T, p *person, path string) *api.Lease {
+	t.Helper()
+	for _, l := range leasesOf(t, p) {
 		if l.Path == path {
 			return &l
 		}
@@ -136,18 +141,19 @@ func TestASubagentsEditIsDeniedWithoutAskingTheHub(t *testing.T) {
 	edit := func(file string) map[string]any {
 		return map[string]any{"hook_event_name": "PreToolUse", "tool_name": "Edit", "tool_input": map[string]any{"file_path": file}}
 	}
-	inClone := filepath.Join(alice.root, "src", "a.go")
-
-	code, out, errOut := alice.run(subagentPayload(t, alice.root, edit(inClone)), "hook", "claude", "pre-edit")
-	if code != ExitOK || !strings.Contains(out, `"permissionDecision":"deny"`) || !strings.Contains(out, "main conversation") {
-		t.Fatalf("a subagent's edit: exit %d, stdout %q, stderr %q; want it denied, saying who makes the change", code, out, errOut)
+	own := worktree(t, alice, "agent-a7f3") // where one with isolation: worktree works
+	for _, root := range []string{alice.root, own.root} {
+		code, out, errOut := alice.run(subagentPayload(t, root, edit(filepath.Join(root, "src", "a.go"))), "hook", "claude", "pre-edit")
+		if code != ExitOK || !strings.Contains(out, `"permissionDecision":"deny"`) || !strings.Contains(out, "main conversation") {
+			t.Fatalf("a subagent's edit in %s: exit %d, stdout %q, stderr %q; want it denied, saying who makes the change", root, code, out, errOut)
+		}
 	}
 	if got := calls(); len(got) != 0 {
 		t.Fatalf("hub calls = %v; a denied subagent edit must not claim the file for its parent", got)
 	}
 
 	// A subagent's scratch file outside the clone is none of mora's business.
-	code, out, _ = alice.run(subagentPayload(t, alice.root, edit(filepath.Join(t.TempDir(), "notes.md"))), "hook", "claude", "pre-edit")
+	code, out, _ := alice.run(subagentPayload(t, alice.root, edit(filepath.Join(t.TempDir(), "notes.md"))), "hook", "claude", "pre-edit")
 	if code != ExitOK || out != "" {
 		t.Fatalf("a subagent writing outside the clone: exit %d, stdout %q; want no verdict", code, out)
 	}
@@ -161,7 +167,7 @@ func TestASubagentsEditIsDeniedWithoutAskingTheHub(t *testing.T) {
 	}
 
 	solo := &person{t: t, name: "solo", root: t.TempDir(), home: t.TempDir()}
-	code, out, errOut = solo.run(subagentPayload(t, solo.root, edit(filepath.Join(solo.root, "a.go"))), "hook", "claude", "pre-edit")
+	code, out, errOut := solo.run(subagentPayload(t, solo.root, edit(filepath.Join(solo.root, "a.go"))), "hook", "claude", "pre-edit")
 	if code != ExitOK || out != "" || errOut != "" {
 		t.Fatalf("a subagent outside a session: exit %d, stdout %q, stderr %q; mora has no say there", code, out, errOut)
 	}

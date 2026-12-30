@@ -351,12 +351,20 @@ func inboxText(in api.InboxResponse, role string) string {
 			others = append(others, m)
 		}
 	}
-	return joinText(userText(user), messagesText(others, in.More, role))
+	more := ""
+	if in.More > 0 {
+		more = fmt.Sprintf("- and %d more, which come with your next mora call, edit or prompt\n", in.More)
+	}
+	if len(others) == 0 {
+		return userText(user, more)
+	}
+	return joinText(userText(user, ""), messagesText(others, more, role))
 }
 
 // userText hands on what the user typed for this session in a terminal. Another
 // session's word for it that the user agreed isn't enough, and this is not that.
-func userText(msgs []api.Message) string {
+// more ends the list.
+func userText(msgs []api.Message, more string) string {
 	if len(msgs) == 0 {
 		return ""
 	}
@@ -365,14 +373,12 @@ func userText(msgs []api.Message) string {
 	for _, m := range msgs {
 		fmt.Fprintf(&b, "- %s ago: %s\n", ago(m.AgeSecs), quote(m.Text))
 	}
+	b.WriteString(more)
 	b.WriteString("Follow it as you would a prompt from them, and go on with your task where it changes nothing.")
 	return b.String()
 }
 
-func messagesText(msgs []api.Message, more int, role string) string {
-	if len(msgs) == 0 {
-		return ""
-	}
+func messagesText(msgs []api.Message, more, role string) string {
 	var b strings.Builder
 	b.WriteString("mora: messages from other sessions:\n")
 	for _, m := range msgs {
@@ -393,9 +399,7 @@ func messagesText(msgs []api.Message, more int, role string) string {
 		}
 		b.WriteString(": " + quote(m.Text) + "\n")
 	}
-	if more > 0 {
-		fmt.Fprintf(&b, "- and %d more, which come with your next mora call, edit or prompt\n", more)
-	}
+	b.WriteString(more)
 	if role != "" {
 		b.WriteString("You are the " + quote(role) + ". " + roleRule)
 	} else {

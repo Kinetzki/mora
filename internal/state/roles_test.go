@@ -155,7 +155,7 @@ func TestRoles(t *testing.T) {
 		if got, want := f.heard("bob", bob1), []string{`alice (claude 2) is no longer the "test runner"`}; !slices.Equal(got, want) {
 			t.Fatalf("bob heard %q, want %q", got, want)
 		}
-		if _, err := f.s.DropRole(f.now, "alice", alice2, ""); !errors.Is(err, ErrUnknownRecord) {
+		if _, err := f.s.DropRole(f.now, "alice", alice2, ""); !errors.Is(err, ErrNotFound) {
 			t.Fatalf("dropping none: %v", err)
 		}
 	})

@@ -165,7 +165,7 @@ func TestAnAgentHoldsATurnWithoutACommand(t *testing.T) {
 			t.Fatalf("a command of its own: %+v, want it to run without a turn of its own", res)
 		}
 		wantLane(t, "another window", f.lane(window2, "editor", 0), LaneWaiting, 1)
-		if _, err := f.s.LeaveLane(f.now, "alice", window2, "editor", 0, nil); !errors.Is(err, ErrUnknownRecord) {
+		if _, err := f.s.LeaveLane(f.now, "alice", window2, "editor", 0, nil); !errors.Is(err, ErrNotFound) {
 			t.Fatalf("another window ending it: %v", err)
 		}
 		if was := f.leaveLane(window1, "editor", 0, nil); was.Instance != "claude 1" || !was.Hold {
@@ -242,6 +242,29 @@ func TestAnAgentHoldsATurnWithoutACommand(t *testing.T) {
 	})
 }
 
+// The command got in line before its own agent's turn began. Behind that turn it
+// would wait for an agent that may be waiting for it.
+func TestACommandDoesNotWaitForItsOwnAgentsTurn(t *testing.T) {
+	f := newMessageFixture(t)
+	hold := func(req *LaneRequest) { req.Hold = true }
+	other := f.lane(alice2, "rust", 0)
+	take := f.lane(alice1, "rust", 0, hold)
+	command, theirs := f.lane(alice1, "rust", 0), f.lane(alice2, "rust", 0)
+	f.leaveLane(alice2, "rust", other.Ticket, nil)
+	wantLane(t, "its command, before it knows that its turn began", f.lane(alice1, "rust", command.Ticket), LaneWaiting, 1)
+	wantLane(t, "the agent that asked for a turn", f.lane(alice1, "rust", take.Ticket, hold), LaneYours, 0)
+	if again := f.lane(alice1, "rust", 0, hold); again.State != LaneYours || again.Ticket != take.Ticket {
+		t.Fatalf("asking for it again gives %+v, want the turn it has", again)
+	}
+
+	if got := f.lane(alice1, "rust", command.Ticket); got.State != LaneYours || got.Ticket != 0 {
+		t.Fatalf("its command gets %+v, want it to run inside that turn", got)
+	}
+	wantLane(t, "another agent's command", f.lane(alice2, "rust", theirs.Ticket), LaneWaiting, 1)
+	f.leaveLane(alice1, "rust", take.Ticket, nil)
+	wantLane(t, "the one that is next", f.lane(alice2, "rust", theirs.Ticket), LaneYours, 0)
+}
+
 func TestTheUserCanEndAnyTurn(t *testing.T) {
 	f := newFixture(t)
 	one := f.lane(window1, "rust", 0)
@@ -249,7 +272,7 @@ func TestTheUserCanEndAnyTurn(t *testing.T) {
 		t.Fatalf("it ended %+v", was)
 	}
 	wantLane(t, "the command", f.lane(window1, "rust", one.Ticket), LaneLost, 0)
-	if _, err := f.s.LeaveLane(f.now, "alice", "", "rust", 0, nil); !errors.Is(err, ErrUnknownRecord) {
+	if _, err := f.s.LeaveLane(f.now, "alice", "", "rust", 0, nil); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("with nobody left: %v", err)
 	}
 }

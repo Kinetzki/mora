@@ -42,12 +42,14 @@ func IsSessionGone(err error) bool {
 
 // Client calls one hub as one guest.
 type Client struct {
-	BaseURL string
-	Token   string
-	Agent   string        // the running agent the calls are for (api.AgentHeader); "" for the developer
-	Ran     time.Duration // how long the shell command ran that a call reports on (api.RanHeader); 0 for none
-	Wakes   bool          // that agent is started again once files it was denied are free (api.WakesHeader)
-	HTTP    *http.Client
+	BaseURL  string
+	Token    string
+	Agent    string        // the running agent the calls are for (api.AgentHeader); "" for the developer
+	Ran      time.Duration // how long the shell command ran that a call reports on (api.RanHeader); 0 for none
+	Wakes    bool          // that agent is started again once files it was denied are free (api.WakesHeader)
+	Tree     string        // the linked work tree the calls are about (api.TreeHeader); "" for the clone itself
+	Complete bool          // a call lists all files modified in that work tree (api.CompleteHeader)
+	HTTP     *http.Client
 }
 
 // New returns a client whose every request is bounded by timeout.
@@ -82,6 +84,12 @@ func (c *Client) Do(ctx context.Context, method, path string, in, out any) error
 	}
 	if c.Wakes {
 		req.Header.Set(api.WakesHeader, "1")
+	}
+	if c.Tree != "" {
+		req.Header.Set(api.TreeHeader, url.PathEscape(c.Tree))
+	}
+	if c.Complete {
+		req.Header.Set(api.CompleteHeader, "1")
 	}
 	resp, err := c.HTTP.Do(req)
 	if err != nil {

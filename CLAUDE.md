@@ -84,6 +84,10 @@ go test -run '^$' -fuzz '^FuzzStateInvariants$' -fuzztime 60s ./internal/state  
   - **Which running agent** comes from the `Mora-Agent` header, sent by hooks and `mora mcp` and ignored when malformed.
     - `internal/agentproc` computes it as the nearest ancestor process that isn't a shell: `<program>:<pid>:<start>`.
     - `mora mcp` also sends `Mora-Branch`, since MCP calls carry no branch.
+  - **Which work tree** comes from the `Mora-Tree` header: a linked git worktree inside the clone, as its path there. Without it, a call is about the clone itself.
+    - A file has one path, and so one lease, in all of them ([docs/flow.md](docs/flow.md#git-worktrees)). `place` (`internal/cli/trees.go`) is one of them on the client; send hook events through `place.post`.
+    - `treeOf` fails a call whose header it can't read. Taken for the clone, the call could free what is still changed there.
+    - A linked tree's snapshot says that it is complete in `Mora-Complete`, never in the body: an older hub would take the list for the clone's.
     - A shell diff sees the whole clone, so its agent is credited only when no other of the developer's was at work while the command ran (`ReportFound`). The `Mora-Ran` header says how long that was.
     - `callingAgent` drops an agent the hub has never heard from. So a command in a person's terminal acts for the developer, and that alone tells `mora role drop` from an agent lifting its own read-only role.
   - **New operations get a new route.** `decode` refuses unknown fields, so a new field on an existing request breaks against an older hub. `/v1/wait` is separate from `/v1/claim` for that reason. What describes the caller goes in a header, which an older hub ignores.
@@ -105,6 +109,7 @@ go test -run '^$' -fuzz '^FuzzStateInvariants$' -fuzztime 60s ./internal/state  
 - **Paths.**
   - Clients send repo-relative paths. `gitx.Repo.Rel` canonicalizes symlinks, 8.3 short names and on-disk case. On Windows it maps `/mnt/c/…` (WSL) and `/c/…` (Git Bash) to the drive, and puts any other rooted path without a drive letter on cwd's drive: Go doesn't call those absolute, and joining them to cwd would lease a file that doesn't exist.
   - Junctions are not resolved (Go's `EvalSymlinks` leaves them, and resolving them through the final path name would also rewrite `subst` and mapped drives). A clone opened through a junction has its own session file name.
+  - `Repo.Locate` finds the work tree a file is in, and its path there. It reads `.git` files and starts no git, because hooks run at every edit. `Rel` is the same without the work tree. `plainName` undoes the names Windows has for a file besides its path; a new one belongs there.
   - The hub re-validates with `pathkey.Parse` and can relativize absolute paths agents send, using the guest's clone root recorded at join. `pathkey` rejects control characters and invisible ones (Unicode Cf, Zl, Zp, U+FFFD): path text reaches other agents' context.
 - **`.mora.json`** (`internal/cli/repo_config.go`) is read by `mora host` only, before it starts a hub, and strictly: an ignored typo would lock files the team believes are shared. `pathkey.Patterns` matches folded keys, never the text a client sent.
 - **Session files.**
@@ -125,17 +130,21 @@ go test -run '^$' -fuzz '^FuzzStateInvariants$' -fuzztime 60s ./internal/state  
     - `staysOpen` keeps headless runs out, which would wait for it before they exit.
     - What it prints quotes nobody but the agent itself (`wakeText`), because nobody may be there to see what the agent does with it.
   - When `git status` fails, the Stop hook sends no snapshot. An empty list means "everything was reverted" to the hub, which would free parked leases.
+  - The hub answers `stop` with the work trees it holds files for (`ChangedTrees`), and `lookElsewhere` reports the ones the turn didn't end in. It sends no agent and no session: with one, it would count as at work again. Git runs only in a work tree the client itself finds (`changesIn`), because the name comes from the hub.
+  - **`reportCommit`** (`git_cmd.go`) sends a commit in batches of `maxHookPaths`, up to `maxCommitFiles`. A merge lists only what differs from each parent, so after one it also sends what is still modified, as a `stop` without a `Source`, which ends no turn.
   - **Fetch, never pull** (`internal/cli/stale.go`): when a teammate's commit for a file isn't in the clone, the hook fetches that one branch (validated name, 2 s, once per commit per 30 s) so the warning can say "pull" or "not pushed yet" for certain. Never add an automatic pull: it would change files under a running agent.
   - **Subagent edits** are denied in `preEdit` before any hub call, when the payload has Claude Code's `agent_id` and names a path mora would lease. Nothing is claimed for the parent. Only `Claude.Parse` sets `Input.Subagent`: a field Codex sent on every call would block every edit. A subagent's shell edit is reported as usual, with a warning in front.
   - SessionStart passes the payload's `source` to the hub, which uses it to decide whether the agent's task carries over.
   - Hook command strings (`mora hook <agent> <event>`) must never change: Codex re-asks for trust when they do. They changed once, from `vibe hook`, with the rename. A new event gets a new string (`post-shell-failed`); `adapters.HooksCurrent` tells `mora doctor` when a clone's wiring lacks one.
 - **Repo fingerprint = root commit(s) only.** Including the origin URL would refuse two local clones of one repo.
-- **mora's git commands** (`gitx.runTimeout`) run with `GIT_OPTIONAL_LOCKS=0` and all prompts off. They run beside the user's and the agent's git, and must not take the index lock or open a window.
+- **mora's git commands** (`gitx.runTimeout`) run with `GIT_OPTIONAL_LOCKS=0` and all prompts off. They run beside the user's and the agent's git, and must not take the index lock or open a window. Tests raise their time limits in an `init` (`gitx.Timeout`, `hookFetchTimeout`), or a busy machine fails them.
 - **Git hooks** go in `repo.HooksDir()` (`git rev-parse --git-path hooks`), never `<git dir>/hooks`: a linked worktree's git dir is `.git/worktrees/<name>`, and git doesn't run hooks from there. `mora git …` skips the hub while the circuit breaker is open and opens it when the hub is unreachable.
 - **Agent config writes (`internal/adapters/files.go`).**
   - `writeFile` writes a temp file beside the target, makes it owner-only and renames it over the target, following a symlink to its target first.
   - A `.mora-bak` backup is made once, and only of a file with none of mora's entries in it (`ownMarks`).
   - JSON is read with `UseNumber` and written without HTML escaping; hook groups that hold none of mora's hooks are left as they were.
+  - **Where a session finds its configs** is `wiringIn` (`internal/cli/integrations.go`): the work tree it is opened in, but Claude Code's local settings are the clone's in all of them, except on Windows. Use it for whatever reads or writes wiring.
+  - `managedBlock.find` gives an end marker the nearest begin marker before it. A bad merge can lose either one, and what follows a lone begin marker can be the team's text.
   - **Rule files** (`rules.go`): `ruleText` is one static text for every agent and clone, so committed copies never differ. `.claude/rules/mora.md` and `.cursor/rules/mora.mdc` are mora's whole; `AGENTS.md` gets a block between markers through `managedBlock`, which Codex's `config.toml` section uses too. Everything mora writes there carries `ruleMark`, which is how uninstall knows a file is mora's and why a reinstall makes no backup.
   - `adapters.Managed` names the files mora writes inside a clone. `rehydrate` (on host and join) skips them, or every rejoin would claim them and the second teammate would get conflicts.
 - **The hub runs in the background** (`internal/cli/hub_background.go`).
@@ -154,7 +163,7 @@ go test -run '^$' -fuzz '^FuzzStateInvariants$' -fuzztime 60s ./internal/state  
   - A new field in the state has to be saved, or listed in `TestEverythingIsSaved` with why not. Raise `savedFormat` when an older mora would misread the file.
   - `mora restart` waits for `HandedOver` in the file, not only until the old hub stops listening: it writes its last changes after that.
   - The host's token comes from the clone's session file, since only its hash is saved. It is replaced only when that file is lost, or the host's running commands would be locked out.
-  - `client.ReplaceFile` tries again on Windows, which refuses to replace a file while someone reads it.
+  - Windows refuses to replace or delete a file while someone reads it, and to read one that is being replaced. `client.ReplaceFile`, `client.RemoveFile` and the reading of session files try again (`onceFree`). A plain `os.Remove` left a dead session's file behind for good when a hook was reading it.
 
 ### Rules `internal/state` enforces
 
@@ -179,11 +188,11 @@ go test -run '^$' -fuzz '^FuzzStateInvariants$' -fuzztime 60s ./internal/state  
    - Leases that end together make one event per agent and outcome (`lapse`), not one per file: a session can leave hundreds.
    - CLI leases hold for `--for` and ignore sessions and commits.
 3. **Renewal.** Renewal is per agent, never past `MaxAge`.
-   - Any hook call but session-start and session-end, and any MCP call except `check_workspace_intents`, runs `AgentActive`. That renews every non-parked lease of that agent, so a long task keeps its early files: leases with its instance, and leases with no instance (their hook couldn't tell) that its session is attached to.
+   - Any hook call but session-start and session-end that names an agent or a session, and any MCP call except `check_workspace_intents`, runs `AgentActive`. That renews every non-parked lease of that agent, so a long task keeps its early files: leases with its instance, and leases with no instance (their hook couldn't tell) that its session is attached to.
    - `check_workspace_intents` doesn't renew, so an agent stuck polling lets go.
    - `EndTurn` marks a conversation as resting until its next `AgentActive`. A lease whose conversations all rest (`lastAtWork`) never lasts longer than `Grace`, whoever renews it. A call that names no conversation (MCP) wakes the agent's only when none of them is at work.
    - `TakeLetGo` tells a conversation once what it lost that way. It still believes it holds the files, and nothing checks its shell beforehand.
-4. **Commit release.** A commit frees parked leases, and agent leases whose agent isn't live (`agentLive`: a live session on the lease, or a live conversation of its instance). One agent's `git add -A` must not take a working sibling's files. Git hooks send the agent id, and the hub uses it only for agents it already knows, so a person's terminal acts for the developer. The pre-commit check then warns about a sibling's files.
+4. **Commit release.** A commit frees parked leases, and agent leases whose agent isn't live (`agentLive`: a live session on the lease, or a live conversation of its instance). One agent's `git add -A` must not take a working sibling's files. Git hooks send the agent id, and the hub uses it only for agents it already knows, so a person's terminal acts for the developer. The pre-commit check then warns about a sibling's files. A commit of many files comes in several calls, which `finish` puts together again.
 5. **Parking.** A parked lease (edited, no agent working on it) blocks teammates on every branch, and never its owner's own agents. It ends on commit, a revert seen in a snapshot, release, leave, kick, force, or `ParkedTTL`.
 6. **Change records.**
    - Release, park and commit write per-path records.
@@ -192,7 +201,7 @@ go test -run '^$' -fuzz '^FuzzStateInvariants$' -fuzztime 60s ./internal/state  
    - A late release still records the change and notifies the new holder.
    - A snapshot's `Dirty` list is capped by `MaxPathsPerCall`, not the lease limit.
 7. **Branches.** A holder on the caller's branch always blocks. Other branches follow `CrossBranchMode`, with at most one co-lease per branch. A guest's branch falls back to the last one they reported.
-8. **Feed.** The feed is a ring buffer with a per-guest quota and one cursor per (guest, channel). A guest at its quota loses its own oldest buffered event to each new one; dropping the new one would silence a busy guest. A call that takes or releases files makes one event per agent (`announce`, `end`), never one per file: a prompt shows ten. Notices are hints; lease state decides.
+8. **Feed.** The feed is a ring buffer with a per-guest quota and one cursor per (guest, channel). A guest at its quota loses its own oldest buffered event to each new one; dropping the new one would silence a busy guest. A call that takes or frees files, however it does, makes one event per agent (`announce`, `end`), never one per file: a prompt shows ten. An event an agent caused carries its `ActorInstance`, or that person's other windows don't hear of it. Notices are hints; lease state decides.
 9. **Time.** Every method takes `now`; callers pass wall-clock time.
 10. **Tasks.** One per running agent (`instanceKey`; no instance = the developer), set by `StartTask`.
     - A new task replaces the old one and returns it with the non-parked files that agent still holds. The same text again only renews it, with no event.
@@ -201,6 +210,7 @@ go test -run '^$' -fuzz '^FuzzStateInvariants$' -fuzztime 60s ./internal/state  
     - Tasks never affect a claim.
 11. **Shared files** (`Config.Shared`, `shared.go`). No lease and no waiter ever exists for one; every path gets `OutcomeShared`. `editShared` tells teammates through the change record: one event per uncommitted change, completed by a commit, settled by a revert in a complete snapshot. A new operation that takes paths has to check `s.shared`.
 12. **Messages** (`messages.go`). One inbox per guest. Each letter in it is for one of their agents, or for whichever calls in next ("").
+    - `ResumeSession` moves the letters from the old agent too, not only those to it, or the one that wrote them gets them back.
     - `TakeMessages` hands a letter over once. Another of the guest's agents gets it only when the agent it was for has no conversation left, or has left it unread for `MessageWait`: a window that crashed never says so.
     - A letter for your own other window is never handed back to the one that wrote it.
     - `SendMessage` refuses a text that is too long instead of cutting it. Its caps count only what one session has unread, in all and from one other session. Per person, five sessions sharing out work ran into them.
@@ -210,7 +220,7 @@ go test -run '^$' -fuzz '^FuzzStateInvariants$' -fuzztime 60s ./internal/state  
 13. **Lanes** (`lanes.go`): what one person's sessions take turns on.
     - Only the first in a queue has its turn. A command keeps its place by calling in within `LaneSilence`; an agent that holds a turn keeps it while it is at work, a person for `MaxAge`.
     - Time in which the hub itself didn't run doesn't count as silence (`advance`).
-    - `TakeLane` refuses a wait that would close a circle (`stuck`). A command inside another one's lane never waits for that lane.
+    - `TakeLane` refuses a wait that would close a circle (`stuck`). A command inside another one's lane never waits for that lane, and none waits for a turn its own agent holds (`heldBy`), whichever came first.
     - Lanes are per guest and never shown to others: a command line can hold a secret.
 14. **The user's word** (`Tell`): read before other messages, only by the agent it is for, and dropped with it. The hub must have made sure that no agent sent it.
 15. **Roles** (`roles.go`). One per running agent, never the developer, for the conversation it was given in.
@@ -228,6 +238,9 @@ go test -run '^$' -fuzz '^FuzzStateInvariants$' -fuzztime 60s ./internal/state  
     - It starts a session on a message its user's own sessions sent to it, and with `Watch` on finished work: a release that leaves its agent holding nothing, changed files let go of after a finished turn (`Finished.Left`), or a commit, by that user's other sessions. Never on anything of a teammate's.
     - Finished work waits for `StartQuiet`, so a release and its commit are one start, and is capped per guest by `StartQuota`. Without the cap, two sessions that watch and edit start each other for ever.
     - It hands each message and piece of work out once, and renews the role but no lease.
+18. **Work trees** (`Tree` on requests, leases and records; zero is the clone itself). They say where uncommitted changes are, and never whether a file is blocked: the branch does that.
+    - Only an edit moves a lease to another tree. A commit or a snapshot leaves the leases and records of other trees alone.
+    - A linked tree's branch is never the guest's `LastBranch`. A wait from one keeps its branch (`wait.branch`), or the wrong lease would count as blocking.
 
 ## External constraints (verified 2026-10-22)
 
@@ -257,6 +270,13 @@ go test -run '^$' -fuzz '^FuzzStateInvariants$' -fuzztime 60s ./internal/state  
   - Whether `session_id` survives compaction is not documented.
   - SessionStart `source` is `startup`, `resume`, `clear`, `compact` or `fork`.
   - `.claude/rules/*.md` without `paths` frontmatter loads at launch like CLAUDE.md. Subagents get project rules too, except Explore, Plan and web-fetch.
+- **Claude Code in git worktrees (captured from 2.1.358 on Windows, headless, and from the docs, 2026-12-31).**
+  - `--worktree <name>` works in `.claude/worktrees/<name>` on the branch `worktree-<name>`, from the remote's default branch. `CLAUDE_PROJECT_DIR` and `cwd` are that folder, for hooks and for MCP servers.
+  - After `EnterWorktree`, `CLAUDE_PROJECT_DIR` stays where it was and only the hook payload's `cwd` moves. A running MCP server isn't told, so `mora mcp` goes by the absolute paths in a call (`namedIn`).
+  - A subagent with `isolation: worktree` works in `.claude/worktrees/agent-<agent_id>`, and its tool hooks have that `cwd`.
+  - `.claude/settings.local.json` is the main checkout's in every worktree, but on Windows each has its own (docs). Claude Code copies it into the worktrees it makes. One made by hand has none on Windows, and no hook runs there.
+  - `.mcp.json` is found in the clone from inside a worktree. `CLAUDE.md` and `.claude/rules` count only from the worktree itself.
+  - It loads no `CLAUDE.md` or rules from a session's scratchpad folder, so tests of rule files need a clone somewhere else.
 - **A message from another Claude Code session starts a turn too (seen in session logs, 2026-12-30).** The prompt hook runs, and the prompt begins with `Another Claude session sent a message:`. The hook's payload wasn't captured.
 - **Claude Code's limit on hook text (from the docs, and seen in session logs, 2026-12-30).** An `additionalContext` over 10,000 characters goes into a file, and the agent is shown the first 2,000. The adapters cut before that (`clipContext`).
 - **Claude Code defers MCP tools (from the docs, and seen in 2.1.358, 2026-12-30).** The agent sees names and has to call `ToolSearch` before it can use one. A tool with `_meta: {"anthropic/alwaysLoad": true}` is there from the start.

@@ -314,23 +314,49 @@ func TestWaitForTheCommit(t *testing.T) {
 	}
 }
 
+// A wait gives up when the hub has been silent for a minute. That counts from the
+// first question without an answer: the machine may have slept since the last one.
 func TestWaitRidesOutAShortOutage(t *testing.T) {
-	_, bob := pair(t)
-	var calls atomic.Int32
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		switch calls.Add(1) {
-		case 1:
-			w.Write([]byte(`{"granted": false, "paths": [{"path": "src/a.go", "outcome": "denied"}]}`))
-		case 2:
-			panic(http.ErrAbortHandler) // the connection drops
-		default:
-			w.Write([]byte(`{"granted": true, "paths": [{"path": "src/a.go", "outcome": "granted"}]}`))
-		}
-	}))
-	t.Cleanup(srv.Close)
-	pointSessionAt(t, bob, srv.URL)
-	if r := waitFor(t, startWait(bob, "src/a.go")); r.code != ExitOK || calls.Load() != 3 {
-		t.Fatalf("exit %d after %d calls, %s", r.code, calls.Load(), r.err)
+	t.Parallel()
+	for name, tt := range map[string]struct {
+		hub    string        // what becomes of each question: "." gets an answer, "x" loses its connection
+		passes time.Duration // on bob's clock with each that does
+		code   int
+	}{
+		"the connection drops once":     {".x", 0, ExitOK},
+		"the machine slept for an hour": {".x", time.Hour, ExitOK},
+		"for most of a minute":          {".xx", 50 * time.Second, ExitOK},
+		"for more than a minute":        {".xxx", 40 * time.Second, ExitUnreachable},
+		"two, with an answer between":   {".x.x", 70 * time.Second, ExitOK},
+		"the hub was never there":       {"x", 0, ExitUnreachable},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			_, bob := pair(t)
+			var calls, passed atomic.Int64
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				switch n := int(calls.Add(1)); {
+				case n > len(tt.hub):
+					w.Write([]byte(`{"granted": true, "paths": [{"path": "src/a.go", "outcome": "granted"}]}`))
+				case tt.hub[n-1] == '.':
+					w.Write([]byte(`{"granted": false, "paths": [{"path": "src/a.go", "outcome": "denied"}]}`))
+				default:
+					passed.Add(int64(tt.passes))
+					panic(http.ErrAbortHandler)
+				}
+			}))
+			t.Cleanup(srv.Close)
+			pointSessionAt(t, bob, srv.URL)
+			bob.now = func() time.Time { return time.Now().Add(time.Duration(passed.Load())) }
+
+			wantCalls := int64(len(tt.hub))
+			if tt.code == ExitOK {
+				wantCalls++
+			}
+			if r := waitFor(t, startWait(bob, "src/a.go", "--timeout", "4h")); r.code != tt.code || calls.Load() != wantCalls {
+				t.Fatalf("exit %d after %d questions, want %d after %d: %s", r.code, calls.Load(), tt.code, wantCalls, r.err)
+			}
+		})
 	}
 }
 

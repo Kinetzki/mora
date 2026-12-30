@@ -23,6 +23,12 @@ import (
 // brings a shell along.
 func sh(script string) []string { return []string{"git", "-c", "alias.x=!" + script, "x"} }
 
+// until waits for a file. It gives up after a minute, because a shell outlives
+// a test that is killed.
+func until(file string) string {
+	return "n=0; until [ -e " + file + " ] || [ $n -ge 600 ]; do n=$((n+1)); sleep 0.1; done"
+}
+
 func turnArgs(lane string, command []string) []string {
 	return append([]string{"turn", lane, "--"}, command...)
 }
@@ -94,7 +100,7 @@ func TestTurnsDoNotOverlap(t *testing.T) {
 	alice := hosted(t)
 	one, two := openWindow(alice, "claude:1:1", "a1"), openWindow(alice, "claude:2:2", "a2")
 	script := func(name string) []string {
-		return sh("echo start " + name + " >> ../log; while [ ! -e ../go-" + name + " ]; do sleep 0.1; done; echo stop " + name + " >> ../log")
+		return sh("echo start " + name + " >> ../log; " + until("../go-"+name) + "; echo stop " + name + " >> ../log")
 	}
 	log := func() string {
 		data, _ := os.ReadFile(filepath.Join(alice.root, "..", "log"))
@@ -237,7 +243,7 @@ func TestHoldingATurnByHand(t *testing.T) {
 	}
 
 	// A person can end any turn, and is told that the command itself goes on.
-	busy := inBackground(one, turnArgs("rust", sh("while [ ! -e ../go ]; do sleep 0.1; done"))...)
+	busy := inBackground(one, turnArgs("rust", sh(until("../go")))...)
 	eventually(t, "the command starts", func() bool { l := lanesOf(alice); return len(l) == 2 && l[0].Now != nil })
 	if out := alice.mustRun("turn", "end", "rust"); !strings.Contains(out, "claude 1 runs") || !strings.Contains(out, "That command goes on") {
 		t.Fatalf("ending a command's turn: %s", out)
@@ -254,9 +260,19 @@ func TestTurnUsage(t *testing.T) {
 	if out := alice.mustRun("turn"); !strings.Contains(out, "mora turn rust -- cargo test") {
 		t.Fatalf("with no lane: %s", out)
 	}
-	for _, args := range [][]string{{"rust"}, {"rust", "cargo", "test"}, {"rust", "--"}, {"--", "cargo"}, {"a", "b", "--", "cargo"}, {"take"}, {"end"}, {"end", "a", "b"}} {
-		if code, _, errOut := alice.run("", append([]string{"turn"}, args...)...); code != ExitUsage || !strings.Contains(errOut, "mora turn") {
-			t.Errorf("mora turn %q: exit %d, %q", args, code, errOut)
+	for _, tt := range []struct{ args, want string }{
+		{"rust", "mora turn rust -- <command>"},
+		{"rust cargo test", "mora turn test -- <command>"},
+		{"rust --", "mora turn rust -- cargo test"},
+		{"-- cargo", "mora turn rust -- cargo test"},
+		{"a b -- cargo", "mora turn rust -- cargo test"},
+		{"take", `mora turn take rust "what for"`},
+		{"end", "mora turn end rust"},
+		{"end a b", "mora turn end rust"},
+	} {
+		code, _, errOut := alice.run("", append([]string{"turn"}, strings.Fields(tt.args)...)...)
+		if code != ExitUsage || !strings.Contains(errOut, tt.want) {
+			t.Errorf("mora turn %s: exit %d, %q, want %q", tt.args, code, errOut, tt.want)
 		}
 	}
 	if code, _, errOut := alice.run("", "turn", "a;b", "--", "git", "version"); code != ExitError || !strings.Contains(errOut, "a lane's name has") {
@@ -330,6 +346,7 @@ func TestARunningCommandKeepsCallingIn(t *testing.T) {
 	stop := beatLane(context.Background(), client.New(srv.URL, "t", time.Second), api.LaneRequest{Lane: "rust", Ticket: 7}, 10*time.Millisecond)
 	eventually(t, "three signs of life", func() bool { return calls.Load() >= 3 })
 	stop()
+	time.Sleep(50 * time.Millisecond) // one that was on its way may still arrive
 	after := calls.Load()
 	time.Sleep(50 * time.Millisecond)
 	if calls.Load() != after {

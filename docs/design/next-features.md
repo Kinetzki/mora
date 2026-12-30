@@ -471,5 +471,5 @@ T-MANUAL-01 to T-MANUAL-03 passed on 2026-12-30 with Claude Code 2.1.358, run th
 | G4 | Codex and Cursor get a URL and token in per-user settings, so two clones on one machine act as one person |
 | G5 | No live trial with real agents; Codex has never run |
 | G6 | Planned in flow.md: blocking pre-commit, join self-test, IP-change warning, rate limits, Cursor Tab edits |
-| G7 | Deferred in qa-pass-2026-12.md: F28, F29, F31, F33, F35 |
+| G7 | Deferred in qa-pass-2026-12.md: F28, F29, F31, F35 |
 | G8 | Plans are per person; clashing migration numbers; plain HTTP on the LAN; no license line or SECURITY.md |

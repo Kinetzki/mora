@@ -1,6 +1,7 @@
 package adapters
 
 import (
+	"cmp"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -222,7 +223,7 @@ func ClaudeWakes(env Env) bool {
 }
 
 func claudeSettings(env Env) string {
-	return filepath.Join(env.RepoRoot, ".claude", "settings.local.json")
+	return filepath.Join(cmp.Or(env.ClaudeRoot, env.RepoRoot), ".claude", "settings.local.json")
 }
 
 func projectMCPPath(env Env) string { return filepath.Join(env.RepoRoot, ".mcp.json") }

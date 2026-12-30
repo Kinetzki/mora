@@ -268,6 +268,20 @@ func TestAMessageForYourClosedWindowIsNotReadBackToYou(t *testing.T) {
 	f.wantInbox("alice", "claude:5:5", "alice (claude 1) for claude 2: take the listing page")
 }
 
+// A resumed conversation is still the one that wrote the message.
+func TestAResumedSenderDoesNotGetItsOwnMessage(t *testing.T) {
+	f := newMessageFixture(t)
+	f.message("alice", alice1, "claude 2", "leave main.go to me")
+	f.message("alice", alice1, "bob", "main.go is mine")
+	f.closeWindow("alice", "a1")
+	resumed := InstanceID("claude:9:9")
+	f.window("alice", "a1", resumed)
+	f.tick(f.s.cfg.MessageWait)
+	f.wantInbox("alice", resumed)
+	f.wantInbox("alice", alice2, "alice (claude 1): leave main.go to me")
+	f.wantInbox("bob", bob1, "alice (claude 1): main.go is mine")
+}
+
 func TestMessageLimits(t *testing.T) {
 	send := func(f *fixture, guest string, inst InstanceID, to string) error {
 		_, err := f.s.SendMessage(f.now, MessageRequest{Guest: GuestID(guest), Instance: inst, To: to, Text: "ping"})

@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"cmp"
 	"context"
 	"flag"
 	"net/http"
@@ -23,23 +24,53 @@ import (
 // empty stays as the clone has it.
 type claudeChoice struct{ mcp, wake string }
 
-// agentEnv is where agent configs get written for this clone's session.
-func agentEnv(env *Env, sess *client.Session, claude claudeChoice) adapters.Env {
-	ae := adapters.Env{
-		RepoRoot:   sess.RepoRoot,
-		UserHome:   env.UserHome,
-		CodexHome:  env.Getenv("CODEX_HOME"),
-		HubURL:     sess.HubURL,
-		Token:      sess.Token,
-		ClaudeMCP:  claude.mcp,
-		ClaudeWake: claude.wake,
+// startingFrom fills in what the user didn't say for a work tree that isn't wired
+// yet: it is as its clone is. In the ones that Claude Code makes it is so already,
+// because they get a copy of the clone's settings.
+func (c claudeChoice) startingFrom(clone, tree string) claudeChoice {
+	if wired(adapters.Claude{}, wiringIn(clone, tree)) {
+		return c
 	}
+	c.mcp = cmp.Or(c.mcp, adapters.ClaudeMCPMode(wiringIn(clone, clone)))
+	if c.wake == "" && adapters.ClaudeWakes(wiringIn(clone, clone)) {
+		c.wake = adapters.WakeOn
+	}
+	return c
+}
+
+// wiringIn is where an agent session that is opened in tree, the clone itself or a
+// work tree inside it, finds its configs: in tree. Claude Code reads its local
+// settings from the clone in all of them, but not on Windows
+// (https://code.claude.com/docs/en/settings#where-claude-code-keeps-the-local-file-in-a-git-repository).
+func wiringIn(clone, tree string) adapters.Env {
+	if runtime.GOOS == "windows" {
+		return adapters.Env{RepoRoot: tree}
+	}
+	return adapters.Env{RepoRoot: tree, ClaudeRoot: clone}
+}
+
+// wired reports whether sessions of the agent run mora's hooks.
+func wired(a adapters.Adapter, wiring adapters.Env) bool {
+	data, err := os.ReadFile(adapters.HookFile(a, wiring))
+	return err == nil && strings.Contains(string(data), "mora hook "+a.Name()+" ")
+}
+
+// agentEnv is where agent configs get written for this clone's session, for the
+// sessions that are opened in root.
+func agentEnv(env *Env, sess *client.Session, root string, claude claudeChoice) adapters.Env {
+	ae := wiringIn(sess.RepoRoot, root)
+	ae.UserHome = env.UserHome
+	ae.CodexHome = env.Getenv("CODEX_HOME")
+	ae.HubURL = sess.HubURL
+	ae.Token = sess.Token
+	ae.ClaudeMCP = claude.mcp
+	ae.ClaudeWake = claude.wake
 	if path := claudeCLI(env); path != "" {
 		ae.RunClaude = func(args ...string) (string, error) {
 			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 			defer cancel()
 			cmd := exec.CommandContext(ctx, path, args...)
-			cmd.Dir = sess.RepoRoot
+			cmd.Dir = root
 			out, err := cmd.CombinedOutput()
 			return string(out), err
 		}
@@ -120,7 +151,7 @@ func installIntegrations(env *Env, sess *client.Session, repo *gitx.Repo, which 
 			warnf(env, "  %v\n", err)
 			continue
 		}
-		changes, err := a.Install(agentEnv(env, sess, claude))
+		changes, err := a.Install(agentEnv(env, sess, sess.RepoRoot, claude))
 		if err != nil {
 			warnf(env, "  %s %v\n", env.errs().red(name+":"), err)
 			continue

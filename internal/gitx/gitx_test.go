@@ -12,6 +12,9 @@ import (
 	"time"
 )
 
+// On a busy machine git can take longer than mora waits for it.
+func init() { Timeout = time.Minute }
+
 // newRepo makes a git repository with one commit containing a.go and b.go.
 func newRepo(t *testing.T) *Repo {
 	t.Helper()
@@ -63,8 +66,14 @@ func TestOpenAndFindRoot(t *testing.T) {
 	if root, err := FindRoot(sub); err != nil || root != r.Root {
 		t.Fatalf("FindRoot = %q, %v; want %q", root, err, r.Root)
 	}
-	if _, err := Open(t.TempDir()); err != ErrNotRepo {
-		t.Fatalf("Open(non-repo) err = %v, want ErrNotRepo", err)
+	for _, dir := range []string{t.TempDir(), filepath.Join(r.Root, ".git")} {
+		if _, err := Open(dir); err != ErrNotRepo {
+			t.Fatalf("Open(%s) err = %v, want ErrNotRepo", dir, err)
+		}
+	}
+	// Anything else that goes wrong is another problem, and has to say so.
+	if _, err := Open(filepath.Join(r.Root, "gone")); err == nil || errors.Is(err, ErrNotRepo) {
+		t.Fatalf("Open of a directory that isn't there: %v", err)
 	}
 }
 
@@ -195,6 +204,77 @@ func TestCommitInspection(t *testing.T) {
 	}
 }
 
+// What a merge took over unchanged from either side is in that side's commits.
+func TestCommitFilesOfAMerge(t *testing.T) {
+	const lines = "1\n2\n3\n4\n5\n6\n7\n8\n9\n"
+	merge := func(t *testing.T, r *Repo, branches ...string) {
+		t.Helper()
+		args := append([]string{"-c", "user.name=Test", "-c", "user.email=test@example.com", "merge", "--no-commit", "--no-ff"}, branches...)
+		_, _ = r.Git(args...)                                 // fails where the two sides conflict
+		git(t, r.Root, "rev-parse", "--verify", "MERGE_HEAD") // a merge that never started would make the next commit an ordinary one
+	}
+	want := func(t *testing.T, r *Repo, paths ...string) {
+		t.Helper()
+		files, err := r.CommitFiles("HEAD")
+		if err != nil {
+			t.Fatal(err)
+		}
+		var got []string
+		for _, f := range files {
+			got = append(got, f.Path)
+			if blob := r.BlobAt("HEAD", f.Path); f.Blob != blob {
+				t.Errorf("%s has the blob %q, want %q", f.Path, f.Blob, blob)
+			}
+		}
+		if !slices.Equal(got, paths) {
+			t.Fatalf("CommitFiles = %q, want %q", got, paths)
+		}
+	}
+
+	t.Run("of two branches", func(t *testing.T) {
+		r := newRepo(t)
+		write(t, r.Root, "both.txt", lines)
+		write(t, r.Root, "doomed.go", "package d\n")
+		write(t, r.Root, "side.go", "package s\n")
+		git(t, r.Root, "add", ".")
+		git(t, r.Root, "commit", "-qm", "before")
+		git(t, r.Root, "checkout", "-q", "-b", "side")
+		for name, text := range map[string]string{"a.go": "side", "b.go": "side", "doomed.go": "side", "side.go": "side", "both.txt": strings.Replace(lines, "1", "one", 1)} {
+			write(t, r.Root, name, text)
+		}
+		git(t, r.Root, "commit", "-qam", "side")
+		git(t, r.Root, "checkout", "-q", "main")
+		for name, text := range map[string]string{"a.go": "main", "b.go": "main", "doomed.go": "main", "both.txt": strings.Replace(lines, "9", "nine", 1)} {
+			write(t, r.Root, name, text)
+		}
+		git(t, r.Root, "commit", "-qam", "main")
+		merge(t, r, "side")
+		write(t, r.Root, "a.go", "both")
+		write(t, r.Root, "b.go", "side") // resolved by taking one of the two
+		git(t, r.Root, "rm", "-qf", "doomed.go")
+		git(t, r.Root, "commit", "-qam", "merge side")
+
+		want(t, r, "a.go", "both.txt", "doomed.go")
+	})
+	t.Run("of three", func(t *testing.T) {
+		r := newRepo(t)
+		for _, b := range []string{"one", "two"} {
+			git(t, r.Root, "checkout", "-q", "-b", b, "main")
+			write(t, r.Root, b+".go", "package x\n")
+			git(t, r.Root, "add", ".")
+			git(t, r.Root, "commit", "-qm", b)
+		}
+		git(t, r.Root, "checkout", "-q", "main")
+		write(t, r.Root, "a.go", "package a // main\n")
+		git(t, r.Root, "commit", "-qam", "main")
+		merge(t, r, "one", "two")
+		write(t, r.Root, "b.go", "package b // only in the merge\n")
+		git(t, r.Root, "commit", "-qam", "merge both")
+
+		want(t, r, "b.go")
+	})
+}
+
 func TestRel(t *testing.T) {
 	r := newRepo(t)
 	outside := t.TempDir()
@@ -229,6 +309,34 @@ func TestRel(t *testing.T) {
 	}
 }
 
+// T-GITX-06: every name Windows has for a file gets the one lease there is on it.
+func TestRelOfTheOtherNamesWindowsHasForAFile(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		t.Skip("streams and device paths are a Windows matter")
+	}
+	r := newRepo(t)
+	write(t, r.Root, "src/a.go", "package a\n")
+	file, vol := filepath.Join(r.Root, "src", "a.go"), filepath.VolumeName(r.Root)
+	other := "Z:"
+	if strings.EqualFold(vol, other) {
+		other = "Y:"
+	}
+	for _, p := range []string{file + "::$DATA", file + ":notes", `src\a.go::$DATA`, "src/a.go::$data", `src::$INDEX_ALLOCATION\a.go`,
+		`\\?\` + file, "//?/" + filepath.ToSlash(file), `\\.\` + file, `\\?\` + file + "::$DATA", vol + `src\a.go`} {
+		if _, err := os.Stat(p); err != nil && filepath.IsAbs(p) && !strings.HasSuffix(p, ":notes") {
+			t.Errorf("setup: Windows finds no file at %q: %v", p, err)
+		}
+		if got, ok := r.Rel(r.Root, p); !ok || got != "src/a.go" {
+			t.Errorf("Rel(%q) = %q, %v; want src/a.go", p, got, ok)
+		}
+	}
+	for _, p := range []string{other + `src\a.go`, `\\?\` + other + `\src\a.go`, ":", "::$DATA", vol} {
+		if got, ok := r.Rel(r.Root, p); ok {
+			t.Errorf("Rel(%q) = %q, but that is no file in the clone", p, got)
+		}
+	}
+}
+
 func TestRelResolvesSymlinks(t *testing.T) {
 	r := newRepo(t)
 	link := filepath.Join(t.TempDir(), "link")
@@ -257,8 +365,14 @@ func TestNative(t *testing.T) {
 		`\home\me\a.go`:         `E:\home\me\a.go`,
 		`C:\work\a.go`:          `C:\work\a.go`,
 		`\\server\share\a.go`:   `\\server\share\a.go`,
-		`src\a.go`:              `src\a.go`,
-		"":                      "",
+
+		`\\?\UNC\server\share\a.go`: `\\server\share\a.go`,
+		`\\.\UNC\server\share\a.go`: `\\server\share\a.go`,
+		`\\?\Volume{b1}\a.go`:       `\\?\Volume{b1}\a.go`,
+		`e:a.go`:                    `a.go`,
+		`f:a.go`:                    `f:a.go`,
+		`src\a.go`:                  `src\a.go`,
+		"":                          "",
 	}
 	for in, want := range tests {
 		if got := native(in, `E:\clone\src`); got != want {
@@ -371,6 +485,80 @@ func TestGitStopsAtItsTimeoutWhenAChildHoldsTheOutput(t *testing.T) {
 	}
 }
 
+// Whoever reads the error has to be able to tell a slow machine from a broken
+// repository.
+func TestAGitCommandThatTookTooLongSaysSo(t *testing.T) {
+	r := newRepo(t)
+	_, err := runTimeout(r.Root, 50*time.Millisecond, "-c", "alias.linger=!sleep 5", "--no-pager", "linger")
+	if err == nil || err.Error() != "git linger: timed out after 50ms" {
+		t.Fatalf("err = %v, want it to name the command and the time it had", err)
+	}
+	if _, err := r.Git("-c", "core.quotePath=false", "no-such-command"); err == nil || !strings.HasPrefix(err.Error(), "git no-such-command: ") {
+		t.Fatalf("err = %v, want the command's own name in it", err)
+	}
+}
+
+// T-GITX-07: Claude Code makes its work trees inside the clone. A file has the same
+// path in all of them, or two people could change it side by side.
+func TestLocateFindsTheWorkTreeAFileIsIn(t *testing.T) {
+	for name, prepare := range map[string][]string{
+		"absolute links":          {"config", "worktree.useRelativePaths", "false"},
+		"relative links":          {"config", "worktree.useRelativePaths", "true"}, // since git 2.48
+		"git directory elsewhere": {"init", "-q", "--separate-git-dir", filepath.Join(t.TempDir(), "x.git")},
+	} {
+		t.Run(name, func(t *testing.T) {
+			r := newRepo(t)
+			git(t, r.Root, prepare...)
+			for _, dir := range []string{".claude/worktrees/feat", ".claude/worktrees/feat/inner"} {
+				git(t, r.Root, "worktree", "add", "-q", "-b", filepath.Base(dir), filepath.FromSlash(dir))
+			}
+			feat := filepath.Join(r.Root, ".claude", "worktrees", "feat")
+			other := newRepo(t)
+			foreign := filepath.Join(r.Root, "vendored")
+			git(t, other.Root, "worktree", "add", "-q", "-b", "side", foreign)
+			nested := filepath.Join(feat, "nested")
+			write(t, nested, "x.go", "package x\n")
+			git(t, nested, "init", "-q")
+
+			for _, tt := range []struct{ p, tree, rel string }{
+				{"a.go", r.Root, "a.go"},
+				{".claude/settings.json", r.Root, ".claude/settings.json"},
+				{".claude/worktrees/feat", r.Root, ".claude/worktrees/feat"},
+				{".claude/worktrees/feat/a.go", feat, "a.go"},
+				{".claude/worktrees/feat/new/dir/b.go", feat, "new/dir/b.go"},
+				{".claude/worktrees/feat/inner/b.go", filepath.Join(feat, "inner"), "b.go"},
+				{".claude/worktrees/feat/nested/x.go", feat, "nested/x.go"}, // another repository, but in that work tree
+				{"vendored/a.go", r.Root, "vendored/a.go"},                  // a work tree of another repository
+			} {
+				tree, rel, ok := r.Locate(r.Root, filepath.FromSlash(tt.p))
+				if !ok || rel != tt.rel || tree.Root != tt.tree {
+					t.Errorf("Locate(%s) = %+v, %q, %v; want %q in %s", tt.p, tree, rel, ok, tt.rel, tt.tree)
+				}
+			}
+			if _, rel, ok := r.Locate(feat, ".git"); ok {
+				t.Errorf("the file .git of a work tree is %q", rel)
+			}
+			if tree, rel, ok := (&Repo{Root: feat}).Locate(feat, "inner/a.go"); !ok || rel != "a.go" || filepath.Base(tree.Root) != "inner" {
+				t.Errorf("seen from a work tree that joined by itself: %+v, %q, %v", tree, rel, ok)
+			}
+			for dir, want := range map[string]string{r.Root: r.Root, feat: feat, filepath.Join(feat, "src"): feat, t.TempDir(): r.Root} {
+				if got := r.Tree(dir).Root; got != want {
+					t.Errorf("Tree(%s) = %s, want %s", dir, got, want)
+				}
+			}
+		})
+	}
+}
+
+func TestLocateInASubmodule(t *testing.T) {
+	lib, r := newRepo(t), newRepo(t)
+	git(t, r.Root, "-c", "protocol.file.allow=always", "submodule", "--quiet", "add", lib.Root, "lib")
+	git(t, r.Root, "commit", "-qam", "lib")
+	if tree, rel, ok := r.Locate(r.Root, filepath.Join("lib", "a.go")); !ok || tree.Root != r.Root || rel != "lib/a.go" {
+		t.Fatalf("Locate = %+v, %q, %v; want lib/a.go of the clone around it", tree, rel, ok)
+	}
+}
+
 // T-GITX-05
 func TestNonASCIINamesAreNotQuoted(t *testing.T) {
 	const ignored, tracked = "caf\xc3\xa9.log", "\xe6\x96\x87\xe6\xa1\xa3.txt"
@@ -419,13 +607,13 @@ func TestFetchBranch(t *testing.T) {
 	if fetcher.HasCommit(sha) {
 		t.Fatal("setup: the commit shouldn't be in the fetching clone yet")
 	}
-	if err := fetcher.FetchBranch("origin", "feat/login", 5*time.Second); !errors.Is(err, ErrNoRemoteBranch) {
+	if err := fetcher.FetchBranch("origin", "feat/login", Timeout); !errors.Is(err, ErrNoRemoteBranch) {
 		t.Fatalf("fetching an unpushed branch: %v, want ErrNoRemoteBranch", err)
 	}
 
 	git(t, pusher.Root, "push", "-q", "origin", "feat/login")
 	dirtyBefore, _ := fetcher.Dirty()
-	if err := fetcher.FetchBranch("origin", "feat/login", 5*time.Second); err != nil {
+	if err := fetcher.FetchBranch("origin", "feat/login", Timeout); err != nil {
 		t.Fatal(err)
 	}
 	if !fetcher.HasCommit(sha) || !fetcher.IsAncestor(sha, "origin/feat/login") {

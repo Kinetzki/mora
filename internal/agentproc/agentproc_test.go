@@ -1,6 +1,7 @@
 package agentproc
 
 import (
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -14,7 +15,7 @@ func table(ps ...proc) func(int) (proc, bool) {
 }
 
 func TestFind(t *testing.T) {
-	claude := proc{pid: 100, ppid: 1, name: `C:\ext\resources\native-binary\claude.exe`, start: 10}
+	claude := proc{pid: 100, ppid: 1, name: filepath.FromSlash("C:/ext/resources/native-binary/claude.exe"), start: 10}
 	tests := []struct {
 		name  string
 		procs []proc
@@ -76,10 +77,10 @@ func TestAlive(t *testing.T) {
 
 func TestProgram(t *testing.T) {
 	for in, want := range map[string]string{
-		`C:\x\claude.exe`:        "claude",
-		"Cursor Helper (Plugin)": "cursor-helper--plugin-",
-		"":                       "agent",
-		strings.Repeat("a", 40):  strings.Repeat("a", 24),
+		filepath.FromSlash("C:/x/claude.exe"): "claude",
+		"Cursor Helper (Plugin)":              "cursor-helper--plugin-",
+		"":                                    "agent",
+		strings.Repeat("a", 40):               strings.Repeat("a", 24),
 	} {
 		if got := program(in); got != want {
 			t.Errorf("program(%q) = %q, want %q", in, got, want)

@@ -285,6 +285,22 @@ func newFlags(env *Env, name, args string) *flag.FlagSet {
 	return fs
 }
 
+// checkLasts refuses a time that is over as it begins: with an idle time of 0,
+// every lock has run out the moment it is made. The hub counts in seconds.
+func checkLasts(flag string, d time.Duration) error {
+	if d < time.Second {
+		return usagef("--%s has to be at least 1s, such as 30m or 8h", flag)
+	}
+	return nil
+}
+
+func checkCount(flag string, n int) error {
+	if n < 0 {
+		return usagef("--%s can't be negative; 0 means any number", flag)
+	}
+	return nil
+}
+
 // openRepo finds the git work tree the command runs in.
 func openRepo(env *Env) (*gitx.Repo, string, error) {
 	cwd, err := env.Getwd()
@@ -292,13 +308,14 @@ func openRepo(env *Env) (*gitx.Repo, string, error) {
 		return nil, "", err
 	}
 	repo, err := gitx.Open(cwd)
-	if err != nil {
-		return nil, cwd, fmt.Errorf("%w; run mora inside your clone of the shared repository", err)
+	if errors.Is(err, gitx.ErrNotRepo) {
+		err = fmt.Errorf("%w; run mora inside your clone of the shared repository", err)
 	}
-	return repo, cwd, nil
+	return repo, cwd, err
 }
 
-// joined loads this clone's session and repository.
+// joined loads this clone's session, and the work tree of the clone that the command
+// runs in.
 func joined(env *Env) (*client.Session, *gitx.Repo, string, error) {
 	repo, cwd, err := openRepo(env)
 	if err != nil {
@@ -311,7 +328,9 @@ func joined(env *Env) (*client.Session, *gitx.Repo, string, error) {
 	if sess.Ended {
 		return nil, nil, "", fmt.Errorf("%w (the session this clone joined has ended)", client.ErrNoSession)
 	}
-	return sess, repo, cwd, nil
+	at := placeOf(&gitx.Repo{Root: sess.RepoRoot}, repo.Root)
+	sess.Tree = at.name
+	return sess, at.repo, cwd, nil
 }
 
 // repoPaths turns command-line paths into repo-relative ones.

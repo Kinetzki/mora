@@ -3,6 +3,7 @@ package hub
 import (
 	"fmt"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 	"time"
@@ -22,11 +23,19 @@ func (h *Hub) handleHook(_ http.ResponseWriter, r *http.Request, m *member) (any
 	if req.Session != "" { // an agent's hook; mora join's own report of modified files carries no session
 		m.hooksSeen = true
 	}
+	tree, err := treeOf(r.Header)
+	if err != nil {
+		return nil, err
+	}
 	now := h.cfg.Now()
 	sid := state.SessionID(req.Session)
 	channel := sessionChannel(req.Session)
 	inst := instanceOf(r.Header)
 	event := r.PathValue("event")
+	branch := req.Branch // of the clone itself, for the calls that are about no file
+	if !tree.IsZero() {
+		branch = ""
+	}
 	if event == "session-start" {
 		// Before anything records the process this conversation runs in now.
 		if err := h.st.ResumeSession(now, m.id, sid, inst); err != nil {
@@ -34,9 +43,10 @@ func (h *Hub) handleHook(_ http.ResponseWriter, r *http.Request, m *member) (any
 		}
 		h.st.StartConversation(now, m.id, inst, sid, req.Source)
 	}
-	if event != "session-start" && event != "session-end" {
+	if event != "session-start" && event != "session-end" && (inst != "" || sid != "") {
 		// Any other hook call shows the agent is working, which keeps all its
-		// files. A session that starts, resumes or compacts may wait for its user.
+		// files. A session that starts, resumes or compacts may wait for its user,
+		// and a call that names no agent only says which files are modified.
 		if err := h.st.AgentActive(now, m.id, inst, sid); err != nil {
 			return nil, err
 		}
@@ -47,7 +57,7 @@ func (h *Hub) handleHook(_ http.ResponseWriter, r *http.Request, m *member) (any
 		// A conversation the hub hasn't seen, unless it carries an earlier one
 		// on, starts with no task: what the agent did before is over.
 		fresh := !h.st.KnownSession(m.id, sid) && req.Source != "resume" && req.Source != "compact"
-		if err := h.st.StartSession(now, m.id, sid, inst, req.Agent, req.Branch); err != nil {
+		if err := h.st.StartSession(now, m.id, sid, inst, req.Agent, branch); err != nil {
 			return nil, err
 		}
 		if fresh {
@@ -63,7 +73,7 @@ func (h *Hub) handleHook(_ http.ResponseWriter, r *http.Request, m *member) (any
 		// A conversation can be compacted in the middle of a turn that nobody typed.
 		return api.HookResponse{Context: joinText(h.saidOnce(m, inst, req.Source != "compact"), brief, unread)}, nil
 	case "prompt":
-		if err := h.st.StartSession(now, m.id, sid, inst, req.Agent, req.Branch); err != nil {
+		if err := h.st.StartSession(now, m.id, sid, inst, req.Agent, branch); err != nil {
 			return nil, err
 		}
 		h.st.EndWake(m.id, inst)
@@ -73,12 +83,12 @@ func (h *Hub) handleHook(_ http.ResponseWriter, r *http.Request, m *member) (any
 			h.promptNews(m, channel, inst, typed),
 			h.saidOnce(m, inst, typed))}, nil
 	case "pre-edit":
-		return h.preEdit(m, req, inst, startedWhenFree(r.Header))
+		return h.preEdit(m, req, tree, inst, startedWhenFree(r.Header))
 	case "post-edit":
 		if req.Session == "" { // mora join reports what was modified before; no agent reads this
-			return h.found(m, req, "", 0)
+			return h.found(m, req, tree, "", 0)
 		}
-		resp, err := h.reportEdits(m, req, inst)
+		resp, err := h.reportEdits(m, req, tree, inst)
 		if err == nil {
 			resp.Context = joinText(resp.Context, h.saidOnce(m, inst, false))
 		}
@@ -86,12 +96,18 @@ func (h *Hub) handleHook(_ http.ResponseWriter, r *http.Request, m *member) (any
 	case "shell-diff":
 		// It may come from a subagent, so what is said once isn't said here: it
 		// has to reach the main conversation.
-		return h.found(m, req, inst, ranFor(r.Header))
+		return h.found(m, req, tree, inst, ranFor(r.Header))
 	case "stop":
-		if err := h.snapshot(m, req); err != nil || req.Source != api.SourceFinished {
-			return api.HookResponse{}, err
+		req.Complete = req.Complete || r.Header.Get(api.CompleteHeader) == "1"
+		if err := h.snapshot(m, req, tree); err != nil {
+			return nil, err
 		}
-		return api.HookResponse{}, h.st.EndTurn(now, m.id, inst, sid)
+		if req.Source == api.SourceFinished {
+			if err := h.st.EndTurn(now, m.id, inst, sid); err != nil {
+				return nil, err
+			}
+		}
+		return api.HookResponse{Trees: displays(h.st.ChangedTrees(m.id))}, nil
 	case "session-end":
 		h.st.EndWake(m.id, inst)
 		return api.HookResponse{}, h.st.EndSession(now, m.id, sid)
@@ -139,6 +155,25 @@ func instanceOf(header http.Header) state.InstanceID {
 	return ""
 }
 
+// treeOf reads which work tree a call is about; zero is the clone itself. One that
+// can't be read fails the call: taken for the clone, it could free what is still
+// changed there.
+func treeOf(header http.Header) (pathkey.Ref, error) {
+	escaped := header.Get(api.TreeHeader)
+	if escaped == "" {
+		return pathkey.Ref{}, nil
+	}
+	name, err := url.PathUnescape(escaped)
+	if err != nil {
+		return pathkey.Ref{}, fmt.Errorf("%w: %s: %v", errBadRequest, api.TreeHeader, err)
+	}
+	tree, err := pathkey.Parse(name)
+	if err != nil {
+		return pathkey.Ref{}, fmt.Errorf("%s: %w", api.TreeHeader, err)
+	}
+	return tree, nil
+}
+
 // ranFor reads how long the shell command behind a call ran. An older mora
 // doesn't say, and then anything recent may have changed the files.
 func ranFor(header http.Header) time.Duration {
@@ -149,7 +184,7 @@ func ranFor(header http.Header) time.Duration {
 	return time.Duration(ms) * time.Millisecond
 }
 
-func (h *Hub) preEdit(m *member, req api.HookRequest, inst state.InstanceID, wakes bool) (api.HookResponse, error) {
+func (h *Hub) preEdit(m *member, req api.HookRequest, tree pathkey.Ref, inst state.InstanceID, wakes bool) (api.HookResponse, error) {
 	paths, unusable := m.usablePaths(req.Paths)
 	if len(paths) == 0 {
 		return api.HookResponse{Context: unusable}, nil
@@ -163,6 +198,7 @@ func (h *Hub) preEdit(m *member, req api.HookRequest, inst state.InstanceID, wak
 		Instance: inst,
 		Agent:    req.Agent,
 		Branch:   req.Branch,
+		Tree:     tree,
 		Paths:    paths,
 		Edit:     true,
 	})
@@ -187,7 +223,7 @@ func (h *Hub) saidOnce(m *member, inst state.InstanceID, userHere bool) string {
 	return joinText(wantedText(h.st.TakeWanted(now, m.id, inst)), inboxText(h.inbox(m, inst, userHere), role.Role))
 }
 
-func (h *Hub) reportEdits(m *member, req api.HookRequest, inst state.InstanceID) (api.HookResponse, error) {
+func (h *Hub) reportEdits(m *member, req api.HookRequest, tree pathkey.Ref, inst state.InstanceID) (api.HookResponse, error) {
 	paths, unusable := m.usablePaths(req.Paths)
 	if len(paths) == 0 {
 		return api.HookResponse{Context: unusable}, nil
@@ -198,6 +234,7 @@ func (h *Hub) reportEdits(m *member, req api.HookRequest, inst state.InstanceID)
 		Instance: inst,
 		Agent:    req.Agent,
 		Branch:   req.Branch,
+		Tree:     tree,
 		Paths:    paths,
 	})
 	if err != nil {
@@ -209,7 +246,7 @@ func (h *Hub) reportEdits(m *member, req api.HookRequest, inst state.InstanceID)
 
 // found reports files that changed with no edit tool saying who did it: while
 // the agent inst ran a shell command for ran, or before anyone looked.
-func (h *Hub) found(m *member, req api.HookRequest, inst state.InstanceID, ran time.Duration) (api.HookResponse, error) {
+func (h *Hub) found(m *member, req api.HookRequest, tree pathkey.Ref, inst state.InstanceID, ran time.Duration) (api.HookResponse, error) {
 	paths, unusable := m.usablePaths(req.Paths)
 	if len(paths) == 0 {
 		return api.HookResponse{Context: unusable}, nil
@@ -221,6 +258,7 @@ func (h *Hub) found(m *member, req api.HookRequest, inst state.InstanceID, ran t
 		Ran:      ran,
 		Agent:    req.Agent,
 		Branch:   req.Branch,
+		Tree:     tree,
 		Paths:    paths,
 	})
 	if err != nil {
@@ -266,9 +304,9 @@ func askText(files []string) string {
 		". If your command did, call claim_scope for them. If not, leave them alone."
 }
 
-// snapshot reports which files are modified in the guest's clone. Paths the
-// hub can't key are skipped, and a truncated list is marked incomplete.
-func (h *Hub) snapshot(m *member, req api.HookRequest) error {
+// snapshot reports which files are modified in one work tree of the guest's. Paths
+// the hub can't key are skipped, and a truncated list is marked incomplete.
+func (h *Hub) snapshot(m *member, req api.HookRequest, tree pathkey.Ref) error {
 	complete := req.Complete
 	var dirty []pathkey.Ref
 	for _, p := range req.Dirty {
@@ -288,7 +326,7 @@ func (h *Hub) snapshot(m *member, req api.HookRequest) error {
 			diffstat[refs[0].Key()] = d
 		}
 	}
-	return h.st.ReportSnapshot(h.cfg.Now(), state.Snapshot{Guest: m.id, Dirty: dirty, Diffstat: diffstat, Complete: complete})
+	return h.st.ReportSnapshot(h.cfg.Now(), state.Snapshot{Guest: m.id, Tree: tree, Dirty: dirty, Diffstat: diffstat, Complete: complete})
 }
 
 // othersRecordsFor collects teammates' unsettled change records for files

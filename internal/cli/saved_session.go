@@ -65,7 +65,7 @@ func loadSavedSession(env *Env, root string) (*savedSession, error) {
 }
 
 func dropSavedSession(env *Env, root string) {
-	if err := os.Remove(hubFile(env, root, ".session.json")); err != nil && !errors.Is(err, os.ErrNotExist) {
+	if err := client.RemoveFile(hubFile(env, root, ".session.json")); err != nil {
 		warnf(env, "couldn't remove the saved session: %v\n", err)
 	}
 }
@@ -156,8 +156,14 @@ func runRestart(ctx context.Context, env *Env, args []string) error {
 	case !sess.Host:
 		return fmt.Errorf("%s hosts this session, so only they can restart it", sess.HostName)
 	default:
-		if err := stopHub(ctx, env, repo.Root, sess); err != nil {
+		if err := stopHub(ctx, env, sess.RepoRoot, sess); err != nil {
 			return err
+		}
+		if repo.Root != sess.RepoRoot { // a work tree inside the clone, which hosts no session of its own
+			repo.Root = sess.RepoRoot
+			inClone := *env
+			inClone.Getwd = func() (string, error) { return repo.Root, nil }
+			env = &inClone
 		}
 	}
 	last, err := loadSavedSession(env, repo.Root)

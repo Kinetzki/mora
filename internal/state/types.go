@@ -45,7 +45,7 @@ var (
 	ErrBadSessionID   = errors.New("invalid agent session id")
 	ErrBadObjectID    = errors.New("invalid git object id")
 	ErrNotAdmin       = errors.New("only the host can do that")
-	ErrUnknownRecord  = errors.New("unknown change record")
+	ErrNotFound       = errors.New("not found")
 	ErrNoRecipient    = errors.New("can't tell who this message is for")
 	ErrMessageLimit   = errors.New("message not sent")
 	ErrRoleLocked     = errors.New("this session's role is read-only, and only its user can lift that: with a new conversation, such as /clear, or with mora role drop in a terminal of their own")
@@ -97,6 +97,10 @@ type Lease struct {
 	Edited    bool      // the owner's clone has uncommitted changes to the file
 	Parked    bool      // edited, no agent working on it, still held so nobody overwrites the work
 	Diffstat  string    // last reported change size, the fallback summary
+	// Tree is where those changes are: a linked work tree inside the owner's clone,
+	// or the clone itself (zero). What is committed or undone in one work tree says
+	// nothing about the others.
+	Tree pathkey.Ref `json:",omitzero"`
 	// Sessions are the conversations at work on the file. On one parked under
 	// nobody's name, they are those already asked whether they changed it.
 	Sessions map[SessionID]struct{}
@@ -119,8 +123,9 @@ type Record struct {
 	Branch   string
 	Summary  string
 	Diffstat string
-	Commit   string // empty while the change is uncommitted
-	Blob     string // file version in Commit
+	Commit   string      // empty while the change is uncommitted
+	Tree     pathkey.Ref `json:",omitzero"` // where the change is until it is committed, as in Lease
+	Blob     string      // file version in Commit
 	Pushed   bool
 	Settled  bool // the change reached the integration branch; no more warnings
 	At       time.Time

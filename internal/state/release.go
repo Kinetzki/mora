@@ -70,14 +70,15 @@ func (s *State) Release(now time.Time, req ReleaseRequest) (ReleaseResult, error
 	summary := s.clean(req.Summary)
 
 	var res ReleaseResult
-	done := map[InstanceID][]*Lease{} // by the agent that held the file, whoever released it
+	done := map[instanceKey][]*Lease{} // by the agent that held the file, whoever released it
 	for _, p := range paths {
 		if req.Force {
-			for _, l := range slices.Clone(s.leases[p.Key()]) {
+			for _, l := range s.leases[p.Key()] {
 				if l.Edited || summary != "" {
 					s.recordRelease(now, l, summary)
 				}
-				s.free(now, l, g.ID, EventLockReleased, fmt.Sprintf("host %s force-released %s from %s", g.Name, p, s.who(l)))
+				by := instanceKey{l.Owner, l.Instance}
+				done[by] = append(done[by], l)
 				res.Released = append(res.Released, p)
 			}
 			continue
@@ -91,7 +92,7 @@ func (s *State) Release(now time.Time, req ReleaseRequest) (ReleaseResult, error
 				s.recordRelease(now, l, summary)
 			}
 			res.Released = append(res.Released, p)
-			by := cmp.Or(l.Instance, req.Instance)
+			by := instanceKey{g.ID, cmp.Or(l.Instance, req.Instance)}
 			done[by] = append(done[by], l)
 			if l.Edited {
 				res.Uncommitted = append(res.Uncommitted, p)
@@ -105,14 +106,20 @@ func (s *State) Release(now time.Time, req ReleaseRequest) (ReleaseResult, error
 			res.Recorded = append(res.Recorded, p)
 		}
 	}
-	for _, by := range slices.Sorted(maps.Keys(done)) {
+	for _, by := range slices.SortedFunc(maps.Keys(done), compareInstanceKeys) {
 		files := refsOf(done[by])
-		msg := fmt.Sprintf("%s released %s", s.agentName(g.ID, by), fileList(files))
+		who := s.agentName(by.guest, by.id)
+		msg := fmt.Sprintf("%s released %s", who, fileList(files))
+		if req.Force {
+			msg = fmt.Sprintf("host %s force-released %s from %s", g.Name, fileList(files), who)
+		}
 		if summary != "" {
 			msg += ": " + summary
 		}
 		s.end(now, done[by], Event{Type: EventLockReleased, Actor: g.ID, ActorInstance: req.Instance, Message: msg})
-		s.letGoOf(now, instanceKey{g.ID, by}, files, Finished{Summary: summary})
+		if !req.Force {
+			s.letGoOf(now, by, files, Finished{Summary: summary})
+		}
 	}
 	return res, nil
 }
@@ -135,6 +142,7 @@ func (s *State) recordRelease(now time.Time, l *Lease, summary string) {
 		Path:     l.Path,
 		Guest:    l.Owner,
 		Branch:   l.Branch,
+		Tree:     l.Tree,
 		Summary:  cmp.Or(summary, l.declaredIntent()),
 		Diffstat: l.Diffstat,
 	})
@@ -209,6 +217,7 @@ type CommitRequest struct {
 	Instance InstanceID // the running agent that ran git; "" for the developer
 	Sha      string
 	Branch   string
+	Tree     pathkey.Ref // the linked work tree it was made in; zero for the clone itself
 	Files    []CommitFile
 }
 
@@ -216,7 +225,8 @@ type CommitRequest struct {
 // no longer uncommitted work, so parked leases end, and so do agent leases
 // with no live session: the work is now something others can fetch. An agent that
 // has finished its turn keeps the rest of its grace period. Leases a
-// person or shell-only agent took with mora agent claim stay until released.
+// person or shell-only agent took with mora agent claim stay until released, and
+// so does one for changes in another work tree, which this commit doesn't have.
 func (s *State) Commit(now time.Time, req CommitRequest) ([]pathkey.Ref, error) {
 	s.advance(now)
 	g, err := s.guest(req.Guest)
@@ -249,15 +259,18 @@ func (s *State) Commit(now time.Time, req CommitRequest) ([]pathkey.Ref, error) 
 			files = append(files, f)
 		}
 	}
-	branch := s.useBranch(g, req.Branch)
+	branch := s.useBranch(g, req.Branch, req.Tree)
 
-	var released []pathkey.Ref
-	keys := make([]string, 0, len(files))
-	paths := make([]string, 0, len(files))
+	var done []*Lease
+	refs := make([]pathkey.Ref, 0, len(files))
+	names := make([]string, 0, len(files))
 	for _, f := range files {
-		keys, paths = append(keys, f.Path.Key()), append(paths, f.Path.Display())
+		refs, names = append(refs, f.Path), append(names, f.Path.Display())
 		l := s.ownLease(f.Path.Key(), g.ID)
-		r := s.latestUncommitted(f.Path.Key(), g.ID)
+		if l != nil && l.Edited && !sameTree(l.Tree, req.Tree) {
+			l = nil
+		}
+		r := s.latestUncommitted(f.Path.Key(), g.ID, req.Tree)
 		if r == nil {
 			r := &Record{Path: f.Path, Guest: g.ID, Branch: branch, Commit: req.Sha, Blob: f.Blob}
 			if l != nil {
@@ -265,7 +278,7 @@ func (s *State) Commit(now time.Time, req CommitRequest) ([]pathkey.Ref, error) 
 			}
 			s.addRecord(now, r)
 		}
-		for ; r != nil; r = s.latestUncommitted(f.Path.Key(), g.ID) { // each session that changed the file left one
+		for ; r != nil; r = s.latestUncommitted(f.Path.Key(), g.ID, req.Tree) { // each session that changed the file left one
 			r.Commit, r.Blob, r.Branch, r.At = req.Sha, f.Blob, branch, now
 		}
 		if l == nil {
@@ -275,25 +288,25 @@ func (s *State) Commit(now time.Time, req CommitRequest) ([]pathkey.Ref, error) 
 		// In a shared clone one agent's commit can sweep up another's files;
 		// a lease whose agent is still working stays with it.
 		if l.Parked || (l.Source == SourceAgent && !s.agentLive(l)) {
-			s.free(now, l, g.ID, EventLockReleased, fmt.Sprintf("%s committed %s in %s", g.Name, f.Path, shortSHA(req.Sha)))
-			released = append(released, f.Path)
+			done = append(done, l)
 		}
 	}
-	s.emit(now, Event{
-		Type:    EventChangeRecorded,
-		Actor:   g.ID,
-		Keys:    keys,
-		Paths:   paths,
-		Message: fmt.Sprintf("%s committed %s on %s (%d files)", g.Name, shortSHA(req.Sha), branchLabel(branch), len(files)),
-	})
-	s.finish(now, instanceKey{g.ID, req.Instance}, Finished{Files: paths, Commit: shortSHA(req.Sha)})
+	who, sha := s.agentName(g.ID, req.Instance), shortSHA(req.Sha)
+	released := refsOf(done)
+	if len(done) > 0 {
+		s.end(now, done, Event{Type: EventLockReleased, Actor: g.ID, ActorInstance: req.Instance,
+			Message: fmt.Sprintf("%s committed %s, which frees %s", who, sha, fileList(released))})
+	}
+	s.emitAbout(now, refs, Event{Type: EventChangeRecorded, Actor: g.ID, ActorInstance: req.Instance,
+		Message: fmt.Sprintf("%s committed %s on %s (%s)", who, sha, branchLabel(branch), fileCount(len(refs)))})
+	s.finish(now, instanceKey{g.ID, req.Instance}, Finished{Files: names, Commit: sha})
 	return released, nil
 }
 
-func (s *State) latestUncommitted(key string, guest GuestID) *Record {
+func (s *State) latestUncommitted(key string, guest GuestID, tree pathkey.Ref) *Record {
 	rs := s.records[key]
 	for i := len(rs) - 1; i >= 0; i-- {
-		if r := rs[i]; r.Guest == guest && !r.Settled && r.Commit == "" {
+		if r := rs[i]; r.Guest == guest && !r.Settled && r.Commit == "" && sameTree(r.Tree, tree) {
 			return r
 		}
 	}
@@ -357,17 +370,20 @@ func (s *State) OthersRecords(now time.Time, p pathkey.Ref, guest GuestID) []Rec
 }
 
 // Snapshot is a guest's view of which files are modified relative to HEAD in
-// their clone, sent at turn end and around shell commands. Clients truncate
+// one work tree of their clone, sent at turn end and after a merge. Clients truncate
 // Dirty to Config.MaxPathsPerCall and then set Complete to false.
 type Snapshot struct {
 	Guest    GuestID
+	Tree     pathkey.Ref // as in CommitRequest
 	Dirty    []pathkey.Ref
 	Diffstat map[string]string // by path key, such as "+12 -3"
 	Complete bool              // false when Dirty was truncated; then nothing is marked clean
 }
 
 // ReportSnapshot updates which of the guest's leases cover uncommitted work.
-// A parked lease whose file is clean again was reverted, so it ends.
+// A parked lease whose file is clean again ends: the change was undone, or is
+// in a commit that didn't list the file, as a merge doesn't list what it only
+// brought in.
 func (s *State) ReportSnapshot(now time.Time, snap Snapshot) error {
 	s.advance(now)
 	g, err := s.guest(snap.Guest)
@@ -381,9 +397,13 @@ func (s *State) ReportSnapshot(now time.Time, snap Snapshot) error {
 	for _, p := range snap.Dirty {
 		dirty[p.Key()] = true
 	}
+	var clean []*Lease
 	for _, l := range s.leasesOf(g.ID) {
+		if l.Edited && !sameTree(l.Tree, snap.Tree) {
+			continue
+		}
 		if dirty[l.Path.Key()] {
-			l.Edited = true
+			l.Edited, l.Tree = true, snap.Tree
 			if d := snap.Diffstat[l.Path.Key()]; d != "" {
 				l.Diffstat = textsafe.Clean(d, 64)
 			}
@@ -394,24 +414,41 @@ func (s *State) ReportSnapshot(now time.Time, snap Snapshot) error {
 		}
 		l.Edited, l.Diffstat = false, ""
 		if l.Parked {
-			s.settleUncommitted(l.Path.Key(), g.ID)
-			s.free(now, l, g.ID, EventLockReleased, fmt.Sprintf("%s reverted %s; it is free", g.Name, l.Path))
+			s.settleUncommitted(l.Path.Key(), g.ID, snap.Tree)
+			clean = append(clean, l)
 		}
+	}
+	if len(clean) > 0 {
+		s.end(now, clean, Event{Type: EventLockReleased, Actor: g.ID,
+			Message: fmt.Sprintf("%s's uncommitted changes in %s no longer block anyone: they were undone or committed", g.Name, fileList(refsOf(clean)))})
 	}
 	if snap.Complete {
 		for key, rs := range s.records { // a shared file has no lease to follow
 			if !dirty[key] && s.shared(rs[0].Path) {
-				s.settleUncommitted(key, g.ID)
+				s.settleUncommitted(key, g.ID, snap.Tree)
 			}
 		}
 	}
 	return nil
 }
 
-func (s *State) settleUncommitted(key string, guest GuestID) {
+func (s *State) settleUncommitted(key string, guest GuestID, tree pathkey.Ref) {
 	for _, r := range s.records[key] {
-		if r.Guest == guest && r.Commit == "" {
+		if r.Guest == guest && r.Commit == "" && sameTree(r.Tree, tree) {
 			r.Settled = true
 		}
 	}
+}
+
+// ChangedTrees lists the work trees whose changes the guest's files are held for;
+// zero is the clone itself. Such changes can end where no session runs, as when a
+// linked work tree is removed, which only the guest's own machine can see.
+func (s *State) ChangedTrees(guest GuestID) []pathkey.Ref {
+	var out []pathkey.Ref
+	for _, l := range s.leasesOf(guest) {
+		if l.Edited && !slices.ContainsFunc(out, func(t pathkey.Ref) bool { return sameTree(t, l.Tree) }) {
+			out = append(out, l.Tree)
+		}
+	}
+	return out
 }

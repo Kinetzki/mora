@@ -253,7 +253,7 @@ func TestEverythingIsSaved(t *testing.T) {
 		"State.cfg": "the host's flags", "State.lastCall": "the first call after loading counts from there",
 		"Guest.starts": "savedGuest.Starts", "Session.seen": "savedSession.Seen", "Session.restedAt": "savedSession.Rested", "Session.letGo": "savedSession.LetGo",
 		"State.wakers": "a waiting command names its ticket again",
-		"wait.path":    "savedWait.Path", "wait.at": "savedWait.At", "wait.denied": "savedWait.Denied", "wait.why": "savedWait.Why", "wait.told": "savedWait.Told",
+		"wait.path":    "savedWait.Path", "wait.branch": "savedWait.Branch", "wait.at": "savedWait.At", "wait.denied": "savedWait.Denied", "wait.why": "savedWait.Why", "wait.told": "savedWait.Told",
 		"wait.woken": "savedWait.Woken", "wait.asked": "mora agent wait asks again within 2 s",
 		"waiter.guest": "savedWait.Guest", "waiter.inst": "savedWait.Inst",
 		"sessionKey.guest": "Session.Guest", "sessionKey.id": "Session.ID", "instanceKey.guest": "with each", "instanceKey.id": "with each",

@@ -103,6 +103,12 @@ type LaneInfo struct {
 	Last    *LaneRun // nil when no command has ended there yet
 }
 
+// heldBy reports whether the agent inst took the turn and keeps it (Hold). What
+// it runs meanwhile is part of that turn and needs none of its own.
+func (ln *lane) heldBy(inst InstanceID) bool {
+	return len(ln.queue) > 0 && ln.queue[0].hold && ln.queue[0].begun && ln.queue[0].by == inst
+}
+
 // TakeLane puts the caller in line for a lane, or says where its ticket stands.
 // Asking again is the sign of life that keeps a command's place.
 func (s *State) TakeLane(now time.Time, req LaneRequest) (LaneResult, error) {
@@ -124,7 +130,12 @@ func (s *State) TakeLane(now time.Time, req LaneRequest) (LaneResult, error) {
 		if ln == nil {
 			return LaneResult{State: LaneLost}, nil
 		}
-		return s.laneTurn(now, k, ln, slices.IndexFunc(ln.queue, func(u *laneUser) bool { return u.ticket == req.Ticket })), nil
+		i := slices.IndexFunc(ln.queue, func(u *laneUser) bool { return u.ticket == req.Ticket })
+		if i > 0 && ln.heldBy(ln.queue[i].by) { // its agent's turn began while it waited behind it
+			ln.queue = slices.Delete(ln.queue, i, i+1)
+			return LaneResult{State: LaneYours}, nil
+		}
+		return s.laneTurn(now, k, ln, i), nil
 	}
 
 	var within []string
@@ -140,10 +151,8 @@ func (s *State) TakeLane(now time.Time, req LaneRequest) (LaneResult, error) {
 		}
 		ln = &lane{name: name}
 	}
-	if len(ln.queue) > 0 {
-		if had := ln.queue[0]; !req.Hold && had.hold && had.begun && had.by == req.Instance {
-			return LaneResult{State: LaneYours}, nil // the agent took the turn and runs a command in it
-		}
+	if !req.Hold && ln.heldBy(req.Instance) {
+		return LaneResult{State: LaneYours}, nil
 	}
 	if i := slices.IndexFunc(ln.queue, func(u *laneUser) bool { return req.Hold && u.hold && u.by == req.Instance }); i >= 0 {
 		return s.laneTurn(now, k, ln, i), nil
@@ -215,7 +224,7 @@ func (s *State) LeaveLane(now time.Time, guest GuestID, inst InstanceID, name st
 		})
 	}
 	if i < 0 {
-		return LaneUser{}, fmt.Errorf("%w: %s has no turn on %s", ErrUnknownRecord, s.agentName(g.ID, inst), name)
+		return LaneUser{}, fmt.Errorf("%w: %s has no turn on %s", ErrNotFound, s.agentName(g.ID, inst), name)
 	}
 	u := ln.queue[i]
 	was := s.laneUserInfo(now, g.ID, u)

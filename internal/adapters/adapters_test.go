@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"reflect"
 	"slices"
@@ -630,9 +631,6 @@ func TestGitHooks(t *testing.T) {
 	if aside, _ := os.ReadFile(filepath.Join(dir, "pre-commit.pre-mora")); string(aside) != original {
 		t.Fatal("the user's pre-commit hook was not kept")
 	}
-	if push, _ := os.ReadFile(filepath.Join(dir, "pre-push")); !strings.Contains(string(push), "input=$(cat)") {
-		t.Fatal("pre-push must forward stdin to both hooks")
-	}
 
 	if _, err := UninstallGitHooks(dir); err != nil {
 		t.Fatal(err)
@@ -642,6 +640,36 @@ func TestGitHooks(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(dir, "post-commit")); err == nil {
 		t.Fatal("post-commit still installed")
+	}
+}
+
+// git runs pre-push with no input at all when everything is pushed already.
+func TestBothPrePushHooksReadWhatGitSent(t *testing.T) {
+	shell, err := exec.LookPath("sh")
+	if err != nil {
+		t.Skip("no sh to run git hooks with")
+	}
+	hooks, bin := t.TempDir(), t.TempDir()
+	const repeats = "#!/bin/sh\necho \"$(basename \"$0\") $1: <$(cat; printf '>')\"\n"
+	hook := filepath.Join(hooks, "pre-push")
+	for _, path := range []string{hook, filepath.Join(bin, "mora")} {
+		if err := os.WriteFile(path, []byte(repeats), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := InstallGitHooks(hooks); err != nil {
+		t.Fatal(err)
+	}
+
+	const ref = "refs/heads/main 1111111 refs/heads/main 2222222\n"
+	for _, input := range []string{"", ref, ref + ref} {
+		cmd := exec.Command(shell, filepath.ToSlash(hook), "origin", "url")
+		cmd.Stdin = strings.NewReader(input)
+		cmd.Env = append(os.Environ(), "PATH="+bin+string(os.PathListSeparator)+filepath.Dir(shell)) // the mora here, not an installed one
+		out, err := cmd.CombinedOutput()
+		if want := "pre-push.pre-mora origin: <" + input + ">\nmora git: <" + input + ">\n"; err != nil || string(out) != want {
+			t.Errorf("%q: %v, %q, want %q", input, err, out, want)
+		}
 	}
 }
 

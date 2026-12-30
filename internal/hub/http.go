@@ -190,7 +190,7 @@ func classify(err error) (int, string) {
 		return http.StatusUnauthorized, api.ErrorCodeUnauthorized
 	case errors.Is(err, state.ErrNotAdmin), errors.Is(err, state.ErrRoleLocked), errors.Is(err, state.ErrNotYourRole), errors.Is(err, errReadOnly), errors.Is(err, errNotTheUser):
 		return http.StatusForbidden, api.ErrorCodeForbidden
-	case errors.Is(err, state.ErrUnknownRecord), errors.Is(err, state.ErrNoRecipient):
+	case errors.Is(err, state.ErrNotFound), errors.Is(err, state.ErrNoRecipient):
 		return http.StatusNotFound, api.ErrorCodeNotFound
 	case errors.Is(err, state.ErrNameTaken), errors.Is(err, errWrongRepo), errors.Is(err, state.ErrStuck):
 		return http.StatusConflict, api.ErrorCodeConflict

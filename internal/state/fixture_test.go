@@ -96,6 +96,27 @@ func (f *fixture) commit(guest, sha string, paths ...string) []pathkey.Ref {
 	return released
 }
 
+// parked leaves the files as uncommitted work of guest that nobody is on.
+func (f *fixture) parked(guest string, paths ...string) {
+	f.t.Helper()
+	f.edit(guest, "gone", "main", paths...)
+	f.goneQuiet(guest, "gone", paths...)
+}
+
+// goneQuiet ends a session that changed the files, and waits until they are parked.
+func (f *fixture) goneQuiet(guest, session string, paths ...string) {
+	f.t.Helper()
+	if err := f.s.EndSession(f.now, GuestID(guest), SessionID(session)); err != nil {
+		f.t.Fatal(err)
+	}
+	f.tick(f.s.cfg.Grace)
+	for _, p := range paths {
+		if l := f.lease(guest, p); l == nil || !l.Parked {
+			f.t.Fatalf("%s = %+v, want it parked", p, l)
+		}
+	}
+}
+
 // holders lists the names of everyone holding path, sorted.
 func (f *fixture) holders(path string) []string {
 	f.s.Advance(f.now)

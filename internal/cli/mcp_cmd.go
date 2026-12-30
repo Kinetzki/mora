@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/jsonrpc"
@@ -71,7 +72,6 @@ func (nopWriteCloser) Close() error { return nil }
 
 func serveMCP(ctx context.Context, env *Env, t mcp.Transport) error {
 	f := &mcpForwarder{env: env, agent: env.agentID()} // the agent that started this server, for its whole life
-	f.root, f.rootErr = mcpClone(env)
 	return hub.NewMCPServer(hub.ToolHandlers{
 		Claim:   forwardTool[hub.ClaimInput](f),
 		Release: forwardTool[hub.ReleaseInput](f),
@@ -95,8 +95,11 @@ func mcpClone(env *Env) (string, error) {
 		dir = wd
 	}
 	repo, err := gitx.Open(dir)
-	if err != nil {
-		return "", fmt.Errorf("%s isn't inside a git clone, so mora can't coordinate it: %w", dir, err)
+	switch {
+	case errors.Is(err, gitx.ErrNotRepo):
+		return "", fmt.Errorf("%s isn't inside a git clone, so mora can't coordinate it", dir)
+	case err != nil:
+		return "", fmt.Errorf("can't tell which clone %s is in (%w), so this wasn't coordinated. Carry on, and try again with your next call", dir, err)
 	}
 	return repo.Root, nil
 }
@@ -111,19 +114,34 @@ func forwardTool[In any](f *mcpForwarder) mcp.ToolHandlerFor[In, any] {
 }
 
 type mcpForwarder struct {
-	env     *Env
-	agent   string
-	root    string
-	rootErr error
+	env   *Env
+	agent string
+
+	mu   sync.Mutex // an agent makes calls side by side
+	root string     // of the work tree the agent was opened in; "" until git has said it
+}
+
+// opened finds that work tree on the first call that git answers. It can fail once,
+// as on a machine that is still starting up.
+func (f *mcpForwarder) opened() (string, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.root != "" {
+		return f.root, nil
+	}
+	root, err := mcpClone(f.env)
+	f.root = root
+	return root, err
 }
 
 // call forwards one tool call. Its errors become tool errors the agent reads;
 // they say to carry on, because coordination fails open.
 func (f *mcpForwarder) call(ctx context.Context, name string, args json.RawMessage) (*mcp.CallToolResult, error) {
-	if f.rootErr != nil {
-		return nil, f.rootErr
+	root, err := f.opened()
+	if err != nil {
+		return nil, err
 	}
-	sess, err := client.Find(f.env.Home, f.root)
+	sess, err := client.Find(f.env.Home, root)
 	switch {
 	case errors.Is(err, client.ErrNoSession):
 		return nil, errors.New("this clone isn't in a mora session, so nobody sees what you do here. Carry on without mora. If you haven't told your user yet, tell them once that mora init hosts or joins one")
@@ -133,11 +151,13 @@ func (f *mcpForwarder) call(ctx context.Context, name string, args json.RawMessa
 		return nil, errors.New("the mora session this clone joined has ended, so nobody sees what you do here. Carry on without mora. If you haven't told your user yet, tell them once that mora join <link> joins a new one")
 	}
 
+	clone := &gitx.Repo{Root: sess.RepoRoot}
+	at, arguments := namedIn(clone, placeOf(clone, root), args)
 	ctx, cancel := context.WithTimeout(ctx, mcpCallTimeout)
 	defer cancel()
 	transport := &mcp.StreamableClientTransport{
 		Endpoint:             strings.TrimSuffix(sess.HubURL, "/") + "/mcp",
-		HTTPClient:           &http.Client{Transport: hubAuth{token: sess.Token, agent: f.agent, branch: (&gitx.Repo{Root: f.root}).Branch(), wakes: f.env.startedAgain(f.root, f.agent)}},
+		HTTPClient:           &http.Client{Transport: hubAuth{token: sess.Token, agent: f.agent, tree: at.name, branch: at.repo.Branch(), wakes: f.env.startedAgain(clone, f.agent)}},
 		MaxRetries:           -1,
 		DisableStandaloneSSE: true, // one call per connection; the hub sends nothing unprompted
 	}
@@ -146,10 +166,6 @@ func (f *mcpForwarder) call(ctx context.Context, name string, args json.RawMessa
 		return nil, fmt.Errorf("can't reach the mora hub at %s (%v), so this wasn't coordinated. Carry on, and tell the user: mora doctor shows what's wrong", sess.HubURL, err)
 	}
 	defer cs.Close()
-	var arguments any // a nil RawMessage would go out as "arguments": null
-	if len(args) > 0 {
-		arguments = args
-	}
 	res, err := cs.CallTool(ctx, &mcp.CallToolParams{Name: name, Arguments: arguments})
 	// The arguments passed the tool's schema here, and the hub reports a bad
 	// value as a tool error, so invalid params means it has no such tool.
@@ -163,12 +179,45 @@ func (f *mcpForwarder) call(ctx context.Context, name string, args json.RawMessa
 	return res, nil
 }
 
-// hubAuth adds the session token, the agent the calls are for, the clone's
-// branch (MCP tool calls carry none) and whether that agent is started again once
-// files it was denied are free to every request to the hub.
+// namedIn gives the files a call names the paths that the hooks give them, and
+// returns the work tree they are in, or at when it names none. A session can move into
+// a linked one after this server was started elsewhere, and then its absolute paths
+// are all that says so. What names no file in the clone is for the hub to refuse.
+func namedIn(clone *gitx.Repo, at place, args json.RawMessage) (place, any) {
+	var call map[string]any
+	if json.Unmarshal(args, &call) != nil || call == nil {
+		return at, nil
+	}
+	cwd := at.repo.Root
+	rename := func(arg any) any {
+		p, _ := arg.(string)
+		if p == "" || strings.HasSuffix(p, "/") || strings.HasSuffix(p, `\`) {
+			return arg
+		}
+		tree, rel, ok := clone.Locate(cwd, p)
+		if !ok {
+			return arg
+		}
+		at = placeOf(clone, tree.Root)
+		return rel
+	}
+	if paths, ok := call["paths"].([]any); ok {
+		for i, p := range paths {
+			paths[i] = rename(p)
+		}
+	}
+	if file, ok := call["holder_of"]; ok {
+		call["holder_of"] = rename(file)
+	}
+	return at, call
+}
+
+// hubAuth adds to every request to the hub the session token and what an MCP call
+// can't say itself: the agent it is for, the work tree and its branch, and whether
+// that agent is started again once files it was denied are free.
 type hubAuth struct {
-	token, agent, branch string
-	wakes                bool
+	token, agent, tree, branch string
+	wakes                      bool
 }
 
 func (a hubAuth) RoundTrip(r *http.Request) (*http.Response, error) {
@@ -176,6 +225,9 @@ func (a hubAuth) RoundTrip(r *http.Request) (*http.Response, error) {
 	r.Header.Set("Authorization", "Bearer "+a.token)
 	if a.agent != "" {
 		r.Header.Set(api.AgentHeader, a.agent)
+	}
+	if a.tree != "" {
+		r.Header.Set(api.TreeHeader, url.PathEscape(a.tree))
 	}
 	if a.branch != "" {
 		r.Header.Set(api.BranchHeader, url.PathEscape(a.branch))

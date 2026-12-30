@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -86,6 +87,9 @@ func runHost(ctx context.Context, env *Env, args []string) error {
 		}
 	}
 	if err := claude.check(); err != nil {
+		return err
+	}
+	if err := cmp.Or(checkLasts("idle-ttl", *idleTTL), checkLasts("parked-ttl", *parkedTTL), checkLasts("invite-ttl", *inviteTTL), checkCount("invite-uses", *inviteUses)); err != nil {
 		return err
 	}
 	cfg := state.DefaultConfig()
@@ -493,31 +497,41 @@ func rehydrate(ctx context.Context, env *Env, sess *client.Session, repo *gitx.R
 	// What mora install wrote shows up as modified too; it isn't the
 	// developer's work, and every teammate's clone has the same files.
 	dirty = slices.DeleteFunc(dirty, adapters.Managed)
-	paths := append(dirty, extra...)
-	if len(paths) == 0 {
-		return true
-	}
-	branch := repo.Branch()
-	claimed, conflicts := 0, 0
-	for chunk := range slices.Chunk(paths, maxHookPaths) {
-		var resp api.HookResponse
-		err = sess.Client(requestTimeout).Do(ctx, http.MethodPost, "/v1/hook/post-edit",
-			api.HookRequest{Agent: "rehydrate", Branch: branch, Paths: chunk}, &resp)
-		if err != nil {
-			warnf(env, "couldn't claim all of your %d modified files: %v\n", len(paths), err)
-			break
+	work := []filesAt{{place{repo: repo}, dirty}}
+	for _, at := range locate(repo, repo.Root, extra) {
+		if at.name == "" {
+			work[0].paths = append(work[0].paths, slices.DeleteFunc(at.paths, func(p string) bool { return slices.Contains(dirty, p) })...)
+		} else {
+			work = append(work, at)
 		}
-		for _, pr := range resp.Paths {
-			switch pr.Outcome {
-			case "conflict":
-				conflicts++
-				for _, h := range pr.Holders {
-					printf(env, "  %s %s is modified here but %s holds it on %s (%q)\n", env.out().red("CONFLICT:"), pr.Path, h.Name, h.Branch, h.Intent)
-				}
-			case "shared": // nobody can hold it
-			default:
-				claimed++
+	}
+	total, claimed, conflicts := 0, 0, 0
+	for _, at := range work {
+		total += len(at.paths)
+	}
+	for _, at := range work {
+		branch := at.repo.Branch()
+		for chunk := range slices.Chunk(at.paths, maxHookPaths) {
+			var resp api.HookResponse
+			if resp, err = at.post(ctx, sess.Client(requestTimeout), "post-edit", api.HookRequest{Agent: "rehydrate", Branch: branch, Paths: chunk}); err != nil {
+				break
 			}
+			for _, pr := range resp.Paths {
+				switch pr.Outcome {
+				case "conflict":
+					conflicts++
+					for _, h := range pr.Holders {
+						printf(env, "  %s %s is modified here but %s holds it on %s (%q)\n", env.out().red("CONFLICT:"), pr.Path, h.Name, h.Branch, h.Intent)
+					}
+				case "shared": // nobody can hold it
+				default:
+					claimed++
+				}
+			}
+		}
+		if err != nil {
+			warnf(env, "couldn't claim all of your %d modified files: %v\n", total, err)
+			break
 		}
 	}
 	if err == nil && claimed+conflicts == 0 {
@@ -543,16 +557,20 @@ func runLeave(ctx context.Context, env *Env, args []string) error {
 		return fmt.Errorf("you are hosting; end the session with mora end")
 	}
 	err = sess.Client(requestTimeout).Do(ctx, http.MethodPost, "/v1/leave", nil, nil)
-	if err != nil && !client.IsUnreachable(err) && !client.IsSessionGone(err) {
-		return err
-	}
-	if client.IsUnreachable(err) {
+	left := "Left the session. Your files were released."
+	switch {
+	case client.IsUnreachable(err):
+		left = "Left the session."
 		warnf(env, "The hub is unreachable; your leases there will expire on their own.\n")
+	case client.IsSessionGone(err):
+		left = "That session was over already. This clone has left it."
+	case err != nil:
+		return err
 	}
 	if err := sess.Remove(); err != nil {
 		return err
 	}
-	printf(env, "Left the session. Your files were released.\n")
+	printf(env, "%s\n", left)
 	return nil
 }
 
@@ -583,7 +601,7 @@ func runEnd(ctx context.Context, env *Env, args []string) error {
 	if _, err := parseFlags(newFlags(env, "end", ""), args); err != nil {
 		return err
 	}
-	sess, repo, _, err := joined(env)
+	sess, _, _, err := joined(env)
 	if err != nil {
 		return err
 	}
@@ -595,7 +613,7 @@ func runEnd(ctx context.Context, env *Env, args []string) error {
 		// Another project's hub may have its port by now, and doesn't know
 		// this token. A hub that is slow, or a request cut short by Ctrl+C,
 		// keeps the file: removing it would leave a running hub nothing can stop.
-		dropSavedSession(env, repo.Root)
+		dropSavedSession(env, sess.RepoRoot)
 		if err := sess.Remove(); err != nil {
 			return err
 		}
@@ -630,6 +648,9 @@ func runInvite(ctx context.Context, env *Env, args []string) error {
 	uses := fs.Int("uses", 0, "how many people may join with it (0: any number)")
 	revoke := fs.String("revoke", "", "revoke an invite by its code or first 6 characters, or all")
 	if _, err := parseFlags(fs, args); err != nil {
+		return err
+	}
+	if err := cmp.Or(checkLasts("expires", *expires), checkCount("uses", *uses)); err != nil {
 		return err
 	}
 	sess, _, _, err := joined(env)

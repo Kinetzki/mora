@@ -37,7 +37,7 @@ This document fixes the runtime flow, the lease state machine, the per-agent hoo
 - **Lease owner = guest (per-developer token).** `session_id` (Cursor: `conversation_id`) is recorded per lease. MCP calls carry no session (MCP 2026-07-28 has none), so a session attaches when its hook first touches the path.
 - **Holder = one running agent of that guest.**
   - Hooks and `mora mcp` send a `Mora-Agent` header naming the agent process: the nearest ancestor that isn't a shell. One Claude Code window is one process, the parent of its `mora mcp` and, through Git Bash, of its hooks.
-  - A lease records which agent holds it. The guest's other live agents are denied it on every branch, because they share a clone.
+  - A lease records which agent holds it. The guest's other live agents are denied it on every branch, because they share a clone. That includes its [git worktrees](#git-worktrees).
   - Calls for the developer (people, git hooks) carry no agent. Those calls are never blocked by the developer's own agents, and the leases they take pass to the first agent that touches them.
   - Some changes nobody reports as their own: a shell command wrote the file, an open editor saved it, or it was modified before the session began. See [Whose change it was](#whose-change-it-was).
 - **A task belongs to one running agent.** It is one line of text, keyed like a lease's holder (guest plus agent; no agent means the developer). It ends when it is replaced, when a new conversation starts in that agent, when the agent's last conversation is gone, when the guest leaves, or after the max age with no sign of the agent.
@@ -89,6 +89,7 @@ This document fixes the runtime flow, the lease state machine, the per-agent hoo
      - They apply with or without a session, and before the agent's first tool call, which is when it decides how to split the work. The SessionStart briefing repeats the short form.
      - Updating mora changes no file in a clone. `mora doctor` says when the rules there aren't the ones this version writes.
      - `mora uninstall <agent>` removes them: the whole file when it carries mora's mark, or just the block. An `AGENTS.md` with nothing else in it is deleted.
+     - A bad merge can lose one of the block's markers. What is left of that block then counts as someone's own text, and mora adds a new block below it.
      - `rehydrate` skips these files at join, like the other files install writes; an agent that edits `AGENTS.md` later still claims it.
    - **What vibe wrote is replaced.** mora was called vibe. Wiring recognises vibe's hook commands, its `vibe` MCP servers (by the command or URL vibe wrote), its Codex section markers and git hook marker, and moves a hook vibe set aside (`.pre-vibe`) to `.pre-mora`. A clone vibe wired never ends up running both.
 4. Tell the user that running agent sessions must restart to load the MCP server and hooks. `mora doctor` checks the wiring on request; a self-test as part of joining is *planned*.
@@ -136,7 +137,7 @@ This document fixes the runtime flow, the lease state machine, the per-agent hoo
   - Cursors are **per (guest, channel)**: one for MCP, one per hook `session_id`.
   - Delivered as a capped digest on SessionStart/UserPromptSubmit. PreToolUse includes only notices about that file.
   - "+K more" when trimmed. A gap marker on ring-buffer overflow says to call `check_workspace_intents`.
-  - **One event per call and agent**, not per file: "Ada (claude 2) took 14 files (a.go, b.go, c.go and 11 more)". A line per file pushed everything else past the cap. The event still counts for each of its files when someone edits one.
+  - **One event per call and agent**, not per file: "Ada (claude 2) took 14 files (a.go, b.go, c.go and 11 more)". So it is for files that are taken, released, committed, undone, unlocked or freed by a kick. A line per file pushed everything else past the cap. The event still counts for each of its files when someone edits one.
   - **At a prompt, tasks are shown as a whole.** When someone started one since the last prompt, the agent gets the list of what everyone is working on. At a prompt the user typed it also reads what the others see it working on, because what is asked for next is often something else.
 
 ### 5. Edit gate (pre-edit hook)
@@ -146,7 +147,8 @@ This document fixes the runtime flow, the lease state machine, the per-agent hoo
    - Cursor: matcher `Write|Delete`; the path is `tool_input.file_path` (read from the source of Cursor 3.22.12).
 2. **Normalize on the client.**
    - Root from `git rev-parse` (submodule uses `--show-superproject-working-tree`).
-   - Resolve symlinks; long names instead of 8.3. On Windows, map `/mnt/c/…` (WSL) and `/c/…` (Git Bash) to `C:\…`, and put any other rooted path without a drive letter on the working directory's drive. Windows junctions are not resolved.
+   - Resolve symlinks; long names instead of 8.3. On Windows, map `/mnt/c/…` (WSL) and `/c/…` (Git Bash) to `C:\…`, and put any other rooted path without a drive letter on the working directory's drive. Undo the other names Windows has for a file: `\\?\C:\…`, `\\.\C:\…`, `C:a.go` (relative to the working directory) and `a.go::$DATA` (a stream of `a.go`). Windows junctions are not resolved.
+   - A file in a [git worktree](#git-worktrees) inside the clone has the path it has in the repository, and the call names the worktree. Whether git ignores the file is asked there: the folder the worktrees are in is often ignored as a whole.
    - The hook canonicalizes its working directory the same way before it looks for the session file, so a clone reached through a symlink is still found. This costs stat calls only.
    - `/`-separated. The hub derives the key from it: NFC plus lower case, so `é` typed as one character or as `e` plus an accent is one file. Reject `..`, NUL, control characters, and invisible ones: Unicode format characters (bidi overrides, zero-width, BOM), line and paragraph separators, and U+FFFD.
    - A path the hub can't key is left out and named in the reply. The other paths of the same call are still checked and claimed.
@@ -176,7 +178,7 @@ This document fixes the runtime flow, the lease state machine, the per-agent hoo
   - Otherwise renew. Return notices.
   - `UserPromptSubmit` (Claude Code, Codex) also carries the notice digest; it is the most reliable delivery point.
 - **Shell, formatter and codegen edits**:
-  - Before a shell tool (PreToolUse `Bash|PowerShell` in Claude Code, which has both shell tools; `Bash` in Codex; Cursor `preToolUse` with `Shell`), snapshot the files modified vs HEAD, keyed by `tool_use_id`. Each entry keeps the size, the modification time and a content hash (for the first 32 MB read). Snapshots stay in `~/.mora/shell`.
+  - Before a shell tool (PreToolUse `Bash|PowerShell` in Claude Code, which has both shell tools; `Bash` in Codex; Cursor `preToolUse` with `Shell`), snapshot the files modified vs HEAD in the work tree the command starts in, keyed by `tool_use_id`. Each entry keeps the size, the modification time and a content hash (for the first 32 MB read). Snapshots stay in `~/.mora/shell`, for a day at most: what a command changes that runs longer goes unreported.
   - After it (PostToolUse, same matcher; Cursor `postToolUse`), diff the snapshot against the new state. Comparing against HEAD means pulls and checkouts don't count. Cap paths per report.
   - **A command that fails can have changed files too.** Claude Code and Cursor then fire `PostToolUseFailure` / `postToolUseFailure` instead; mora's hook for it is `post-shell-failed`. Codex runs PostToolUse either way.
   - Leave out what tools and systems drop beside the code, even where git doesn't ignore it: `__pycache__/`, `*.pyc`, `.pytest_cache/`, `.mypy_cache/`, `.ruff_cache/`, `node_modules/`, `.DS_Store`, `Thumbs.db`.
@@ -198,6 +200,7 @@ A look at the whole clone also sees what the developer's other agents, their bac
 - **Stop** (non-blocking, no forced continuation):
   - Report the `git diff --stat` of my dirty leased files; it is the fallback summary.
   - Report a git-status snapshot. Leases whose files were reverted become not-edited. When `git status` fails, the hook sends nothing: an empty list would read as "everything was reverted" and free the leases that protect uncommitted work.
+  - Report the same for the clone's other work trees in which the hub knows of uncommitted changes; see [Git worktrees](#git-worktrees).
   - Say whether the turn is **finished**, meaning that nothing the agent started still runs (`source: "finished"`). Claude Code lists what does in `background_tasks`: shell commands, subagents, monitors. A `mora agent listen` in that list doesn't count, because it only waits for the next job, and neither does a scheduled wakeup such as `/loop`'s. Of Codex and Cursor nothing is known that starts another turn without the user, so every turn there counts as finished.
 - **A finished turn lets the agent's files go** after the grace period (2 min):
   - unchanged, reverted or committed → **free**;
@@ -215,9 +218,11 @@ A look at the whole clone also sees what the developer's other agents, their bac
   - If my lease already expired and someone else holds the path: leave their lease untouched, **still write the change record and notify the new holder**.
   - A release that leaves its agent holding nothing means that agent is done, which starts [sessions that watch for it](#session-roles). So does letting go of files a finished session had changed.
 - **pre-commit**: staged files (for a rename, both names) held by another guest → warning. It never blocks; a host option that makes it block is *planned*.
-- **post-commit**: `POST /v1/git/commit {sha, branch, files:[{path, blob}]}`.
+- **post-commit**: `POST /v1/git/commit {sha, branch, files:[{path, blob}]}`, in batches of 200 files and for the first 2,000 of a commit.
   - Attaches the commit and blob to my change records and leases.
-  - Counts as finished work for [sessions that watch for it](#session-roles).
+  - Counts as finished work for [sessions that watch for it](#session-roles), once for all batches of a commit.
+  - **A merge commits the files that differ from each of its parents**, which are the ones resolved by hand. What it brought in is nobody's work in this clone.
+  - After a merge, and a commit of more than 2,000 files, the hook also sends the list of files that are still modified, as at the end of a turn. A file I had changed and then took as the other side has it isn't in the merge, and only that list shows that it has no changes any more. The call doesn't say that a turn is finished, so none ends.
   - If the lease came from an agent that is no longer live, release it (the work is now fetchable). Live means a live session is attached to the lease, or the holding agent still has a live conversation. In a shared clone, one agent's commit can include a working sibling's files, and those stay with the sibling. Leases taken with `mora agent claim` stay until released or until their `--for` time ends.
 - **pre-commit, run by an agent**: git hooks send the agent id. If the hub knows that agent, the check warns about staged files another agent in the clone holds, the files a `git add -A` would sweep up. A person's terminal is unknown to the hub and acts for the developer, so it gets no such warning.
 - **pre-push**: marks those records as pushed (best effort) and warns about outgoing files held by others.
@@ -282,7 +287,7 @@ An agent that is denied a file does what it can without it and ends its turn. In
 **`mora agent wait <paths>`** (shell, no MCP tool) returns once nothing blocks the files. It is for every other agent, which starts it as a background command.
 - It repeats `POST /v1/wait` every 2 s. Each call is a dry run that keeps the caller among the waiters. It claims nothing and renews nothing, so a waiting agent's own idle leases still end. A claim made for an agent that has moved on would block everyone else.
 - Exit 0: nothing blocks the files; claim, then edit. Stale-base warnings are printed as for a claim. Exit 3: still blocked after `--timeout` (30 min), or this agent has the newer lease in a stalemate, which waiting can't end.
-- A hub that stops answering is retried for a minute, then exit 4.
+- A hub that stops answering is retried for a minute, then exit 4. The minute starts with the first question that gets no answer, because the machine may have slept since the last one that did.
 - **`--committed` waits for the commit too.** A user's own sessions share the clone, so a file can be free and still hold what another one hasn't committed. The command returns when `git status` lists none of the files and no change record of them lacks its commit. When its time is up it exits with 3 and says which file still has changes, and whose.
 
 **Asking for a file.** The agent that holds a file is told who waits for it and what for, so it can release the file before its whole task is finished.
@@ -358,7 +363,7 @@ A **lane** is something only one of a person's sessions can use at a time and th
 - **`mora turn <lane> -- <command>`** gets in line (`POST /v1/lane`), asks every 2 s, runs the command when it is first, and leaves (`POST /v1/lane/leave`). While the command runs it calls in every 5 s. After 30 silent seconds, as when it was killed, it loses its place. When the hub itself didn't run, as when the machine slept, that time doesn't count: nobody could call in.
 - **The command is run as if mora wasn't there**: same standard input, output and exit code (127 when it can't be started, 130 after Ctrl+C). Without a session, with an older hub, or when the hub is unreachable from the start or for a minute of waiting, it runs at once and says so on stderr.
 - **`mora turn take <lane>`** waits the same way and leaves the turn with the calling agent. It ends with `mora turn end <lane>`, 2 minutes after the agent finished its own turn or closed, 15 idle minutes after its last sign of life, or after 4 hours. A person's lasts until they end it, for 4 hours at most. An agent ends only its own turn, a person anyone's; a command whose turn was ended goes on.
-- **One inside another.** A command inherits the lanes it runs in (`MORA_LANES`). Asking for one of those again runs at once, and so does a command of an agent that took the turn. A wait that would close a circle (one has `rust` and wants `ui`, the other the reverse) is refused.
+- **One inside another.** A command inherits the lanes it runs in (`MORA_LANES`). Asking for one of those again runs at once, and so does a command of an agent that has the turn, also when the command got in line before that turn began. A wait that would close a circle (one has `rust` and wants `ui`, the other the reverse) is refused.
 - **Lanes are per person.** They are about that person's machine, and a command line can hold more than a teammate should see. A name has up to 40 plain characters, ignoring case; a person has at most 20 lanes with 50 in line.
 - **What a run was worth.** Before the command, the client looks at the clone: the commit, and size, time and content of every modified file. Afterwards it reports the exit code, how long it took, the commit, how many modified files there were, and which files changed while it ran, because the command may have seen either version. The person's other sessions get that as a notice (`LANE_RUN`), and the board keeps the last run for a day.
 - **What changed since** is known on that machine only (`~/.mora/lanes`): `mora turn` and `mora status` compare content, so committing what was tested is no change, and a pull is.
@@ -405,9 +410,32 @@ Every hook already reports `branch` and `head`, so the hub knows which branch ea
 - **Squash merge**: the original commit never lands in the integration branch. A blob match on `origin/<integration>:<path>` settles the record; otherwise the record TTL does.
 - **Switching branches mid-session**: hooks report the new branch. Leases follow the developer and their branch field updates. Dirty files carried across the checkout stay leased.
 - **Detached HEAD** (bisect, reviewing a PR): the branch is recorded as `detached@<short-sha>` and treated as its own branch.
-- **One developer, two worktrees on different branches**: same owner, so no lease conflict between them. Warning about it comes later.
+- **One developer, two worktrees on different branches**: see [Git worktrees](#git-worktrees).
 - **Someone on an unrelated line** (a `release/1.2` hotfix while the session targets `main`): in the MVP, run a separate session for that line. Per-line lease scopes come later.
 - **File-level coarseness**: two branches editing different functions of one file would merge cleanly. Records of changed line ranges (never content) come later.
+
+## Git worktrees
+
+A linked git worktree inside the clone is part of it. Claude Code makes its own there, in `.claude/worktrees/<name>`, and advises ignoring that folder.
+
+- **A file is one file in all of them.** `.claude/worktrees/feat/src/a.go` is `src/a.go` on the branch of that worktree, so both have one lease. Between teammates the [cross-branch mode](#same-branch-vs-separate-branches) decides, as it does for two clones. One person's agents are denied each other's files on every branch, and a [subagent's edit](#5-edit-gate-pre-edit-hook) is denied in a worktree of its own too.
+- **The client works out which worktree a file is in,** from `.git` files alone, because hooks run at every edit and can't start git for that. In a linked worktree `.git` is a file that points into the git directory the clone uses itself. A submodule, or another repository inside the clone, is no worktree of it.
+- **A call names it** in the `Mora-Tree` header, as its path in the clone; a call about the clone itself has none. A worktree's branch is never taken for the one the clone is on. A header the hub can't read fails the call: taken for the clone, it could free what is still changed there.
+- **Leases and uncommitted records remember where the change is.** Only an edit moves a lease to another worktree. A commit, an undone change and a list of modified files count for the worktree they come from, because a clean clone says nothing about what is uncommitted in a worktree. Whoever takes over a file with changes in another worktree is told where they are, and that the two will have to be merged.
+- **The end of a turn looks at the others too.** The hub's answer names every worktree (`trees`) that the person's files are held for changes in, and the hook sends what is modified in those the turn didn't end in, as far as it gets in 2 s. That is how changes end whose worktree was removed: no session is left there to say so. Git runs only where the client finds a worktree of this clone, whatever the hub names.
+- **An older hub** gets the right paths and branches, but it knows no worktrees. A linked one's list of modified files therefore says that it is complete in a header (`Mora-Complete`): said in the body, such a hub would free what is still modified in the clone. The other way round it can't be helped: until the host has the new version, a file that a finished session changed only in a worktree is free again at the next end of a turn in the clone.
+- **Where a session in a worktree finds mora:**
+  - Claude Code reads its hooks from the clone's `.claude/settings.local.json` in all worktrees of it, but [not on Windows](https://code.claude.com/docs/en/settings#where-claude-code-keeps-the-local-file-in-a-git-repository). There each has a file of its own. Claude Code copies the clone's into the worktrees it makes, and one made with `git worktree add` needs `mora install claude`, run inside it. It then starts with the clone's choices for `--claude-mcp` and `--claude-wake`.
+  - Claude Code finds the clone's `.mcp.json` from inside. It reads only the rule files that are in the worktree, so they have to be committed; it starts new worktrees from the remote's default branch.
+  - Codex and Cursor need `mora install` in each worktree. `mora doctor`, run there, says what is missing.
+
+Known gaps:
+- **A worktree outside the clone** isn't part of it. It can join as a clone of its own under another name, and its sessions then count as a teammate's.
+- **Changes from before.** Hosting and joining protect what is modified in the clone, not in its worktrees: a forgotten one would keep files from teammates.
+- **A shell command that goes elsewhere.** Only the worktree a command starts in is compared, so changes it makes in another one aren't seen.
+- **A change left behind.** When one of the person's sessions takes over a file with changes in another worktree and commits its own, the change left there is unprotected until a session edits it again.
+- **`mora agent wait --committed`** looks at the worktree it is run in and at teammates' records.
+- **`--claude-mcp local`** calls the hub without `mora mcp`, so a claim made that way names neither the worktree nor its branch. The edit hooks do.
 
 ## Command line
 
@@ -418,7 +446,7 @@ People don't claim or release by hand: their agents do, through MCP tools and ho
 | Setup | `mora init` | Guided setup modelled on `npm create vite`: host or join, name, agents (arrow keys and space), cross-branch mode; then runs `host` or `join`. Falls back to numbered prompts when input isn't a terminal. |
 | | `mora host [--listen IP] [--port N] [--cross-branch deny\|warn] [--integration main]` | Starts the hub as a detached background process and returns once it listens, with the invite printed and agents wired. The hub's output goes to `~/.mora/hubs/<clone>.log`; `mora watch` follows activity and `mora end` ends the session. `--foreground` runs it in the terminal until Ctrl+C. |
 | | `mora join <link> [--name N] [--agents claude,codex,cursor\|none]`, `mora leave` | Join or leave |
-| | `mora install <claude\|codex\|cursor\|git>`, `mora uninstall …` | Wire or unwire one integration without re-joining |
+| | `mora install <claude\|codex\|cursor\|git>`, `mora uninstall …` | Wire or unwire one integration without re-joining: an agent in the [worktree](#git-worktrees) it is run in, the git hooks for all of them |
 | | `mora instructions` | Prints the protocol text for agents that only have a shell |
 | Monitoring | `mora status [--mine] [--watch]` | Board: who is working on which task and how long that session has been idle, leases, holder, branch, age, intent, uncommitted files nobody is working on, plans, recent changes |
 | | `mora watch` | Live event feed in the terminal (polls `/v1/feed`) |
@@ -447,6 +475,7 @@ People don't claim or release by hand: their agents do, through MCP tools and ho
 - Runs from anywhere inside the clone; the session is found by the clone's root path. Paths may be relative to the working directory or absolute, and go through the same normalizer as the hooks.
 - Human output by default: aligned tables, colour only on a TTY, `NO_COLOR` respected. `--json` gives a stable shape for scripts and agents.
 - Warnings go to stderr so stdout stays parseable.
+- How long something lasts has to be a second or more (`--idle-ttl`, `--parked-ttl`, `--invite-ttl`, `--expires`, `--for`), and a number of uses can't be negative. Anything else is a usage error: a lease time of zero would switch the locks off.
 - **Exit codes are a contract**: 0 ok, 1 error, 2 usage, 3 denied (held by someone else), 4 hub unreachable, 5 not joined or session ended. Explicit commands report a hub outage as an error; only `mora hook` fails open.
 - Std-lib `flag` with a small subcommand dispatcher. Add a CLI library only if shell completions are needed later.
 
@@ -501,7 +530,8 @@ In `warn` mode a path can carry one co-lease per branch; each co-lease moves thr
 - `POST /v1/role`: `mora agent role`, and with `target` `mora role drop`. `POST /v1/listen`: one question of `mora agent listen`, with the ticket of the last answer; it answers `waiting`, `work` with the text to print, `stop` (no role) or `superseded`. Older hubs are explained the same way.
 - `POST /v1/join`, `POST /v1/leave`, `GET /j/<invite>` (what a browser shows for an invite link)
 - `POST /v1/settle`: a client saw that change records reached the integration branch
-- `POST /v1/hook/{session-start|prompt|pre-edit|post-edit|shell-diff|stop|session-end}`
+- `POST /v1/hook/{session-start|prompt|pre-edit|post-edit|shell-diff|stop|session-end}`. The answer to `stop` names the [worktrees](#git-worktrees) to look at.
+- **What describes the caller is in headers**, which an older hub ignores: the agent (`Mora-Agent`), an MCP call's branch (`Mora-Branch`), the worktree (`Mora-Tree`, `Mora-Complete`), how long a command ran (`Mora-Ran`), and whether the agent is started again for a file (`Mora-Wakes`).
 - `POST /v1/git/{commit|pre-commit|pre-push}`
 - `GET /v1/feed?after=<seq>`, `GET /v1/status` (shows **unprotected** sessions: guests whose agents never sent a hook)
 - `POST /v1/admin/{invite|kick|end}` (loopback + the host's token); `invite` also revokes
@@ -532,7 +562,7 @@ In `warn` mode a path can carry one co-lease per branch; each co-lease moves thr
 - **A turn that goes on after Stop**, because another Stop hook told the agent to continue: mora learns of it at the next edit, mora call or command that changes a file. Files are let go of when that takes longer than 2 minutes.
 - **Renames**: claim source and destination together. **Deletes**: claimed and recorded. **New files**: lease the not-yet-existing path.
 - **A repository inside the clone** (vendored, not a submodule): git lists it as `dir/`. It is no file, so it is left out of every report.
-- **Worktrees and second clones of one developer**: same owner, so mora doesn't keep them apart. Warn or deny across worktrees comes later.
+- **A second clone of one developer** joins under another name and counts as a teammate's. For worktrees inside the clone see [Git worktrees](#git-worktrees).
 - **Sibling-file collisions** (e.g. migration numbering) and folder or glob leases: later. `broadcast_plan` covers directory intent for now.
 - **Wrong repo or fork**: the hub refuses the join on a fingerprint mismatch, so the clone has no session and its hooks are no-ops.
 - **Hostile or buggy guest**: caps, unique names, kick and force-release. A fake sha only affects warnings. Unread messages are capped; rate limits are *planned*.
@@ -550,7 +580,7 @@ In `warn` mode a path can carry one co-lease per branch; each co-lease moves thr
 - `internal/state/`: leases, plans, change records, waiters, messages, roles, cursors, ring buffer; injected clock.
 - `internal/hub/`: `net/http`, auth, MCP tools, JSON endpoints, the mutex around `state`, the sweeper.
 - `internal/client/`: hub client with timeouts, fail-open, circuit breaker, offline list, session file.
-- `internal/gitx/`: root and fingerprint, path normalization, snapshot diffs, blob and ancestor checks, git hook install and chaining.
+- `internal/gitx/`: root and fingerprint, path normalization, the worktree a file is in, snapshot diffs, blob and ancestor checks, git hook install and chaining.
 - `internal/adapters/`: per agent, payload → paths, verdict rendering, config install and uninstall.
 - `internal/pathkey/`, `internal/textsafe/`: validation of paths, file patterns and teammates' text.
 - `internal/lanaddr/`: interface selection.
@@ -568,6 +598,13 @@ In `warn` mode a path can carry one co-lease per branch; each co-lease moves thr
    - the command runs under the same `claude` process as the session's hooks;
    - `Stop` carries `background_tasks`, which lists a command that still runs and is empty when nothing does;
    - a `Stop` hook with `asyncRewake` that exits with 2 starts a turn in an idle session within about a second, also after 11 minutes. That turn's `prompt` begins with `<task-notification>` too, and `background_tasks` doesn't list the hook while it waits.
+
+   Captured from Claude Code 2.1.358 on Windows, headless, in git worktrees:
+   - `claude --worktree feat` works in `.claude/worktrees/feat` on the branch `worktree-feat`. Its hooks and MCP servers get that folder as `CLAUDE_PROJECT_DIR` and as `cwd`;
+   - after `EnterWorktree` in a running session, `CLAUDE_PROJECT_DIR` stays the clone and the hook payload's `cwd` is the worktree. An MCP server that already runs isn't told;
+   - a subagent with `isolation: worktree` works in `.claude/worktrees/agent-<agent_id>`. Its tool hooks carry `agent_id` and that `cwd`;
+   - in all three, `.claude/settings.local.json` is copied into the new worktree. A worktree made with `git worktree add` has none, and no hook runs there;
+   - in both kinds, the clone's `.mcp.json` is found. Of `CLAUDE.md` and `.claude/rules`, a session in a worktree considers only the worktree's own (from the debug log).
 
    Read from the source of Cursor 3.22.12, not captured: the Write path field, the tool names (`Write`, `Delete`, `Shell`), and which hooks can add context.
 

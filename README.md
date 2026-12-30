@@ -389,6 +389,15 @@ Running two Claude Code windows (or Claude Code and Codex) in the same clone is 
 
 You yourself are never blocked by your own agents: `mora agent` from a terminal and the git hooks act for you.
 
+### Git worktrees
+
+Claude Code can give a session a git worktree of its own, in `.claude/worktrees/` inside your clone (`claude --worktree`). Such a session is part of mora like any other.
+
+- **A file is the same file in every worktree.** While Bob holds `src/api.go`, your session can't edit its copy in a worktree either: the two versions would clash when the branches are merged. With `--cross-branch warn` it can if the branches differ, with a warning. Your own sessions are kept apart in any case.
+- **Commit and push mora's rule files.** A session in a worktree reads only the ones that are in it, and Claude Code starts new worktrees from the remote's default branch.
+- **If you make a worktree yourself** with `git worktree add`, run `mora install` for your agents in it once. Claude Code needs that on Windows only: elsewhere it uses the clone's hooks, and into the worktrees it makes itself it copies them. `mora doctor`, run in the worktree, says what is missing.
+- **A worktree outside your clone** isn't part of it. Join from there as well, under another name.
+
 ### Host duties
 
 | Command | Use it when |
@@ -466,7 +475,7 @@ Output is coloured when it goes to a terminal. Set `NO_COLOR=1` to turn colour o
 
 - **One session, one task.** Each agent session declares one task and works on that. A new conversation starts with none; the task also goes when its agent is gone or silent for 4 hours. Tasks inform, they never block: files are still what is locked.
 - **A role stays when the task changes.** It says what a session can be asked for, and only that session's user gives or drops one. See [Give a session a role](#give-a-session-a-role).
-- **Subagents don't change files.** In Claude Code, mora denies an edit made by a subagent. A subagent's shell command can't be checked before it runs, so a file it changes is claimed as usual and called out to the agent.
+- **Subagents don't change files.** In Claude Code, mora denies an edit made by a subagent, even in a worktree of its own. A subagent's shell command can't be checked before it runs, so a file it changes is claimed as usual and called out to the agent.
 - **Claims are all-or-nothing and never wait.** If one file is taken, nothing is claimed, and the agent is told when it frees up or [started again](#when-a-session-waits-for-a-file). `mora agent wait` waits instead, for up to 30 minutes (`--timeout`), but claims nothing: when several agents wait for one file, the first to claim it gets it.
 - **Shared files are never held.** See [Shared files](#shared-files).
 - **A finished session lets go of its files.** Two minutes after an agent's turn or conversation ends:
@@ -478,7 +487,7 @@ Output is coloured when it goes to a terminal. Set `NO_COLOR=1` to turn colour o
   - Any edit, prompt or claim counts as a sign and keeps *all* of its files, so a long task doesn't lose the files it touched first. Only reading the board (`check_workspace_intents`) doesn't count.
   - A commit never takes files from an agent that is still working, even when your other agent's `git add -A` swept them up. In that case the committing agent's pre-commit hook warns that the files belong to another agent in the clone.
 - **Branches:**
-  - On the same branch, a held file is always denied. So is a file another of your agents holds in your clone.
+  - On the same branch, a held file is always denied. So is a file another of your agents holds, in your clone or a [worktree](#git-worktrees) of it.
   - Across branches, the host chooses `deny` (the default) or `warn`.
 - **Fetch, never pull.** Before an agent edits a file a teammate changed, mora fetches that teammate's branch, which doesn't touch your files. It then tells the agent exactly what to do: `git pull --rebase`, merge, or wait because the teammate hasn't pushed yet.
 - **If the hub is down, agents keep working.** Edits go ahead with a warning and are claimed again when the hub is back.
@@ -500,7 +509,7 @@ Output is coloured when it goes to a terminal. Set `NO_COLOR=1` to turn colour o
 | `mora tell <session\|role\|all> "…"` | Tell your own sessions something [yourself](#messages-between-sessions) |
 | `mora whoami [--json]` | This clone's session |
 | `mora doctor` | Check PATH, the session, the hub, agent hooks and git hooks |
-| `mora install <claude\|codex\|cursor\|git\|all>`, `mora uninstall …` | Wire or unwire an agent or the git hooks |
+| `mora install <claude\|codex\|cursor\|git\|all>`, `mora uninstall …` | Wire or unwire an agent, in the clone or the [worktree](#git-worktrees) you run it in, or the git hooks, which all of them share |
 | `mora invite`, `mora kick`, `mora unlock`, `mora restart`, `mora end` | Host only; see [Host duties](#host-duties) |
 | `mora instructions` | The protocol text for shell-only agents |
 | `mora agent task\|claim\|wait\|release\|plan\|check\|message\|inbox` | Coordination for shell-only agents and scripts |
@@ -532,6 +541,7 @@ Start with **`mora doctor`** in the affected clone.
 | Claude Code lists `mora` as *Pending approval* | This folder was never trusted in Claude Code | Open Claude Code in the clone and accept the trust prompt; check `/mcp` |
 | Edits aren't being blocked; `mora status` shows `[no agent hooks yet]` | The agent started before mora was wired, or (Codex) the hooks aren't trusted | Restart the agent session. In Codex, run `/hooks` and trust them. Run `mora doctor` |
 | Agents work without mora, or don't know what the others are doing | The clone still has an older mora's rules or tools, or the agent started before mora was wired | Run `mora install claude` (or `codex`, `cursor`) in the clone and restart the agent. `mora doctor` says whether the rules are current |
+| A session in a git worktree isn't kept off held files | The worktree was made by hand and has no hooks, or it lies outside your clone | Run `mora doctor` in it; see [Git worktrees](#git-worktrees) |
 | Hooks fail with "mora: command not found" | Go's bin folder isn't on PATH | Add it to PATH, then restart the agent |
 | Warnings or conflicts never reach Cursor's agent | The clone was wired by an older mora, through hooks whose output Cursor ignores | Run `mora install cursor` |
 | `mora host` stops with an error about `.mora.json` | A misspelt field, broken JSON or a pattern mora can't use | Fix what the message names; see [Shared files](#shared-files) |
@@ -564,6 +574,7 @@ Start with **`mora doctor`** in the affected clone.
 - **LAN only.** There's no built-in tunnel or TLS; use a VPN for remote teammates.
 - **Partly documented hook payloads.** Vendors don't document every field mora reads. Claude Code's were checked against real sessions and Cursor's against its installed source; Codex's come from its documentation. If edits aren't blocked, check `mora status` and `mora doctor`.
 - **Background shell commands.** A command an agent leaves running is checked when it starts, not when it later changes files. The next command of any of your sessions finds those changes, and unless only one session can have made them, they are listed as nobody's.
+- **Worktrees.** What was already modified in a [worktree](#git-worktrees) when you hosted or joined isn't protected until a session edits it again. A shell command is checked in the worktree it starts in, not in another one it changes files in. With `--claude-mcp local`, a claim made in a worktree counts for your clone's branch; edits still count for the worktree's.
 - **Cursor windows.** All chats in one Cursor window share a process, so mora treats them as one agent.
 - **Subagent edits are blocked in Claude Code only.** Codex and Cursor don't document how a subagent's tool call can be recognised, so there the rule file asks and nothing enforces.
 - **Plans are per person, tasks per session.** Two of your sessions that both call `broadcast_plan` overwrite each other's plan.
@@ -590,7 +601,7 @@ The full design, including edge cases and race handling, is in [docs/flow.md](do
 | `internal/client` | The hub client and the per-clone session file |
 | `internal/adapters` | Per-agent hook parsing, verdict rendering and config install |
 | `internal/agentproc` | Works out which running agent a hook or `mora mcp` belongs to |
-| `internal/gitx` | git commands and path canonicalization |
+| `internal/gitx` | git commands, path canonicalization, and which worktree a file is in |
 | `internal/lanaddr` | Picks the LAN address to listen on |
 | `internal/pathkey`, `internal/textsafe` | Validation of paths and teammate-supplied text |
 
@@ -621,7 +632,7 @@ go install -ldflags "-X mora/internal/cli.Version=dev-$(Get-Date -Format yyyy-MM
 
 - **Hook command strings never change.** They have the form `mora hook <agent> <event>`, and Codex asks for trust again whenever they do.
 - **`internal/api` is a contract.** Changing a field means bumping `api.Version`.
-- **New request metadata goes in optional headers** (`Mora-Agent`, `Mora-Branch`, `Mora-Wakes`), so older hubs ignore it. A new operation gets its own route (`/v1/wait`), since the hub refuses unknown fields.
+- **New request metadata goes in optional headers** (such as `Mora-Agent`, `Mora-Branch` and `Mora-Tree`), so older hubs ignore it. A new operation gets its own route (`/v1/wait`), since the hub refuses unknown fields.
 - **Hooks and git hooks fail open:** they never exit with anything but success, a deliberate deny or, for the hook that waits for files, the start of its session.
 - **Never add an automatic `git pull`.** It would change files under a running agent.
 

@@ -122,6 +122,45 @@ func TestRulesInAgentsFileLeaveTheTeamsTextAlone(t *testing.T) {
 	}
 }
 
+// A bad merge or a hand edit can lose one of mora's two marker lines.
+func TestALostMarkerCostsNoneOfTheTeamsText(t *testing.T) {
+	const team, more = "# Our rules\n\nNever push to main.\n", "\n## Reviews\n\nTwo approvals.\n"
+	block := rulesBegin + "\n" + ruleText + rulesEnd + "\n"
+	for name, before := range map[string]string{
+		"the end marker":                     rulesBegin + "\n" + team + more,
+		"the begin marker":                   team + rulesEnd + "\n" + more,
+		"an end marker, with a block behind": rulesBegin + "\n" + team + more + "\n" + block,
+		"a begin marker, with a block after": team + rulesEnd + "\n" + more + "\n" + block,
+	} {
+		t.Run(name, func(t *testing.T) {
+			env := testEnv(t)
+			path := Codex{}.rulesPath(env)
+			mustWrite(t, path, before)
+			kept := func(did string, blocks int) {
+				t.Helper()
+				data, err := os.ReadFile(path)
+				if err != nil {
+					t.Fatal(err)
+				}
+				text := string(data)
+				if !strings.Contains(text, team) || !strings.Contains(text, more) || strings.Count(text, ruleText) != blocks {
+					t.Fatalf("AGENTS.md after %s, want the team's text and mora's rules %d times:\n%s", did, blocks, text)
+				}
+			}
+			for _, did := range []string{"an install", "a second install"} {
+				if _, err := (Codex{}).Install(env); err != nil {
+					t.Fatal(err)
+				}
+				kept(did, 1)
+			}
+			if _, err := (Codex{}).Uninstall(env); err != nil {
+				t.Fatal(err)
+			}
+			kept("an uninstall", 0)
+		})
+	}
+}
+
 func TestRulesFilesThatAreNotMorasAreKept(t *testing.T) {
 	env := testEnv(t)
 	path := Claude{}.rulesPath(env)

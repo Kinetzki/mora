@@ -23,6 +23,7 @@ var (
 	simSessions = []SessionID{"s1", "s2"}
 	// Two running agents per guest, plus "" for calls that act for the developer.
 	simInstances = []InstanceID{"claude:1:1", "claude:2:2", ""}
+	simTrees     = []pathkey.Ref{{}, pathkey.MustParse(".claude/worktrees/feat")}
 	simTicks     = []time.Duration{30 * time.Second, time.Minute, 3 * time.Minute, 14 * time.Minute, 15 * time.Minute, 2 * time.Hour, 4 * time.Hour}
 )
 
@@ -48,6 +49,7 @@ func (r *opReader) flag() bool     { return r.next()&1 == 1 }
 func (r *opReader) branch() string       { return simBranches[r.pick(len(simBranches))] }
 func (r *opReader) session() SessionID   { return simSessions[r.pick(len(simSessions))] }
 func (r *opReader) instance() InstanceID { return simInstances[r.pick(len(simInstances))] }
+func (r *opReader) tree() pathkey.Ref    { return simTrees[r.pick(len(simTrees))] }
 
 // paths returns a subset of simPaths; empty only when allowEmpty is set.
 func (r *opReader) paths(allowEmpty bool) []pathkey.Ref {
@@ -88,7 +90,7 @@ func simConfig(mode byte) Config {
 }
 
 // allowedErrors are the errors a well-formed but arbitrary operation may get.
-var allowedErrors = []error{ErrLeaseLimit, ErrNotAdmin, ErrUnknownGuest, ErrUnknownRecord, ErrNoRecipient, ErrMessageLimit, ErrRoleLocked, ErrNotYourRole}
+var allowedErrors = []error{ErrLeaseLimit, ErrNotAdmin, ErrUnknownGuest, ErrNotFound, ErrNoRecipient, ErrMessageLimit, ErrRoleLocked, ErrNotYourRole}
 
 func runSimulation(t *testing.T, data []byte) {
 	t.Helper()
@@ -146,23 +148,39 @@ func runSimulation(t *testing.T, data []byte) {
 			}
 			return inst
 		}
+		// What one work tree reports must leave changes in another one alone.
+		elsewhere := func(tree pathkey.Ref) (check func()) {
+			changed := map[*Lease]pathkey.Ref{}
+			for _, l := range s.leasesOf(g) {
+				if l.Edited && l.Tree != tree {
+					changed[l] = l.Tree
+				}
+			}
+			return func() {
+				for l, in := range changed {
+					if s.ownLease(l.Path.Key(), g) != l || !l.Edited || l.Tree != in {
+						t.Fatalf("step %d, op %d: %s's change to %s in %q was dropped by what %q reported", step, op, g, l.Path, in, tree)
+					}
+				}
+			}
+		}
 		var err error
 		switch op {
 		case 0: // claim_scope
-			_, err = s.Claim(now, ClaimRequest{Guest: g, Instance: working(r.instance(), ""), Branch: r.branch(), Paths: r.paths(false), Intent: "task"})
+			_, err = s.Claim(now, ClaimRequest{Guest: g, Instance: working(r.instance(), ""), Branch: r.branch(), Tree: r.tree(), Paths: r.paths(false), Intent: "task"})
 		case 1: // mora agent claim --for
 			_, err = s.Claim(now, ClaimRequest{Guest: g, Branch: r.branch(), Paths: r.paths(false), Intent: "by hand",
 				Source: SourceCLI, Hold: time.Duration(r.pick(6)) * 30 * time.Minute})
 		case 2: // pre-edit hook
 			sid := r.session()
-			_, err = s.Claim(now, ClaimRequest{Guest: g, Session: sid, Instance: working(r.instance(), sid), Agent: "claude-code", Branch: r.branch(), Paths: r.paths(false), Edit: true})
+			_, err = s.Claim(now, ClaimRequest{Guest: g, Session: sid, Instance: working(r.instance(), sid), Agent: "claude-code", Branch: r.branch(), Tree: r.tree(), Paths: r.paths(false), Edit: true})
 		case 3: // mora check
-			_, err = s.Claim(now, ClaimRequest{Guest: g, Branch: r.branch(), Paths: r.paths(false), DryRun: true, Edit: r.flag(), Wait: r.flag(), Instance: r.instance()})
+			_, err = s.Claim(now, ClaimRequest{Guest: g, Branch: r.branch(), Tree: r.tree(), Paths: r.paths(false), DryRun: true, Edit: r.flag(), Wait: r.flag(), Instance: r.instance()})
 		case 4: // post-edit
 			sid := r.session()
-			_, err = s.ReportEdits(now, EditReport{Guest: g, Session: sid, Instance: working(r.instance(), sid), Branch: r.branch(), Paths: r.paths(false)})
+			_, err = s.ReportEdits(now, EditReport{Guest: g, Session: sid, Instance: working(r.instance(), sid), Branch: r.branch(), Tree: r.tree(), Paths: r.paths(false)})
 		case 23: // shell-diff, or mora join with files already modified
-			rep := FoundReport{Guest: g, Branch: r.branch(), Paths: r.paths(false), Ran: simTicks[r.pick(len(simTicks))]}
+			rep := FoundReport{Guest: g, Branch: r.branch(), Tree: r.tree(), Paths: r.paths(false), Ran: simTicks[r.pick(len(simTicks))]}
 			if r.flag() {
 				rep.Session = r.session()
 				rep.Instance = working(r.instance(), rep.Session)
@@ -196,9 +214,15 @@ func runSimulation(t *testing.T, data []byte) {
 			for _, p := range r.paths(false) {
 				files = append(files, CommitFile{Path: p, Blob: "b10b"})
 			}
-			_, err = s.Commit(now, CommitRequest{Guest: g, Instance: r.instance(), Sha: fmt.Sprintf("%07x", step+1), Branch: r.branch(), Files: files})
+			req := CommitRequest{Guest: g, Instance: r.instance(), Sha: fmt.Sprintf("%07x", step+1), Branch: r.branch(), Tree: r.tree(), Files: files}
+			check := elsewhere(req.Tree)
+			_, err = s.Commit(now, req)
+			check()
 		case 7:
-			err = s.ReportSnapshot(now, Snapshot{Guest: g, Dirty: r.paths(true), Complete: r.flag()})
+			snap := Snapshot{Guest: g, Tree: r.tree(), Dirty: r.paths(true), Complete: r.flag()}
+			check := elsewhere(snap.Tree)
+			err = s.ReportSnapshot(now, snap)
+			check()
 		case 8:
 			if r.flag() {
 				err = s.StartSession(now, g, r.session(), r.instance(), "codex", r.branch())

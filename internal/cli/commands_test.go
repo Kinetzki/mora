@@ -61,6 +61,41 @@ func TestInvitePrintsAShortCodeWhole(t *testing.T) {
 	}
 }
 
+func TestWhatACommandSaysWhenItCouldNotDoItsPart(t *testing.T) {
+	t.Parallel()
+	alice, bob := pair(t)
+	if code, _, errOut := alice.run("", "kick", "nobody"); code != ExitError || !strings.Contains(errOut, `not found: nobody named "nobody"`) {
+		t.Errorf("kicking somebody who isn't there: exit %d, %q", code, errOut)
+	}
+	alice.mustRun("invite", "--revoke", "all")
+	if code, _, errOut := alice.run("", "invite", "--revoke", "all"); code != ExitError || !strings.Contains(errOut, "no invite link is open") {
+		t.Errorf("revoking what isn't there: exit %d, %q", code, errOut)
+	}
+
+	hubURL, sess := sessionOf(t, bob).HubURL, *sessionOf(t, bob)
+	const released = "Your files were released"
+	pointSessionAt(t, bob, "http://127.0.0.1:1")
+	if code, out, errOut := bob.run("", "leave"); code != ExitOK || !strings.Contains(errOut, "will expire on their own") || !strings.Contains(out, "Left the session.") || strings.Contains(out, released) {
+		t.Errorf("leaving while the hub is away: exit %d, %q, %q", code, out, errOut)
+	}
+	rejoin := func() {
+		t.Helper()
+		back := sess
+		back.HubURL = hubURL
+		if err := back.Save(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	rejoin()
+	if out := bob.mustRun("leave"); !strings.Contains(out, released) {
+		t.Errorf("leaving: %q", out)
+	}
+	rejoin()
+	if out := bob.mustRun("leave"); !strings.Contains(out, "over already") || strings.Contains(out, released) {
+		t.Errorf("leaving again: %q", out)
+	}
+}
+
 // T-CLI-02
 func TestGitHooksSkipAHubThatJustFailed(t *testing.T) {
 	if _, err := exec.LookPath("git"); err != nil {

@@ -17,8 +17,8 @@ const (
 	// One developer's agents then can't edit the same file at once. Calls
 	// for the developer (people, git hooks) leave it out.
 	AgentHeader = "Mora-Agent"
-	// BranchHeader is the branch the clone is on, path-escaped. mora mcp
-	// sends it, because MCP tool calls carry no branch of their own.
+	// BranchHeader is the branch that the clone, or the work tree a call is about,
+	// is on, path-escaped. mora mcp sends it, because MCP tool calls carry none.
 	BranchHeader = "Mora-Branch"
 	// RanHeader is how long the shell command ran that a hook reports changed
 	// files after, in milliseconds. The hub then knows who else was at work.
@@ -26,6 +26,15 @@ const (
 	// WakesHeader is "1" when the calling agent is started again once files it
 	// was denied are free, so it needn't be told how to wait for them.
 	WakesHeader = "Mora-Wakes"
+	// TreeHeader names the linked git work tree inside the clone that a call is
+	// about, as its path there, path-escaped. A file in it is the clone's file on
+	// another branch, so the call names it by the path it has in the clone. Calls
+	// about the clone itself leave this out.
+	TreeHeader = "Mora-Tree"
+	// CompleteHeader is "1" when the stop hook of a linked work tree lists all
+	// files modified there. The body can't say so: an older hub knows no work
+	// trees, and would free what is still modified in the clone itself.
+	CompleteHeader = "Mora-Complete"
 )
 
 // Error codes in ErrorBody. Each maps to one CLI exit code.
@@ -477,6 +486,7 @@ type HookResponse struct {
 	Reason  string       `json:"reason,omitempty"`
 	Context string       `json:"context,omitempty"`
 	Paths   []PathResult `json:"paths,omitempty"`
+	Trees   []string     `json:"trees,omitempty"` // stop: the work trees with changes that files are held for; "" is the clone itself
 }
 
 // CommitRequest comes from the post-commit git hook.

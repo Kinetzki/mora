@@ -62,7 +62,7 @@ func (s *State) BroadcastPlan(now time.Time, guest GuestID, files []pathkey.Ref,
 		Actor:   g.ID,
 		Keys:    keys,
 		Paths:   paths,
-		Message: fmt.Sprintf("%s plans to change %d files: %s", g.Name, len(files), summary),
+		Message: fmt.Sprintf("%s plans to change %s: %s", g.Name, fileCount(len(files)), summary),
 	})
 	return overlaps, nil
 }

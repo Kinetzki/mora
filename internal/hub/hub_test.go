@@ -29,11 +29,13 @@ type testHub struct {
 }
 
 type client struct {
-	th    *testHub
-	token string
-	name  string
-	agent string // the running agent the calls come from; "" for the developer
-	wakes bool   // that agent is started again once files it was denied are free
+	th       *testHub
+	token    string
+	name     string
+	agent    string // the running agent the calls come from; "" for the developer
+	wakes    bool   // that agent is started again once files it was denied are free
+	tree     string // the header that names the work tree the calls are about; "" for the clone itself
+	complete bool   // a call lists all files modified there
 }
 
 func newTestHub(t *testing.T, tweaks ...func(*Config)) *testHub {
@@ -126,6 +128,12 @@ func (c *client) do(method, path string, body, out any) int {
 	if c.wakes {
 		req.Header.Set(api.WakesHeader, "1")
 	}
+	if c.tree != "" {
+		req.Header.Set(api.TreeHeader, c.tree)
+	}
+	if c.complete {
+		req.Header.Set(api.CompleteHeader, "1")
+	}
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
 		th.t.Fatal(err)
@@ -211,6 +219,19 @@ func TestJoin(t *testing.T) {
 		th.tick(2 * time.Minute)
 		if got, _ := errorCode(t, th, "", http.MethodPost, "/v1/join", api.JoinRequest{Invite: code, Name: "dave", RepoFingerprint: "fp-1"}); got != http.StatusForbidden {
 			t.Fatalf("status = %d, want 403", got)
+		}
+	})
+	t.Run("an invite works until it expires and no longer", func(t *testing.T) {
+		code, expires := th.h.NewInvite(time.Minute, 0)
+		for _, tt := range []struct {
+			name string
+			left time.Duration
+			want int
+		}{{"erin", time.Millisecond, http.StatusOK}, {"frank", 0, http.StatusForbidden}} {
+			th.tick(expires.Add(-tt.left).Sub(th.clock()))
+			if got, _ := errorCode(t, th, "", http.MethodPost, "/v1/join", api.JoinRequest{Invite: code, Name: tt.name, RepoFingerprint: "fp-1"}); got != tt.want {
+				t.Errorf("%s joins %s before it expires: status = %d, want %d", tt.name, tt.left, got, tt.want)
+			}
 		}
 	})
 }
@@ -457,6 +478,27 @@ func TestAdminEndpoints(t *testing.T) {
 	}
 	if got, _ := errorCode(t, th, "", http.MethodPost, "/v1/join", api.JoinRequest{Invite: inv.Code, Name: "carol", RepoFingerprint: "fp-1"}); got != http.StatusForbidden {
 		t.Fatalf("joining with a revoked invite: status %d", got)
+	}
+
+	if s := th.alice.do(http.MethodPost, "/v1/admin/invite", api.InviteRequest{Revoke: "all"}, nil); s != http.StatusOK {
+		t.Fatalf("revoking them all: status %d", s)
+	}
+	for name, tt := range map[string]struct {
+		path   string
+		body   any
+		status int
+		want   string
+	}{
+		"an invite that is over":    {"/v1/admin/invite", api.InviteRequest{ExpiresSecs: -1}, http.StatusBadRequest, "can't be negative"},
+		"an invite for minus two":   {"/v1/admin/invite", api.InviteRequest{Uses: -2}, http.StatusBadRequest, "can't be negative"},
+		"a file held till long ago": {"/v1/claim", api.ClaimRequest{Paths: []string{"a.go"}, Intent: "x", HoldSecs: -1}, http.StatusBadRequest, "negative"},
+		"an invite nobody made":     {"/v1/admin/invite", api.InviteRequest{Revoke: "nope"}, http.StatusNotFound, `not found: no invite "nope"`},
+		"every invite, with none":   {"/v1/admin/invite", api.InviteRequest{Revoke: "all"}, http.StatusNotFound, "not found: no invite link is open"},
+		"somebody who isn't there":  {"/v1/admin/kick", api.KickRequest{Name: "carol"}, http.StatusNotFound, `not found: nobody named "carol"`},
+	} {
+		if status, detail := th.alice.refusal(tt.path, tt.body); status != tt.status || !strings.Contains(detail.Message, tt.want) {
+			t.Errorf("%s: %d %q, want %d %q", name, status, detail.Message, tt.status, tt.want)
+		}
 	}
 
 	if s := th.alice.do(http.MethodPost, "/v1/admin/kick", api.KickRequest{Name: "BOB"}, nil); s != http.StatusOK {

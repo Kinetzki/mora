@@ -149,7 +149,7 @@ func TestInstallThenUninstallLeavesTheUsersJSONAsItWas(t *testing.T) {
 	env := testEnv(t)
 	settings := claudeSettings(env)
 	const original = `{"budget":12345678901234567890,"hooks":{` +
-		`"PreToolUse":[{"matcher":"X","hooks":[]},{"matcher":"Y"},{"matcher":"Bash","hooks":[{"type":"command","command":"a && b > c"}]}],` +
+		`"PreToolUse":[{"matcher":"X","hooks":[]},{"matcher":"Y"},{"matcher":"Bash","hooks":[{"type":"command","command":"a && b > c"},{"type":"command","command":"./hooks/log.sh mora hook claude stop"}]}],` +
 		`"Notification":{"not":"an array"}}}`
 	mustWrite(t, settings, original)
 	decode := func(data []byte) any {

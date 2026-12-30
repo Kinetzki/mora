@@ -47,8 +47,8 @@ func runWait(ctx context.Context, env *Env, args []string) error {
 	c.Agent = env.agentID() // another window of the same developer blocks this one too
 
 	var resp api.WaitResponse
-	var answered time.Time
-	free := false
+	var silentSince time.Time
+	answered, free := false, false
 	start := env.Now()
 	deadline := start.Add(*timeout)
 	for {
@@ -59,14 +59,18 @@ func runWait(ctx context.Context, env *Env, args []string) error {
 		case ctx.Err() != nil:
 			return errSilent
 		case err == nil:
-			resp, answered, free = next, now, next.Granted
+			resp, answered, silentSince, free = next, true, time.Time{}, next.Granted
 			if free && *committed {
 				if resp.Granted, err = allCommitted(repo, resp.Paths); err != nil {
 					return err
 				}
 			}
-		case !client.IsUnreachable(err) || now.Sub(answered) > waitOutage:
+		case !client.IsUnreachable(err) || !answered:
 			return olderHost(err)
+		case silentSince.IsZero(): // counted from here, not from the last answer: the machine may have slept since
+			silentSince = now
+		case now.Sub(silentSince) >= waitOutage:
+			return err
 		}
 		if resp.Granted || resp.Yield || !now.Before(deadline) {
 			break

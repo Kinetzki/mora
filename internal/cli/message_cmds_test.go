@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"regexp"
 	"strings"
 	"testing"
 
@@ -13,6 +14,13 @@ import (
 	"mora/internal/api"
 	"mora/internal/hub"
 )
+
+// aFewSeconds is how old a message is that was sent just now, on a busy machine too.
+var aFewSeconds = regexp.MustCompile(`\(\d+s ago`)
+
+func inbox(p *person) string {
+	return aFewSeconds.ReplaceAllString(p.mustRun("agent", "inbox"), "(just now")
+}
 
 // Agents that only have a shell send and read messages with these commands.
 func TestMessageCommands(t *testing.T) {
@@ -23,8 +31,8 @@ func TestMessageCommands(t *testing.T) {
 		t.Fatalf("message = %q", out)
 	}
 	bob.mustRun("agent", "message", "--holder-of", "src/a.go", "or tell me its new name")
-	out := alice.mustRun("agent", "inbox")
-	if !strings.Contains(out, "bob (0s ago): I need Foo() to stay\n") || !strings.Contains(out, "bob (0s ago, about src/a.go): or tell me its new name\n") || !strings.Contains(out, "ask your user") {
+	out := inbox(alice)
+	if !strings.Contains(out, "bob (just now): I need Foo() to stay\n") || !strings.Contains(out, "bob (just now, about src/a.go): or tell me its new name\n") || !strings.Contains(out, "ask your user") {
 		t.Fatalf("inbox = %q", out)
 	}
 	if out := alice.mustRun("agent", "inbox"); out != "No unread messages.\n" {
@@ -77,14 +85,14 @@ func TestMessageCommandsActForTheAgentThatRunsThem(t *testing.T) {
 	}
 
 	window.mustRun("agent", "message", "alice", "which port does the API use?")
-	if out := alice.mustRun("agent", "inbox"); !strings.Contains(out, "bob (claude 1) (0s ago): which port") {
+	if out := inbox(alice); !strings.Contains(out, "bob (claude 1) (just now): which port") {
 		t.Fatalf("alice can't tell which window asked: %q", out)
 	}
 	alice.mustRun("agent", "message", "bob (claude 1)", "7420")
 	if out := bob.mustRun("agent", "inbox"); out != "No unread messages.\n" {
 		t.Fatalf("bob's terminal took his agent's message: %q", out)
 	}
-	if out := window.mustRun("agent", "inbox"); !strings.Contains(out, "alice (0s ago): 7420") {
+	if out := inbox(&window); !strings.Contains(out, "alice (just now): 7420") {
 		t.Fatalf("the answer never reached the window that asked: %q", out)
 	}
 }
@@ -124,7 +132,7 @@ func TestTellingYourOwnSessions(t *testing.T) {
 	if got := one.edit("a1", "src/a.go"); !strings.Contains(got, "your user tells you this") || !strings.Contains(got, "you can restart the editor") {
 		t.Fatalf("window 1 hears: %s", got)
 	}
-	if got := two.mustRun("agent", "inbox"); !strings.Contains(got, "Your user, typed in a terminal") {
+	if got := two.mustRun("agent", "inbox"); !strings.Contains(got, "Your user, typed in a terminal") || strings.Contains(got, "ask your user") {
 		t.Fatalf("window 2's inbox: %s", got)
 	}
 

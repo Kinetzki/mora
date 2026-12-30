@@ -43,6 +43,7 @@ type waiter struct {
 // agent knows the file is free (see Wake), the developer's until it is.
 type wait struct {
 	path   pathkey.Ref
+	branch string    // of the linked work tree it was asked for from; "" for the clone's own, which can change
 	at     time.Time // when the waiter last showed that it is still there; the wait lapses Config.WaiterTTL later
 	denied time.Time // when it was denied; files that one claim was denied have the same time
 	why    string    // what it wants the file for; "" when it didn't say
@@ -318,12 +319,6 @@ func (s *State) letGo(now time.Time, by lapse, ls []*Lease) {
 	}
 }
 
-// free removes a lease, reports it, and tells the waiting guests it no longer
-// blocks.
-func (s *State) free(now time.Time, l *Lease, actor GuestID, typ EventType, msg string) {
-	s.end(now, []*Lease{l}, Event{Type: typ, Actor: actor, Message: msg})
-}
-
 // end removes leases, reports them in one event, and tells whoever waits for
 // one of the files that it no longer blocks. A holder can be left even so: with
 // cross-branch edits allowed, one on another branch.
@@ -398,7 +393,7 @@ func (s *State) TakeWanted(now time.Time, guest GuestID, inst InstanceID) []Want
 			if entry.told || g == nil {
 				continue
 			}
-			if _, blocking, _ := s.holdersOf(l.Path.Key(), w.guest, w.inst, g.LastBranch); !slices.Contains(blocking, l) {
+			if _, blocking, _ := s.holdersOf(l.Path.Key(), w.guest, w.inst, cmp.Or(entry.branch, g.LastBranch)); !slices.Contains(blocking, l) {
 				continue // someone else's lease on another branch is what it waits for
 			}
 			entry.told = true
@@ -636,12 +631,14 @@ func instanceProgram(id InstanceID) string {
 }
 
 // useBranch records a branch the guest reported and falls back to the last
-// one when a call carries none, as MCP tool calls don't.
-func (s *State) useBranch(g *Guest, branch string) string {
-	if b := s.clean(branch); b != "" {
+// one when a call carries none, as MCP tool calls don't. The branch of a linked
+// work tree counts for that call only: the clone is still on its own.
+func (s *State) useBranch(g *Guest, branch string, tree pathkey.Ref) string {
+	b := s.clean(branch)
+	if b != "" && tree.IsZero() {
 		g.LastBranch = b
 	}
-	return g.LastBranch
+	return cmp.Or(b, g.LastBranch)
 }
 
 func (s *State) clean(text string) string { return textsafe.Clean(text, s.cfg.MaxTextLen) }
@@ -744,6 +741,13 @@ func fileList(files []pathkey.Ref) string {
 		return strings.Join(names[:n-1], ", ") + " and " + names[n-1]
 	}
 	return names[0]
+}
+
+func fileCount(n int) string {
+	if n == 1 {
+		return "1 file"
+	}
+	return fmt.Sprintf("%d files", n)
 }
 
 func compareSessionKeys(a, b sessionKey) int {

@@ -188,6 +188,16 @@ func TestListen(t *testing.T) {
 		tester.waits("a release of nothing")
 	})
 
+	t.Run("T-STARTRULES-04: a file that the host takes away isn't finished work", func(t *testing.T) {
+		f, tester := start(t, true)
+		f.claim(ClaimRequest{Guest: "alice", Instance: alice1, Branch: "main", Intent: "x", Paths: refs("a.go")})
+		if _, err := f.s.Release(f.now, ReleaseRequest{Guest: "alice", Force: true, Paths: refs("a.go")}); err != nil {
+			t.Fatal(err)
+		}
+		f.tick(quiet)
+		tester.waits("mora unlock")
+	})
+
 	t.Run("T-STARTRULES-05: a commit starts it, its own work doesn't", func(t *testing.T) {
 		f, tester := start(t, true)
 		f.agentCommit("alice", alice1, "abc1234def", "a.go")
@@ -198,6 +208,17 @@ func TestListen(t *testing.T) {
 		f.agentCommit("alice", "", "bcd2345", "a.go", "b.go")
 		f.tick(quiet)
 		if got, want := done(tester.works("alice's own commit")), []string{"alice: a.go b.go, bcd2345"}; !slices.Equal(got, want) {
+			t.Fatalf("finished = %q, want %q", got, want)
+		}
+		// A large commit comes in parts, with other work in between.
+		f.agentCommit("alice", alice1, "def4567", "a.go", "b.go")
+		job(f, "alice", alice1, "typo", "d.go")
+		f.tick(quiet - time.Second)
+		f.agentCommit("alice", alice1, "def4567", "c.go")
+		f.tick(quiet - time.Second)
+		tester.waits("its last part is 29 s old")
+		f.tick(time.Second)
+		if got, want := done(tester.works("a commit in parts")), []string{"alice (claude 1): d.go, typo", "alice (claude 1): a.go b.go c.go, def4567"}; !slices.Equal(got, want) {
 			t.Fatalf("finished = %q, want %q", got, want)
 		}
 		f.agentCommit("alice", alice2, "cde3456", "report.md")

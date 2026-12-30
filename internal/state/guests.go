@@ -49,11 +49,14 @@ func (s *State) RemoveGuest(now time.Time, id GuestID, reason string) error {
 		return err
 	}
 	reason = s.clean(reason)
-	for _, l := range s.leasesOf(id) {
+	held := s.leasesOf(id)
+	for _, l := range held {
 		if l.Edited {
 			s.recordRelease(now, l, "")
 		}
-		s.free(now, l, "", EventLockReleased, fmt.Sprintf("%s released %s (%s)", g.Name, l.Path, reason))
+	}
+	if len(held) > 0 {
+		s.end(now, held, Event{Type: EventLockReleased, Message: fmt.Sprintf("%s released %s (%s)", g.Name, fileList(refsOf(held)), reason)})
 	}
 	maps.DeleteFunc(s.sessions, func(k sessionKey, _ *Session) bool { return k.guest == id })
 	maps.DeleteFunc(s.instances, func(k instanceKey, _ string) bool { return k.guest == id })
@@ -96,7 +99,7 @@ func (s *State) Guests() []Guest {
 }
 
 // StartSession registers or revives an agent session, of the running agent
-// inst when known, and records the branch it reported. Hooks also register
+// inst when known, and records the branch its clone is on, when it says so. Hooks also register
 // sessions lazily, because Cursor doesn't wait for its sessionStart hook.
 func (s *State) StartSession(now time.Time, guest GuestID, id SessionID, inst InstanceID, agent, branch string) error {
 	s.advance(now)
@@ -110,7 +113,7 @@ func (s *State) StartSession(now time.Time, guest GuestID, id SessionID, inst In
 	if !validInstanceID(inst) {
 		return fmt.Errorf("%w: bad agent instance id", ErrInvalidRequest)
 	}
-	s.useBranch(g, branch)
+	s.useBranch(g, branch, pathkey.Ref{})
 	s.ensureSession(now, g, id, inst, s.clean(agent))
 	return nil
 }
@@ -119,10 +122,10 @@ func (s *State) StartSession(now time.Time, guest GuestID, id SessionID, inst In
 // over to that process. Closing a window and resuming its conversation keeps
 // the session id but makes a new running agent, which would otherwise be
 // blocked by its own files until they idled out. It moves the leases, the task,
-// the role, the waits, the turns and the unread messages of the agent the session
-// last ran in, unless that agent has another live conversation: then it is still at work
-// and keeps them. Call it when a conversation starts, before StartSession
-// records where it runs now.
+// the role, the waits, the turns and the unread messages, to and from it, of the
+// agent the session last ran in, unless that agent has another live conversation:
+// then it is still at work and keeps them. Call it when a conversation starts,
+// before StartSession records where it runs now.
 func (s *State) ResumeSession(now time.Time, guest GuestID, id SessionID, inst InstanceID) error {
 	s.advance(now)
 	if _, err := s.guest(guest); err != nil {
@@ -169,9 +172,15 @@ func (s *State) ResumeSession(now time.Time, guest GuestID, id SessionID, inst I
 		s.unwait(key, waiter{guest, from.id})
 	}
 	delete(s.wakers, from)
-	for i := range s.inbox[guest] {
-		if l := &s.inbox[guest][i]; l.to == from.id {
-			l.to = to.id
+	for reader, letters := range s.inbox {
+		for i := range letters {
+			l := &letters[i]
+			if reader == guest && l.to == from.id {
+				l.to = to.id
+			}
+			if l.from == from { // or it would be handed back to the one that wrote it
+				l.from = to
+			}
 		}
 	}
 	for _, k := range s.lanesOf(guest) {
